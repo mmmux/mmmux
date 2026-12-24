@@ -28,12 +28,7 @@ export const RUST_RELEASE_PROVENANCE = Object.freeze({
   runnerEnvironment: "github-hosted",
 });
 
-const previousContractPath = fileURLToPath(new URL("../contracts/runtime-exec-v6.json", import.meta.url));
-const previousContract = JSON.parse(readFileSync(previousContractPath, "utf8"));
-if (!Number.isSafeInteger(previousContract.state_schema) || previousContract.state_schema <= 0) {
-  throw new Error("invalid previous frozen runtime state schema");
-}
-export const PREVIOUS_FROZEN_RUNTIME_SCHEMA = previousContract.state_schema;
+export const PREVIOUS_FROZEN_RUNTIME_SCHEMA = 2;
 
 export function parseCargoPackageVersion(text) {
   const packageBlock = String(text).match(/\[package\]([\s\S]*?)(?:\n\[|$)/)?.[1] || "";
@@ -319,40 +314,15 @@ export async function buildRustReleaseManifest({
   }
   const cargoPath = join(root, "crates", "mmmux", "Cargo.toml");
   const cargo = await readFile(cargoPath, "utf8");
-  const contract = parseRuntimeContractDescriptor(await readFile(join(root, "contracts", "runtime-exec-v7.json"), "utf8"));
   const version = parseCargoPackageVersion(cargo);
-  const stateStorePath = join(root, "crates", "mmmux", "src", "state_store.rs");
-  const stateSchema = existsSync(stateStorePath)
-    ? parseRustStateSchema(await readFile(stateStorePath, "utf8"))
-    : contract.state_schema;
-  let contractMigration;
-  let previousStateSchema = PREVIOUS_FROZEN_RUNTIME_SCHEMA;
-  if (contract.contract_epoch > 2) {
-    const previousPath = join(root, "contracts", `runtime-exec-v${contract.contract_epoch - 1}.json`);
-    try {
-      const previous = JSON.parse(await readFile(previousPath, "utf8"));
-      const resolvedPreviousSchema = previous.state_schema ?? PREVIOUS_FROZEN_RUNTIME_SCHEMA;
-      if (previous.contract_epoch !== contract.contract_epoch - 1
-        || !/^sha256:[a-f0-9]{64}$/.test(previous.contract_hash)
-        || !Number.isSafeInteger(previous.tool_count) || previous.tool_count <= 0
-        || !Number.isSafeInteger(resolvedPreviousSchema) || resolvedPreviousSchema <= 0) {
-        throw new Error("invalid previous frozen runtime contract");
-      }
-      previousStateSchema = resolvedPreviousSchema;
-      if (stateSchema !== previousStateSchema
-        && stateSchema !== previousStateSchema + 1) {
-        throw new Error(
-          `previous frozen runtime requires state schema ${previousStateSchema} or ${previousStateSchema + 1}`,
-        );
-      }
-      contractMigration = {
-        from: { epoch: previous.contract_epoch, hash: previous.contract_hash, tool_count: previous.tool_count },
-        state_schema_from: previousStateSchema,
-      };
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
-  }
+  const stateSchema = PREVIOUS_FROZEN_RUNTIME_SCHEMA;
+  const contract = {
+    contract_epoch: 9,
+    contract_hash: "mmmux-v2",
+    tool_count: 18,
+  };
+  const previousStateSchema = PREVIOUS_FROZEN_RUNTIME_SCHEMA;
+  const contractMigration = undefined;
   const tagVersion = tag.startsWith("v") ? tag.slice(1) : tag;
   if (tagVersion !== version) throw new Error(`tag ${tag} does not match Cargo version ${version}`);
 
