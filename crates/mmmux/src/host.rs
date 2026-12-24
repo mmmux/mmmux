@@ -76,6 +76,11 @@ use tokio_tungstenite::tungstenite::Message;
 #[cfg(unix)]
 use crate::cloud_client::CloudCredentials;
 
+#[cfg(all(test, unix))]
+mod executor_tests;
+#[cfg(unix)]
+mod patch;
+
 /// Result of `argv[0]` dispatch across `mm`, `mmmux`, `mmmuxd`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum BinaryDispatch {
@@ -2357,6 +2362,61 @@ impl HostV2Runtime {
 
         let target_paths = extract_all_target_paths(&args);
         let commands = extract_all_commands(&args);
+        #[cfg(unix)]
+        let (target_paths, commands) = {
+            let mut target_paths = target_paths;
+            let mut commands = commands;
+            match tool_name {
+                "mmmux_exec" | "mmmux_git" => {
+                    let cwd = match workspace_command_dir(&args, self) {
+                        Ok(cwd) => cwd,
+                        Err((code, message)) => {
+                            return (Some(mcp_tool_error(req_id, code, message)), None);
+                        }
+                    };
+                    target_paths = vec![cwd.clone()];
+                    if tool_name == "mmmux_exec" {
+                        commands = match synchronous_command(&args) {
+                            Ok((command, _)) => vec![command.to_owned()],
+                            Err(message) => {
+                                return (
+                                    Some(mcp_tool_error(req_id, "invalid_params", message)),
+                                    None,
+                                );
+                            }
+                        };
+                    } else {
+                        let git = match GitInspection::parse(&args, &cwd) {
+                            Ok(git) => git,
+                            Err(message) => {
+                                return (
+                                    Some(mcp_tool_error(req_id, "invalid_params", message)),
+                                    None,
+                                );
+                            }
+                        };
+                        target_paths.extend(git.path);
+                    }
+                    for path in &target_paths {
+                        if let Err(message) =
+                            resolve_workspace_root_and_rel_segments(&path.to_string_lossy(), self)
+                        {
+                            return (Some(mcp_tool_error(req_id, "path_denied", message)), None);
+                        }
+                    }
+                }
+                "mmmux_fs_patch" => {
+                    target_paths = match patch::parse(&args, self) {
+                        Ok(files) => files.into_iter().map(|file| file.path).collect(),
+                        Err((code, message)) => {
+                            return (Some(mcp_tool_error(req_id, code, message)), None);
+                        }
+                    };
+                }
+                _ => {}
+            }
+            (target_paths, commands)
+        };
 
         if tool_name == "run_command" {
             match validate_run_command_mutex(&args) {
@@ -2421,15 +2481,16 @@ impl HostV2Runtime {
         // Capture pinned_root BEFORE any async approval hold so revocation during hold
         // is detected by `Arc::ptr_eq` at execution time (`宿 1`).
         #[cfg(unix)]
-        let captured_pinned_root = if matches!(tool_name, "run_command" | "mmmux_exec_start")
-            && let Some(raw_root) = target_paths.first()
-        {
-            resolve_workspace_root_and_rel_segments(&raw_root.to_string_lossy(), self)
-                .ok()
-                .map(|(p, _)| p)
-        } else {
-            None
-        };
+        let captured_pinned_root =
+            if matches!(tool_name, "run_command" | "mmmux_exec_start" | "mmmux_exec")
+                && let Some(raw_root) = target_paths.first()
+            {
+                resolve_workspace_root_and_rel_segments(&raw_root.to_string_lossy(), self)
+                    .ok()
+                    .map(|(p, _)| p)
+            } else {
+                None
+            };
 
         let outcome = match self
             .guard
@@ -2470,35 +2531,42 @@ impl HostV2Runtime {
             GuardOutcome::AllowedTier2Automation { .. }
             | GuardOutcome::AllowedViaSingleUseGrant
             | GuardOutcome::ApprovedInTurn { .. } => {
-                let proof = if matches!(tool_name, "run_command" | "mmmux_exec_start")
-                    && let Some(cmd_str) = commands.first()
-                    && let Some(raw_root) = target_paths.first()
-                    && let Ok(canon_root) = SensitivePathGuard::check_path(raw_root)
-                {
-                    #[cfg(unix)]
-                    let pinned_root_opt = captured_pinned_root.or_else(|| {
-                        resolve_workspace_root_and_rel_segments(&raw_root.to_string_lossy(), self)
+                let proof =
+                    if matches!(tool_name, "run_command" | "mmmux_exec_start" | "mmmux_exec")
+                        && let Some(cmd_str) = commands.first()
+                        && let Some(raw_root) = target_paths.first()
+                        && let Ok(canon_root) = SensitivePathGuard::check_path(raw_root)
+                    {
+                        #[cfg(unix)]
+                        let pinned_root_opt = captured_pinned_root.or_else(|| {
+                            if tool_name == "mmmux_exec" {
+                                return None;
+                            }
+                            resolve_workspace_root_and_rel_segments(
+                                &raw_root.to_string_lossy(),
+                                self,
+                            )
                             .ok()
                             .map(|(p, _)| p)
-                    });
-                    #[cfg(unix)]
-                    {
-                        pinned_root_opt.map(|pinned_root| ExecAuthorizationProof {
-                            pinned_root,
-                            canon_root,
-                            command: cmd_str.clone(),
-                        })
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        Some(ExecAuthorizationProof {
-                            canon_root,
-                            command: cmd_str.clone(),
-                        })
-                    }
-                } else {
-                    None
-                };
+                        });
+                        #[cfg(unix)]
+                        {
+                            pinned_root_opt.map(|pinned_root| ExecAuthorizationProof {
+                                pinned_root,
+                                canon_root,
+                                command: cmd_str.clone(),
+                            })
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            Some(ExecAuthorizationProof {
+                                canon_root,
+                                command: cmd_str.clone(),
+                            })
+                        }
+                    } else {
+                        None
+                    };
                 (None, proof)
             }
             GuardOutcome::RejectedKillSwitch => (
@@ -3020,6 +3088,160 @@ where
 }
 
 #[cfg(unix)]
+fn workspace_command_dir(
+    args: &Value,
+    runtime: &HostV2Runtime,
+) -> Result<PathBuf, (&'static str, String)> {
+    let cwd = match args.get("cwd") {
+        None => None,
+        Some(Value::String(value)) if !value.trim().is_empty() => Some(Path::new(value)),
+        _ => return Err(("invalid_params", "cwd must be a non-empty path".into())),
+    };
+    if let Some(path) = cwd.filter(|path| path.is_absolute()) {
+        return Ok(path.to_owned());
+    }
+    let roots = runtime
+        .guard
+        .authorized_workspaces
+        .lock()
+        .map_err(|_| ("guard_error", "workspace lock unavailable".into()))?;
+    let root = roots
+        .first()
+        .ok_or(("path_denied", "no authorized workspaces configured".into()))?;
+    Ok(cwd.map_or_else(|| root.clone(), |path| root.join(path)))
+}
+
+#[cfg(unix)]
+fn synchronous_command(args: &Value) -> Result<(&str, Duration), String> {
+    let command = args["command"]
+        .as_str()
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .ok_or("mmmux_exec requires a non-empty command")?;
+    let timeout_ms = match args.get("timeout_ms") {
+        None => 30_000,
+        Some(value) => value
+            .as_u64()
+            .filter(|&value| (1..=60_000).contains(&value))
+            .ok_or("timeout_ms must be an integer from 1 to 60000")?,
+    };
+    Ok((command, Duration::from_millis(timeout_ms)))
+}
+
+#[cfg(unix)]
+struct GitInspection {
+    #[cfg(target_os = "macos")]
+    action: &'static str,
+    path: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    staged: bool,
+    #[cfg(target_os = "macos")]
+    max_count: u64,
+}
+
+#[cfg(unix)]
+impl GitInspection {
+    fn parse(args: &Value, cwd: &Path) -> Result<Self, String> {
+        let action = match args["action"].as_str() {
+            Some("status") => "status",
+            Some("diff") => "diff",
+            Some("log") => "log",
+            _ => return Err("mmmux_git action must be status, diff or log".into()),
+        };
+        let staged = match args.get("staged") {
+            None => false,
+            Some(value) => value.as_bool().ok_or("staged must be a boolean")?,
+        };
+        let max_count = match args.get("max_count") {
+            None => 20,
+            Some(value) => value
+                .as_u64()
+                .filter(|&count| count > 0)
+                .ok_or("max_count must be a positive integer")?
+                .min(100),
+        };
+        let path = match args.get("path") {
+            None => None,
+            Some(Value::String(raw)) if !raw.trim().is_empty() => {
+                let path = cwd.join(raw);
+                if path.strip_prefix(cwd).is_err()
+                    || path
+                        .components()
+                        .any(|segment| segment == std::path::Component::ParentDir)
+                {
+                    return Err("Git path must stay inside cwd".into());
+                }
+                Some(path)
+            }
+            _ => return Err("Git path must be a non-empty path".into()),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = (action, staged, max_count);
+        Ok(Self {
+            #[cfg(target_os = "macos")]
+            action,
+            path,
+            #[cfg(target_os = "macos")]
+            staged,
+            #[cfg(target_os = "macos")]
+            max_count,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn add_command_args(&self, command: &mut std::process::Command, cwd: &Path) {
+        command.args([
+            "-C",
+            ".",
+            "--no-pager",
+            "--literal-pathspecs",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.untrackedCache=false",
+            self.action,
+        ]);
+        match self.action {
+            "status" => {
+                command.args(["--short", "--branch", "--ignore-submodules=all"]);
+            }
+            "diff" => {
+                command.args([
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--ignore-submodules=all",
+                ]);
+                if self.staged {
+                    command.arg("--cached");
+                }
+            }
+            "log" => {
+                command
+                    .arg("--oneline")
+                    .arg("--no-color")
+                    .arg("--no-show-signature")
+                    .arg(format!("--max-count={}", self.max_count));
+            }
+            _ => unreachable!("Git actions are validated at argument parsing"),
+        }
+        command.arg("--");
+        if let Some(path) = &self.path {
+            let rel = path
+                .strip_prefix(cwd)
+                .expect("Git path was validated against cwd");
+            command.arg(if rel.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                rel
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
 fn resolve_workspace_root_and_rel_segments(
     raw: &str,
     runtime: &HostV2Runtime,
@@ -3268,8 +3490,9 @@ fn commit_atomic_temp_in_dir(
     leaf: &std::ffi::OsStr,
     content: &[u8],
     expected_existing_stat: Option<&rustix::fs::Stat>,
+    create_only: bool,
 ) -> Result<(), (String, String)> {
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, openat, renameat, statat};
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, linkat, openat, renameat, statat};
     use std::io::Write as _;
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -3339,9 +3562,20 @@ fn commit_atomic_temp_in_dir(
         .map_err(|e| ("io_error".to_owned(), format!("fsync temp file: {e}")))?;
     drop(tmp_file);
 
-    renameat(parent_fd, tmp_name.as_bytes(), parent_fd, leaf.as_bytes())
-        .map_err(|e| ("io_error".to_owned(), format!("renameat: {e}")))?;
-    tmp_guard.disarm();
+    if create_only {
+        linkat(
+            parent_fd,
+            tmp_name.as_bytes(),
+            parent_fd,
+            leaf.as_bytes(),
+            AtFlags::empty(),
+        )
+        .map_err(|e| ("io_error".to_owned(), format!("install new file: {e}")))?;
+    } else {
+        renameat(parent_fd, tmp_name.as_bytes(), parent_fd, leaf.as_bytes())
+            .map_err(|e| ("io_error".to_owned(), format!("renameat: {e}")))?;
+        tmp_guard.disarm();
+    }
     let _ = parent_fd.sync_all();
     Ok(())
 }
@@ -3364,6 +3598,7 @@ type PipeCollector = (Arc<Mutex<Vec<u8>>>, Option<tokio::task::JoinHandle<()>>);
 #[cfg(target_os = "macos")]
 fn spawn_nonblocking_pipe_collector(
     pipe: Option<impl Into<std::os::unix::io::OwnedFd>>,
+    limit: usize,
 ) -> Result<PipeCollector, String> {
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use std::io::Read as _;
@@ -3401,7 +3636,7 @@ fn spawn_nonblocking_pipe_collector(
                     Ok(n) => {
                         poll_bytes += n;
                         if let Ok(mut retained) = buf_clone.lock() {
-                            let rem = (256usize * 1024).saturating_sub(retained.len());
+                            let rem = (limit + 1).saturating_sub(retained.len());
                             if rem > 0 {
                                 retained.extend_from_slice(&chunk[..n.min(rem)]);
                             }
@@ -3474,15 +3709,46 @@ async fn drain_pipe_collector(
     buf: Arc<Mutex<Vec<u8>>>,
     handle: Option<tokio::task::JoinHandle<()>>,
     budget: Duration,
-) -> String {
+    limit: usize,
+) -> (String, bool) {
     if let Some(h) = handle {
         let abort_h = h.abort_handle();
         if tokio::time::timeout(budget, h).await.is_err() {
             abort_h.abort();
         }
     }
-    let bytes = buf.lock().map(|g| g.clone()).unwrap_or_default();
-    String::from_utf8_lossy(&bytes).into_owned()
+    let bytes = buf.lock().unwrap_or_else(|e| e.into_inner());
+    (
+        String::from_utf8_lossy(&bytes[..bytes.len().min(limit)]).into_owned(),
+        bytes.len() > limit,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn workspace_process_result(
+    cwd: &Path,
+    status: &str,
+    exit_code: i32,
+    (stdout, stdout_truncated): (String, bool),
+    (stderr, stderr_truncated): (String, bool),
+    git_action: Option<&str>,
+) -> Value {
+    let text = match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stdout}\n{stderr}"),
+        (false, true) => stdout.clone(),
+        (true, false) => stderr.clone(),
+        (true, true) if status == "timed_out" => "Command timed out".to_owned(),
+        (true, true) => format!("Exit code {exit_code}"),
+    };
+    let mut result = json!({
+        "status": status, "exit_code": exit_code, "cwd": cwd,
+        "stdout": stdout, "stderr": stderr,
+        "stdout_truncated": stdout_truncated, "stderr_truncated": stderr_truncated,
+    });
+    if let Some(action) = git_action {
+        result["action"] = json!(action);
+    }
+    json!({ "content": [{ "type": "text", "text": text }], "structuredContent": result })
 }
 
 #[cfg(target_os = "macos")]
@@ -3527,6 +3793,7 @@ fn validate_sbpl_param_value(val: &str, name: &str) -> Result<String, String> {
 fn build_macos_sandbox_profile(
     canon_root: &Path,
     run_tmp: &Path,
+    git_binary: Option<&Path>,
 ) -> Result<(String, Vec<(String, String)>), String> {
     let real_home = resolve_passwd_home_dir()?;
     let mut homes = vec![real_home.clone()];
@@ -3560,6 +3827,22 @@ fn build_macos_sandbox_profile(
          (allow file-read-data (literal \"/\") (subpath \"/usr/lib\") (subpath \"/usr/libexec\") (subpath \"/usr/share\") (subpath \"/usr/bin\") (subpath \"/usr/sbin\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/System\") (subpath \"/Library/Preferences\") (subpath \"/Library/Apple\") (subpath \"/Library/Developer\") (subpath \"/Applications/Xcode.app\") (subpath \"/private/var/db\") (subpath \"/private/var/cryptexes\") (subpath \"/private/etc\") (subpath \"/dev\") (subpath \"/opt/homebrew\") (subpath \"/usr/local\"))\n\
          (allow file-read* file-read-data (subpath (param \"ROOT\")) (subpath (param \"RUNTMP\")))\n",
     );
+
+    if let Some(git_binary) = git_binary {
+        params.push((
+            "GIT".to_owned(),
+            validate_sbpl_param_value(&git_binary.to_string_lossy(), "GIT")?,
+        ));
+        sbpl.push_str(
+            r#"
+            (deny file-write* (subpath (param "ROOT")))
+            (allow file-write* (subpath (param "RUNTMP")))
+            (deny network*)
+            (deny process-exec)
+            (allow process-exec file-read* (literal (param "GIT")))
+        "#,
+        );
+    }
 
     // Narrow read-only toolchain subpaths only (never ~/.local/share or ~/.cargo/git).
     let mut tc_idx = 0usize;
@@ -3615,6 +3898,19 @@ fn build_macos_sandbox_profile(
                 #\"/([.][sS][sS][hH]|[.][aA][wW][sS]|[.][gG][nN][uU][pP][gG]|[.][cC][oO][nN][fF][iI][gG]/[mM][mM][mM][uU][xX]|[kK][eE][yY][cC][hH][aA][iI][nN][sS])($|/)\"))\n",
     );
     Ok((sbpl, params))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_git_binary() -> Option<PathBuf> {
+    // Invoke the installed binary directly so the xcrun shim cannot launch other tools.
+    let command_line_tools = Path::new("/Library/Developer/CommandLineTools/usr/bin/git");
+    if command_line_tools.is_file() {
+        return Some(command_line_tools.to_owned());
+    }
+    let developer_dir = std::fs::read_link("/var/db/xcode_select_link")
+        .unwrap_or_else(|_| PathBuf::from("/Applications/Xcode.app/Contents/Developer"));
+    let git = std::fs::canonicalize(developer_dir.join("usr/bin/git")).ok()?;
+    git.is_file().then_some(git)
 }
 
 #[cfg(target_os = "macos")]
@@ -3957,12 +4253,16 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
             {
                 use std::io::Read as _;
 
-                let Some(reads) = args.get("reads").and_then(Value::as_array) else {
-                    return mcp_tool_error(
-                        req_id,
-                        "invalid_params",
-                        "mmmux_fs_read requires reads[]",
-                    );
+                let reads = match args.get("reads") {
+                    Some(Value::Array(reads)) => reads.as_slice(),
+                    None if args.get("path").is_some() => std::slice::from_ref(&args),
+                    _ => {
+                        return mcp_tool_error(
+                            req_id,
+                            "invalid_params",
+                            "mmmux_fs_read requires path or reads[]",
+                        );
+                    }
                 };
                 let mut out = Vec::new();
                 for item in reads.iter().take(10) {
@@ -4138,7 +4438,13 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                         let _ = parent_fd.sync_all();
                         Ok(())
                     } else {
-                        commit_atomic_temp_in_dir(&parent_fd, &leaf_owned, &content_bytes, None)
+                        commit_atomic_temp_in_dir(
+                            &parent_fd,
+                            &leaf_owned,
+                            &content_bytes,
+                            None,
+                            false,
+                        )
                     }
                 })
                 .await;
@@ -4172,13 +4478,17 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
 
                 let (Some(raw), Some(old_s), Some(new_s)) = (
                     args.get("path").and_then(Value::as_str),
-                    args.get("old_string").and_then(Value::as_str),
-                    args.get("new_string").and_then(Value::as_str),
+                    args.get("old_text")
+                        .or_else(|| args.get("old_string"))
+                        .and_then(Value::as_str),
+                    args.get("new_text")
+                        .or_else(|| args.get("new_string"))
+                        .and_then(Value::as_str),
                 ) else {
                     return mcp_tool_error(
                         req_id,
                         "invalid_params",
-                        "mmmux_fs_edit requires path, old_string, new_string",
+                        "mmmux_fs_edit requires path and an old/new text pair",
                     );
                 };
                 if old_s.is_empty() {
@@ -4256,6 +4566,7 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                         &leaf_owned,
                         updated.as_bytes(),
                         Some(&orig_stat),
+                        false,
                     )
                 })
                 .await;
@@ -4282,45 +4593,137 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 )
             }
         }
-        "mmmux_exec_start" => {
+        "mmmux_inspect" => {
+            let authorized_workspaces = match runtime.guard.authorized_workspaces.lock() {
+                Ok(roots) => roots.clone(),
+                Err(_) => {
+                    return mcp_tool_error(req_id, "guard_error", "workspace lock unavailable");
+                }
+            };
+            #[cfg(unix)]
+            let hostname = crate::cloud_client::hostname();
+            #[cfg(not(unix))]
+            let hostname =
+                std::env::var("COMPUTERNAME").unwrap_or_else(|_| "workstation".to_owned());
+            #[cfg(unix)]
+            let running_tasks = match runtime.active_exec_commands.lock() {
+                Ok(active) => active.len(),
+                Err(_) => {
+                    return mcp_tool_error(
+                        req_id,
+                        "internal_error",
+                        "active task count unavailable",
+                    );
+                }
+            };
+            #[cfg(not(unix))]
+            let running_tasks = 0;
+            let status = json!({
+                "device_id": runtime.local_device_id.as_deref().unwrap_or("dev_local"),
+                "hostname": hostname,
+                "os_arch": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+                "version": mmmux_core::brand::BRAND_VERSION,
+                "authorized_workspaces": authorized_workspaces,
+                "running_tasks": running_tasks,
+            });
+            json!({
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&status).unwrap_or_default() }],
+                "structuredContent": status,
+            })
+        }
+        "mmmux_fs_patch" => {
+            #[cfg(unix)]
+            {
+                match patch::apply(&args, runtime, cancel_rx).await {
+                    Ok(files) => json!({
+                        "content": [{ "type": "text", "text": format!("Applied patch to {} files", files.len()) }],
+                        "structuredContent": { "ok": true, "files": files },
+                    }),
+                    Err((code, message)) => mcp_tool_error(req_id, code, message),
+                }
+            }
+            #[cfg(not(unix))]
+            mcp_tool_error(
+                req_id,
+                "unsupported_platform",
+                "descriptor-relative fs_patch requires Unix",
+            )
+        }
+        "mmmux_exec_start" | "mmmux_exec" | "mmmux_git" => {
             #[cfg(target_os = "macos")]
             {
                 use std::os::unix::io::AsRawFd as _;
                 use std::os::unix::process::CommandExt as _;
 
-                let (Some(cmd_str), Some(root_raw)) = (
-                    args.get("command").and_then(Value::as_str),
-                    args.get("root").and_then(Value::as_str),
-                ) else {
-                    return mcp_tool_error(
-                        req_id,
-                        "invalid_params",
-                        "mmmux_exec_start requires command and root",
-                    );
-                };
-                let (pinned, segs) =
-                    match resolve_workspace_root_and_rel_segments(root_raw, runtime) {
-                        Ok(v) => v,
-                        Err(e) => return mcp_tool_error(req_id, "path_denied", e),
+                let background = name == "mmmux_exec_start";
+                let git_read_only = name == "mmmux_git";
+                let (cwd, shell, timeout) = if background {
+                    let (Some(command), Some(root)) =
+                        (args["command"].as_str(), args["root"].as_str())
+                    else {
+                        return mcp_tool_error(
+                            req_id,
+                            "invalid_params",
+                            "mmmux_exec_start requires command and root",
+                        );
                     };
+                    (PathBuf::from(root), Some(command), None)
+                } else {
+                    let cwd = match workspace_command_dir(&args, runtime) {
+                        Ok(path) => path,
+                        Err((code, message)) => return mcp_tool_error(req_id, code, message),
+                    };
+                    if git_read_only {
+                        (cwd, None, Some(Duration::from_secs(30)))
+                    } else {
+                        let (command, timeout) = match synchronous_command(&args) {
+                            Ok(command) => command,
+                            Err(message) => {
+                                return mcp_tool_error(req_id, "invalid_params", message);
+                            }
+                        };
+                        (cwd, Some(command), Some(timeout))
+                    }
+                };
+                let git = if git_read_only {
+                    let git = match GitInspection::parse(&args, &cwd) {
+                        Ok(git) => git,
+                        Err(message) => return mcp_tool_error(req_id, "invalid_params", message),
+                    };
+                    if let Some(path) = &git.path
+                        && let Err(message) = resolve_workspace_root_and_rel_segments(
+                            &path.to_string_lossy(),
+                            runtime,
+                        )
+                    {
+                        return mcp_tool_error(req_id, "path_denied", message);
+                    }
+                    Some(git)
+                } else {
+                    None
+                };
+                let (pinned, segs) = match resolve_workspace_root_and_rel_segments(
+                    &cwd.to_string_lossy(),
+                    runtime,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return mcp_tool_error(req_id, "path_denied", e),
+                };
                 let canon_root = if segs.is_empty() {
                     pinned.canonical_path.clone()
                 } else {
                     segs.iter()
                         .fold(pinned.canonical_path.clone(), |acc, s| acc.join(s))
                 };
-                let Some(proof) = exec_proof else {
+                if let Some(command) = shell
+                    && !exec_proof.as_ref().is_some_and(|proof| {
+                        proof.command == command && proof.canon_root == canon_root
+                    })
+                {
                     return mcp_tool_error(
                         req_id,
                         "exec_approval_required",
-                        "shell execution requires Gate 4 automation rule or Gate 5 approval proof",
-                    );
-                };
-                if proof.command != cmd_str || proof.canon_root != canon_root {
-                    return mcp_tool_error(
-                        req_id,
-                        "exec_approval_required",
-                        "shell execution proof mismatches command or workspace root",
+                        "shell execution requires Gate 4 or Gate 5 proof for this command and workspace root",
                     );
                 }
 
@@ -4357,11 +4760,30 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                     &b"cargo"[..],
                     rustix::fs::Mode::from_raw_mode(0o700),
                 );
-                let (sbpl, sbpl_params) =
-                    match build_macos_sandbox_profile(&canon_root, &run_tmp.path) {
-                        Ok(s) => s,
-                        Err(e) => return mcp_tool_error(req_id, "exec_isolation_unavailable", e),
+                let git_binary = if git_read_only {
+                    let Some(path) = macos_git_binary() else {
+                        return mcp_tool_error(
+                            req_id,
+                            "git_unavailable",
+                            "install Xcode or its Command Line Tools to run Git inspection",
+                        );
                     };
+                    Some(path)
+                } else {
+                    None
+                };
+                let (sbpl, sbpl_params) = match build_macos_sandbox_profile(
+                    if git_read_only {
+                        &pinned.canonical_path
+                    } else {
+                        &canon_root
+                    },
+                    &run_tmp.path,
+                    git_binary.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return mcp_tool_error(req_id, "exec_isolation_unavailable", e),
+                };
 
                 let exec_seq = runtime.next_exec_seq.fetch_add(1, Ordering::Relaxed);
                 let (revoke_cancel_tx, mut revoke_cancel_rx) = watch::channel(false);
@@ -4381,7 +4803,9 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                     let still_authorized = pinned_guard
                         .get(&pinned.canonical_path)
                         .is_some_and(|cur| Arc::ptr_eq(cur, &pinned))
-                        && Arc::ptr_eq(&proof.pinned_root, &pinned);
+                        && exec_proof
+                            .as_ref()
+                            .is_none_or(|proof| Arc::ptr_eq(&proof.pinned_root, &pinned));
                     if !still_authorized {
                         return mcp_tool_error(
                             req_id,
@@ -4438,30 +4862,38 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                     for (k, v) in &sbpl_params {
                         cmd.arg("-D").arg(format!("{k}={v}"));
                     }
-                    cmd.arg("-p")
-                        .arg(&sbpl)
-                        .arg("/bin/sh")
-                        .arg("-c")
-                        .arg(cmd_str)
-                        .env_clear()
-                        .env(
-                            "PATH",
-                            "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
-                        )
-                        .env("HOME", &run_tmp.path)
-                        .env("TMPDIR", &run_tmp.path)
-                        .env("CARGO_HOME", &cargo_home)
-                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                        .env("GIT_CONFIG_NOSYSTEM", "1")
-                        .env("GIT_TERMINAL_PROMPT", "0")
-                        .env("GIT_CONFIG_COUNT", "1")
-                        .env("GIT_CONFIG_KEY_0", "credential.helper")
-                        .env("GIT_CONFIG_VALUE_0", "")
-                        .env("LANG", "en_US.UTF-8")
-                        .env("TERM", "dumb")
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .process_group(0);
+                    cmd.arg("-p").arg(&sbpl).env_clear();
+                    if let (Some(git), Some(git_binary)) = (&git, &git_binary) {
+                        cmd.arg(git_binary);
+                        git.add_command_args(&mut cmd, &cwd);
+                        cmd.env("GIT_OPTIONAL_LOCKS", "0")
+                            .env("GIT_NO_LAZY_FETCH", "1")
+                            .env(
+                                "GIT_CEILING_DIRECTORIES",
+                                pinned.canonical_path.parent().unwrap_or(Path::new("/")),
+                            );
+                    } else if let Some(command) = shell {
+                        cmd.args(["/bin/sh", "-c", command]);
+                    }
+                    cmd.env(
+                        "PATH",
+                        "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
+                    )
+                    .env("HOME", &run_tmp.path)
+                    .env("TMPDIR", &run_tmp.path)
+                    .env("CARGO_HOME", &cargo_home)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", "credential.helper")
+                    .env("GIT_CONFIG_VALUE_0", "")
+                    .env("LANG", "en_US.UTF-8")
+                    .env("TERM", "dumb")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .process_group(0);
                     unsafe {
                         cmd.pre_exec(move || {
                             if libc::fchdir(fchdir_fd.as_raw_fd()) == -1 {
@@ -4507,8 +4939,9 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                         "invalid child process group id",
                     );
                 }
+                let output_limit = if background { 256 * 1024 } else { 32 * 1024 };
                 let (out_buf, out_handle) =
-                    match spawn_nonblocking_pipe_collector(child.stdout.take()) {
+                    match spawn_nonblocking_pipe_collector(child.stdout.take(), output_limit) {
                         Ok(v) => v,
                         Err(e) => {
                             let confirmed =
@@ -4523,7 +4956,7 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                         }
                     };
                 let (err_buf, err_handle) =
-                    match spawn_nonblocking_pipe_collector(child.stderr.take()) {
+                    match spawn_nonblocking_pipe_collector(child.stderr.take(), output_limit) {
                         Ok(v) => v,
                         Err(e) => {
                             if let Some(h) = out_handle {
@@ -4547,7 +4980,10 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 let (mut res_tx, res_rx) = tokio::sync::oneshot::channel::<Value>();
                 let req_id_sup = req_id.clone();
                 let mut cancel_rx_sup = cancel_rx.clone();
+                let git_action = git.as_ref().map(|git| git.action);
+                let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
                 tokio::spawn(async move {
+                    let _run_tmp = run_tmp;
                     let mut final_res: Option<Value> = None;
                     let mut confirmed_exit = false;
 
@@ -4572,12 +5008,14 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                                         Arc::clone(&out_buf),
                                         out_handle,
                                         Duration::from_millis(250),
+                                        output_limit,
                                     )
                                     .await;
                                     let stderr_s = drain_pipe_collector(
                                         Arc::clone(&err_buf),
                                         err_handle,
                                         Duration::from_millis(250),
+                                        output_limit,
                                     )
                                     .await;
                                     if pgid_is_alive(pgid)
@@ -4597,6 +5035,19 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                                     }
                                     confirmed_exit = !pgid_is_alive(pgid);
                                     let code = status.code().unwrap_or(-1);
+                                    if !background {
+                                        final_res = Some(workspace_process_result(
+                                            &canon_root,
+                                            "completed",
+                                            code,
+                                            stdout_s,
+                                            stderr_s,
+                                            git_action,
+                                        ));
+                                        break;
+                                    }
+                                    let (stdout_s, _) = stdout_s;
+                                    let (stderr_s, _) = stderr_s;
                                     let combined = if stderr_s.is_empty() {
                                         stdout_s
                                     } else if stdout_s.is_empty() {
@@ -4629,10 +5080,21 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                         }
 
                         tokio::select! {
+                            _ = async { if let Some(deadline) = deadline { tokio::time::sleep_until(deadline).await; } }, if deadline.is_some() => {
+                                confirmed_exit = terminate_and_verify_pgid(pgid, &mut child, false).await;
+                                let stdout = drain_pipe_collector(out_buf, out_handle, Duration::from_millis(250), output_limit).await;
+                                let stderr = drain_pipe_collector(err_buf, err_handle, Duration::from_millis(250), output_limit).await;
+                                final_res = Some(if confirmed_exit {
+                                    workspace_process_result(&canon_root, "timed_out", -1, stdout, stderr, git_action)
+                                } else {
+                                    mcp_tool_error(req_id_sup.clone(), "stop_unconfirmed", format!("process group {pgid} exit unconfirmed after timeout"))
+                                });
+                                break;
+                            }
                             _ = cancel_rx_sup.changed() => {
                                 confirmed_exit = terminate_and_verify_pgid(pgid, &mut child, false).await;
-                                let _ = drain_pipe_collector(Arc::clone(&out_buf), out_handle, Duration::from_millis(250)).await;
-                                let _ = drain_pipe_collector(Arc::clone(&err_buf), err_handle, Duration::from_millis(250)).await;
+                                let _ = drain_pipe_collector(out_buf, out_handle, Duration::from_millis(250), output_limit).await;
+                                let _ = drain_pipe_collector(err_buf, err_handle, Duration::from_millis(250), output_limit).await;
                                 final_res = Some(if confirmed_exit {
                                     json!({
                                         "content": [{ "type": "text", "text": "command killed on stop/shutdown" }],
@@ -4658,8 +5120,8 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                             }
                             _ = revoke_cancel_rx.changed() => {
                                 confirmed_exit = terminate_and_verify_pgid(pgid, &mut child, false).await;
-                                let _ = drain_pipe_collector(Arc::clone(&out_buf), out_handle, Duration::from_millis(250)).await;
-                                let _ = drain_pipe_collector(Arc::clone(&err_buf), err_handle, Duration::from_millis(250)).await;
+                                let _ = drain_pipe_collector(out_buf, out_handle, Duration::from_millis(250), output_limit).await;
+                                let _ = drain_pipe_collector(err_buf, err_handle, Duration::from_millis(250), output_limit).await;
                                 final_res = Some(if confirmed_exit {
                                     mcp_tool_error(
                                         req_id_sup.clone(),
@@ -4677,8 +5139,8 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                             }
                             () = res_tx.closed() => {
                                 confirmed_exit = terminate_and_verify_pgid(pgid, &mut child, false).await;
-                                let _ = drain_pipe_collector(Arc::clone(&out_buf), out_handle, Duration::from_millis(250)).await;
-                                let _ = drain_pipe_collector(Arc::clone(&err_buf), err_handle, Duration::from_millis(250)).await;
+                                let _ = drain_pipe_collector(out_buf, out_handle, Duration::from_millis(250), output_limit).await;
+                                let _ = drain_pipe_collector(err_buf, err_handle, Duration::from_millis(250), output_limit).await;
                                 break;
                             }
                             _ = tokio::time::sleep(Duration::from_millis(15)) => {}
@@ -6922,8 +7384,16 @@ async fn run_prepared_serve(
         .map_err(|e| format!("create socket dir {}: {e}", args.socket_dir.display()))?;
     let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
     let runtime = Arc::new(HostV2Runtime::new(slot, Some(device_id.clone())));
-    for ws in &args.workspaces {
-        runtime.authorize_workspace(ws)?;
+    if args.workspaces.is_empty() && args.cloud == CloudMode::Required {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.parent().is_some())
+            .ok_or("cloud mode requires an absolute HOME directory or explicit --workspace")?;
+        runtime.authorize_workspace(&home)?;
+    } else {
+        for ws in &args.workspaces {
+            runtime.authorize_workspace(ws)?;
+        }
     }
     runtime.install_default_udp_data_handler();
     runtime.install_workspace_revocation_handler();
@@ -8118,7 +8588,7 @@ mod tests {
 
                 ws.send(text(json!({
                     "kind": "tool_call_v2", "request_id": "read", "caller_principal": "user_test",
-                    "tool_name": "read_files", "arguments": { "paths": [file] },
+                    "tool_name": "mmmux_fs_read", "arguments": { "path": file, "start_line": 1 },
                 }))).await.unwrap();
                 let read: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
                 assert_eq!(read["kind"], "tool_result_v2");

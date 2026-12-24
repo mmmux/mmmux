@@ -334,7 +334,7 @@ fn random_hex() -> Result<String, String> {
     Ok(format!("{:016x}", u64::from_be_bytes(bytes)))
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     let mut name = [0u8; 256];
     // SAFETY: the buffer is writable for the supplied length.
     if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } == 0 {
