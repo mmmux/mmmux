@@ -1,5 +1,7 @@
 //! `mmmux` (`MM MUX`) — Standalone v2.0 library & multi-call runtime.
 
+#[cfg(unix)]
+pub mod cloud_client;
 pub mod host;
 pub mod mcp_http;
 pub mod mcp_stdio;
