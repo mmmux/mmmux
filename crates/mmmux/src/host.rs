@@ -1,0 +1,10872 @@
+//! `v2.0` (`mmmux`) host runtime (`crates/mmmux`):
+//! - `argv[0]` multi-entrypoint dispatch (`mm` / `mmmux` / `mmmuxd`)
+//! - `ResidentDirectPoolPort` cross-device connection pool adapter
+//! - Shared `LocalGuardPipeline` (Gates 0–5), `Consumer6` facade, and `mmmuxd.sock` IPC
+
+use axum::http::HeaderMap;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ed25519_dalek::{Signer as _, SigningKey};
+use futures_util::{SinkExt as _, StreamExt as _};
+#[cfg(unix)]
+use mmmux_core::brand::BRAND_IPC_SOCKET_NAME;
+use mmmux_core::brand::{BRAND_CLI_ALIAS, BRAND_CLI_PRIMARY, BRAND_DAEMON};
+use mmmux_core::consumer_facade::{
+    AdaptiveCommandOutcome, DEFAULT_SYNC_COMMAND_BUDGET, ToolProfile, consumer_tool_definitions,
+    execute_adaptive_command,
+};
+use mmmux_core::direct_pool_port::{
+    CrossDeviceDispatchRequest, CrossDeviceOutcome, DirectRoute, OwnedInFlightDedupeGuard,
+    ResidentDirectPoolPort, SharedDedupeKey, SharedDedupeLookup, SharedMutationDedupeRegistry,
+    canonical_tool_digest_b64, canonicalize_dispatch_safety, dispatch_request_digest_b64,
+};
+#[cfg(any(unix, test))]
+use mmmux_core::guard::ApprovalDecision;
+#[cfg(target_os = "macos")]
+use mmmux_core::guard::walk_dir_from_slash_nofollow;
+use mmmux_core::guard::{
+    DEFAULT_APPROVAL_HOLD_TIMEOUT, GuardOutcome, LocalGuardPipeline, SensitivePathGuard,
+};
+#[cfg(unix)]
+use mmmux_core::guard::{PinnedWorkspaceRoot, normalize_platform_leading_dir_aliases};
+use mmmux_core::ipc::{
+    ComputerStatus, DaemonIpcState, IpcServerHandle, default_ipc_socket_path,
+    handle_nsh_ipc_send_line as core_handle_nsh_ipc_send_line,
+};
+#[cfg(unix)]
+use mmmux_core::ipc::{IpcClient, IpcServer};
+#[cfg(any(unix, test))]
+use mmmux_core::p2p_mesh::generate_ephemeral_signing_key;
+use mmmux_core::p2p_mesh::{
+    P2pMeshState, PairEd25519Identity, PeerKeyring, TrackedInFlightFrame, UdpDataHandler,
+    UserSpaceUdpMeshNode, preferred_route_for_addr, reconcile_with_wss_fallback,
+};
+use mmmux_core::pty_attach_host::{
+    PtyAttachHostManager, PtyOpenSpec, PtyReadOutcome, PtyTerminalBackend, PtyTerminalHandle,
+};
+use mmmux_proto::authz::{IngressAuthority, authorize_tool_for_ingress};
+use mmmux_proto::entitlement::{
+    Capability, EntitlementKeyring, EntitlementTicket, PlanTier, verify_ticket,
+};
+use mmmux_proto::frames::{
+    ApprovalHoldV2, ConnectMode, ControlFrameV2, HelloV2, MAX_FRAME_BYTES, P2pSignalV2,
+    PROTOCOL_VERSION_V2, decode_frame, encode_frame,
+};
+use mmmux_proto::pty_attach::PTY_MAX_RESIZE_DIM;
+#[cfg(unix)]
+use mmmux_proto::pty_attach::{CreditWindow, PTY_INPUT_MAX_FRAME_BYTES, PtyStreamDirection};
+#[cfg(any(unix, test))]
+use mmmux_proto::pty_attach::{
+    PTY_INPUT_WINDOW_BYTES, PTY_OUTPUT_DEFAULT_WINDOW_BYTES, PtyAttachFrameV2, PtyAttachMode,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+/// Result of `argv[0]` dispatch across `mm`, `mmmux`, `mmmuxd`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BinaryDispatch {
+    Public(Vec<String>),
+}
+
+/// Resolved invocation plan for `mm` / `mmmux` / `mmmuxd`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedDispatch {
+    pub dispatch: BinaryDispatch,
+}
+
+fn is_public_lifecycle_command(arg: &str) -> bool {
+    matches!(
+        arg,
+        "service"
+            | "host"
+            | "link"
+            | "attach"
+            | "mcp"
+            | "mcp-stdio"
+            | "extension-host"
+            | "update"
+            | "permissions"
+            | "instance"
+            | "doctor"
+            | "status"
+            | "config"
+            | "scan"
+            | "help"
+            | "version"
+            | "lang"
+            | "candidate"
+            | "serve"
+            | "computers"
+            | "pause"
+            | "resume"
+            | "guard"
+            | "connector"
+            | "webchat"
+            | "browser-page"
+            | "worker"
+            | "continuity"
+            | "memory"
+            | "agent"
+            | "device"
+            | "extension"
+            | "native-host"
+            | "dev"
+            | "network"
+            | "semantic"
+            | "automation"
+            | "qualification"
+            | "rollback"
+            | "uninstall"
+            | "reinstall"
+            | "artifact"
+            | "profile"
+            | "--help"
+            | "-h"
+            | "--version"
+            | "-V"
+    ) || arg.starts_with("__")
+}
+
+fn first_positional_command(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return None;
+        }
+        if matches!(
+            arg,
+            "--on"
+                | "-m"
+                | "--machine"
+                | "--cwd"
+                | "--dir"
+                | "--env"
+                | "--session"
+                | "--tab"
+                | "--pane"
+                | "--worktree"
+                | "-C"
+                | "-w"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            if matches!(arg, "--help" | "-h" | "--version" | "-V") {
+                return Some(arg);
+            }
+            i += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    args.first().map(String::as_str)
+}
+
+/// Resolve `argv[0]` and CLI arguments according to the `P1-W3` dispatch table.
+pub fn resolve_binary_dispatch(argv0: Option<&OsStr>, args: &[String]) -> ResolvedDispatch {
+    let stem = argv0
+        .and_then(|raw| Path::new(raw).file_stem())
+        .and_then(OsStr::to_str)
+        .unwrap_or("");
+
+    if stem.eq_ignore_ascii_case(BRAND_DAEMON) {
+        let forwarded = if args.is_empty() {
+            vec!["host".to_owned(), "run".to_owned()]
+        } else {
+            args.to_vec()
+        };
+        return ResolvedDispatch {
+            dispatch: BinaryDispatch::Public(forwarded),
+        };
+    }
+
+    let _ = (
+        BRAND_CLI_PRIMARY,
+        BRAND_CLI_ALIAS,
+        first_positional_command(args),
+        is_public_lifecycle_command("status"),
+    );
+    ResolvedDispatch {
+        dispatch: BinaryDispatch::Public(args.to_vec()),
+    }
+}
+
+/// Active tun-less user-space UDP peer session tracked by [`HostP2pMeshController`].
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct P2pPeerEndpointState {
+    pub device_id: String,
+    pub peer_addr: SocketAddr,
+    pub preferred_route: DirectRoute,
+    pub state: P2pMeshState,
+    pub rtt_ms: Option<f64>,
+    pub derp_region: Option<String>,
+    pub node: Arc<UserSpaceUdpMeshNode>,
+    pub peer_gen: u64,
+}
+
+/// Symmetric deterministic UDP P2P session identifier shared by two peers.
+pub fn p2p_session_id(tenant_id: &str, device_a: &str, device_b: &str) -> String {
+    let (lo, hi) = if device_a <= device_b {
+        (device_a, device_b)
+    } else {
+        (device_b, device_a)
+    };
+    format!("mmx_p2p_{tenant_id}_{lo}_{hi}")
+}
+
+struct ResponderEntry {
+    peer_gen: u64,
+    stop_tx: watch::Sender<bool>,
+    join_handle: tokio::task::JoinHandle<()>,
+}
+
+/// Host-owned tun-less user-space UDP P2P mesh controller (`zero utun/WinTun`,
+/// `Pair-Ed25519` challenge-response pinning, `<50ms` promotion, `1.5s` zero-drop WSS failover).
+#[derive(Default)]
+pub struct HostP2pMeshController {
+    peers: RwLock<BTreeMap<String, P2pPeerEndpointState>>,
+    responder_shutdowns: Mutex<BTreeMap<String, ResponderEntry>>,
+    data_handler: RwLock<Option<UdpDataHandler>>,
+    shared_dedupe: RwLock<Option<Arc<SharedMutationDedupeRegistry>>>,
+    next_peer_gen: AtomicU64,
+}
+
+impl HostP2pMeshController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_shared_dedupe(&self, dedupe: Option<Arc<SharedMutationDedupeRegistry>>) {
+        if let Ok(mut g) = self.shared_dedupe.write() {
+            *g = dedupe.clone();
+        }
+        if let Ok(peers) = self.peers.read() {
+            for p in peers.values() {
+                p.node.set_shared_dedupe(dedupe.clone());
+            }
+        }
+    }
+
+    /// Register or clear the handler invoked on inbound authenticated UDP data frames.
+    #[allow(dead_code)]
+    pub fn set_data_handler(&self, handler: Option<UdpDataHandler>) {
+        if let Ok(mut g) = self.data_handler.write() {
+            *g = handler.clone();
+        }
+        if let Ok(peers) = self.peers.read() {
+            for p in peers.values() {
+                p.node.set_data_handler(handler.clone());
+            }
+        }
+    }
+
+    /// Bind an unprivileged UDP P2P responder listener for `peer_device_id`
+    /// using the symmetric [`p2p_session_id`] and attach `self.data_handler`.
+    #[allow(dead_code)]
+    pub async fn start_peer_listener(
+        &self,
+        peer_device_id: &str,
+        tenant_id: &str,
+        local_identity: PairEd25519Identity,
+        pinned_peers: PeerKeyring,
+        bind_addr: SocketAddr,
+    ) -> Result<SocketAddr, String> {
+        let key = format!("listener:{peer_device_id}");
+        self.stop_peer_responder_and_wait(&key).await;
+        let session_id = p2p_session_id(tenant_id, &local_identity.device_id, peer_device_id);
+        let node = Arc::new(
+            UserSpaceUdpMeshNode::bind_unprivileged(
+                bind_addr,
+                session_id,
+                local_identity,
+                pinned_peers,
+            )
+            .await
+            .map_err(|e| format!("bind peer udp listener: {e}"))?,
+        );
+        let handler = self.data_handler.read().ok().and_then(|g| g.clone());
+        node.set_data_handler(handler);
+        let dedupe = self.shared_dedupe.read().ok().and_then(|g| g.clone());
+        node.set_shared_dedupe(dedupe);
+        let addr = node
+            .local_addr()
+            .map_err(|e| format!("listener local_addr: {e}"))?;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let join_handle = Arc::clone(&node).serve_until_shutdown(stop_rx);
+        if let Ok(mut stops) = self.responder_shutdowns.lock() {
+            stops.insert(
+                key,
+                ResponderEntry {
+                    peer_gen: 0,
+                    stop_tx,
+                    join_handle,
+                },
+            );
+        }
+        Ok(addr)
+    }
+
+    /// Dispatch a signed `Pair-Ed25519` RPC over promoted UDP P2P to `req.target_device_or_alias`.
+    pub async fn dispatch_data_rpc(
+        &self,
+        req: &CrossDeviceDispatchRequest,
+        ack_timeout: Duration,
+    ) -> CrossDeviceOutcome {
+        let Some(peer) = self.peer_state(&req.target_device_or_alias) else {
+            return CrossDeviceOutcome::NotDelivered {
+                route: DirectRoute::UserSpaceEasyTier,
+                reason: format!(
+                    "no promoted direct udp p2p peer '{}'",
+                    req.target_device_or_alias
+                ),
+            };
+        };
+        if peer.state != P2pMeshState::DirectP2PPromoted {
+            return CrossDeviceOutcome::NotDelivered {
+                route: peer.preferred_route,
+                reason: format!(
+                    "peer '{}' not in DirectP2PPromoted state",
+                    req.target_device_or_alias
+                ),
+            };
+        }
+        peer.node
+            .dispatch_data_rpc(&peer.device_id, peer.peer_addr, req, ack_timeout)
+            .await
+    }
+
+    pub fn promoted_route_for(&self, device_id: &str) -> Option<DirectRoute> {
+        let guard = self.peers.read().ok()?;
+        let entry = guard.get(device_id)?;
+        if entry.state == P2pMeshState::DirectP2PPromoted {
+            Some(entry.preferred_route)
+        } else {
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn peer_state(&self, device_id: &str) -> Option<P2pPeerEndpointState> {
+        self.peers.read().ok()?.get(device_id).cloned()
+    }
+
+    #[allow(dead_code)]
+    fn stop_peer_responder(&self, key: &str) {
+        if let Ok(mut stops) = self.responder_shutdowns.lock()
+            && let Some(entry) = stops.remove(key)
+        {
+            let _ = entry.stop_tx.send(true);
+            entry.join_handle.abort();
+        }
+    }
+
+    async fn stop_peer_responder_and_wait(&self, key: &str) {
+        let removed = self
+            .responder_shutdowns
+            .lock()
+            .ok()
+            .and_then(|mut stops| stops.remove(key));
+        if let Some(entry) = removed {
+            let _ = entry.stop_tx.send(true);
+            let mut jh = entry.join_handle;
+            if tokio::time::timeout(Duration::from_millis(500), &mut jh)
+                .await
+                .is_err()
+            {
+                jh.abort();
+                let _ = jh.await;
+            }
+        }
+    }
+
+    fn sync_peer_computers(&self, ipc_state: &DaemonIpcState) {
+        let Ok(peer_guard) = self.peers.read() else {
+            return;
+        };
+        Self::sync_peer_computers_locked(&peer_guard, ipc_state);
+    }
+
+    fn sync_peer_computers_locked(
+        peer_guard: &BTreeMap<String, P2pPeerEndpointState>,
+        ipc_state: &DaemonIpcState,
+    ) {
+        let mut merged = ipc_state
+            .computers
+            .read()
+            .map(|g| {
+                g.iter()
+                    .filter(|c| c.os != "peer" || peer_guard.contains_key(&c.device_id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for p in peer_guard.values() {
+            let route = if p.state == P2pMeshState::DirectP2PPromoted {
+                p.preferred_route
+            } else {
+                DirectRoute::ManagedCloudRelay
+            };
+            let rtt_ms = if p.state == P2pMeshState::DirectP2PPromoted {
+                p.rtt_ms.map(|r| r.round() as u32)
+            } else {
+                None
+            };
+            if let Some(existing) = merged.iter_mut().find(|c| c.device_id == p.device_id) {
+                existing.online = true;
+                existing.route = route;
+                existing.rtt_ms = rtt_ms;
+            } else {
+                merged.push(ComputerStatus {
+                    device_id: p.device_id.clone(),
+                    name: p.device_id.clone(),
+                    os: "peer".to_owned(),
+                    online: true,
+                    route,
+                    rtt_ms,
+                    authorized_folders: Vec::new(),
+                });
+            }
+        }
+        ipc_state.set_computers(merged);
+    }
+
+    /// Tear down all active UDP P2P responders synchronously (prefer [`Self::shutdown_all_async`]
+    /// in async contexts to await responder exit).
+    #[allow(dead_code)]
+    pub fn shutdown_all(&self, ipc_state: &DaemonIpcState) {
+        if let Ok(mut stops) = self.responder_shutdowns.lock() {
+            for (_, entry) in std::mem::take(&mut *stops) {
+                let _ = entry.stop_tx.send(true);
+                entry.join_handle.abort();
+            }
+        }
+        if let Ok(mut guard) = self.peers.write() {
+            guard.clear();
+        }
+        ipc_state.set_active_region(None);
+        ipc_state.set_p2p_status(P2pMeshState::RelayWssActive, None);
+        self.sync_peer_computers(ipc_state);
+    }
+
+    /// Tear down all active UDP P2P responders, await clean exit, release all peer
+    /// `Arc<UserSpaceUdpMeshNode>` handles, and clear derived region/computer state.
+    pub async fn shutdown_all_async(&self, ipc_state: &DaemonIpcState) {
+        let entries = self
+            .responder_shutdowns
+            .lock()
+            .ok()
+            .map(|mut stops| std::mem::take(&mut *stops))
+            .unwrap_or_default();
+        for (_, entry) in entries {
+            let _ = entry.stop_tx.send(true);
+            let mut jh = entry.join_handle;
+            if tokio::time::timeout(Duration::from_millis(500), &mut jh)
+                .await
+                .is_err()
+            {
+                jh.abort();
+                let _ = jh.await;
+            }
+        }
+        if let Ok(mut guard) = self.peers.write() {
+            guard.clear();
+        }
+        ipc_state.set_active_region(None);
+        ipc_state.set_p2p_status(P2pMeshState::RelayWssActive, None);
+        self.sync_peer_computers(ipc_state);
+    }
+
+    /// Process an inbound `/v2/ws` [`P2pSignalV2`] frame:
+    /// - Enforces `Capability::P2pMesh` and matching `tenant_id`.
+    /// - Preserves explicit `local_bind` (`127.0.0.1` / `::1` is NEVER widened to `0.0.0.0` / `[::]`).
+    /// - Binds an unprivileged user-space UDP socket (no `utun`/`WinTun`).
+    /// - Runs 2 authenticated `Pair-Ed25519` probes; promotes to `DirectP2PPromoted`
+    ///   on `< 50ms` RTT and projects live P2P/region/computer status to `DaemonIpcState`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn process_p2p_signal(
+        &self,
+        sig: &P2pSignalV2,
+        ticket: &EntitlementTicket,
+        local_identity: PairEd25519Identity,
+        pinned_peers: PeerKeyring,
+        local_bind: Option<SocketAddr>,
+        probe_timeout: Duration,
+        ipc_state: &DaemonIpcState,
+    ) -> Result<P2pPeerEndpointState, String> {
+        if !ticket.has_capability(Capability::P2pMesh) {
+            return Err("p2p_signal_v2 rejected: entitlement lacks p2p_mesh capability".to_owned());
+        }
+        if sig.tenant_id != ticket.tenant_id {
+            return Err("p2p_signal_v2 rejected: tenant_id mismatch".to_owned());
+        }
+        let Some(peer_addr) = sig
+            .candidate_endpoints
+            .iter()
+            .find_map(|raw| raw.parse::<SocketAddr>().ok())
+        else {
+            return Err("p2p_signal_v2 has no parseable SocketAddr candidate_endpoints".to_owned());
+        };
+
+        self.stop_peer_responder_and_wait(&sig.from_device_id).await;
+        if let Ok(mut guard) = self.peers.write() {
+            guard.remove(&sig.from_device_id);
+        }
+
+        let effective_bind = match local_bind {
+            Some(explicit) => {
+                if explicit.ip().is_loopback() && !peer_addr.ip().is_loopback() {
+                    return Err(format!(
+                        "explicit loopback p2p_bind {explicit} cannot reach non-loopback peer {peer_addr}"
+                    ));
+                }
+                if explicit.is_ipv4() != peer_addr.is_ipv4() {
+                    return Err(format!(
+                        "explicit p2p_bind {explicit} address family mismatches peer {peer_addr}"
+                    ));
+                }
+                explicit
+            }
+            None => {
+                if peer_addr.ip().is_loopback() {
+                    match peer_addr {
+                        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+                    }
+                } else {
+                    match peer_addr {
+                        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+                    }
+                }
+            }
+        };
+
+        let preferred_route = preferred_route_for_addr(peer_addr);
+        let session_id = p2p_session_id(&sig.tenant_id, &sig.to_device_id, &sig.from_device_id);
+
+        let node = Arc::new(
+            UserSpaceUdpMeshNode::bind_unprivileged(
+                effective_bind,
+                session_id,
+                local_identity,
+                pinned_peers,
+            )
+            .await
+            .map_err(|e| format!("bind unprivileged udp mesh: {e}"))?,
+        );
+        let handler = self.data_handler.read().ok().and_then(|g| g.clone());
+        node.set_data_handler(handler);
+        let dedupe = self.shared_dedupe.read().ok().and_then(|g| g.clone());
+        node.set_shared_dedupe(dedupe);
+
+        ipc_state.set_p2p_status(P2pMeshState::ParallelDirectProbe, None);
+        ipc_state.set_active_region(sig.derp_region.clone());
+
+        let mut last_rtt = None;
+        for _ in 0..mmmux_core::p2p_mesh::PROMOTE_CONSECUTIVE_PROBES {
+            match node
+                .probe_peer_once(&sig.from_device_id, peer_addr, probe_timeout, None)
+                .await
+            {
+                Ok(rtt) => last_rtt = Some(rtt.as_secs_f64() * 1000.0),
+                Err(_) => break,
+            }
+        }
+
+        let state = node.state();
+        let rtt_ms = if state == P2pMeshState::DirectP2PPromoted {
+            node.last_rtt_ms().or(last_rtt)
+        } else {
+            None
+        };
+
+        let peer_gen = self.next_peer_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let promoted_state = if state == P2pMeshState::DirectP2PPromoted {
+            P2pMeshState::DirectP2PPromoted
+        } else {
+            P2pMeshState::RelayWssActive
+        };
+        let peer_entry = P2pPeerEndpointState {
+            device_id: sig.from_device_id.clone(),
+            peer_addr,
+            preferred_route,
+            state: promoted_state,
+            rtt_ms,
+            derp_region: sig.derp_region.clone(),
+            node: Arc::clone(&node),
+            peer_gen,
+        };
+        // Commit peer + responder shutdown handle + IPC projection atomically under
+        // strict lock order (`peers` -> `responder_shutdowns`).
+        if let Ok(mut guard) = self.peers.write() {
+            if state == P2pMeshState::DirectP2PPromoted {
+                let (stop_tx, stop_rx) = watch::channel(false);
+                let join_handle = Arc::clone(&node).serve_until_shutdown(stop_rx);
+                if let Ok(mut stops) = self.responder_shutdowns.lock() {
+                    stops.insert(
+                        sig.from_device_id.clone(),
+                        ResponderEntry {
+                            peer_gen,
+                            stop_tx,
+                            join_handle,
+                        },
+                    );
+                }
+                ipc_state.set_p2p_status(state, rtt_ms);
+            } else {
+                ipc_state.set_p2p_status(P2pMeshState::RelayWssActive, None);
+            }
+            guard.insert(sig.from_device_id.clone(), peer_entry.clone());
+            Self::sync_peer_computers_locked(&guard, ipc_state);
+        }
+        Ok(peer_entry)
+    }
+
+    /// Track an in-flight P2P frame for `1.5s` zero-drop WSS failover reconciliation.
+    #[allow(dead_code)]
+    pub fn track_inflight(&self, peer_device_id: &str, frame: TrackedInFlightFrame) {
+        if let Ok(guard) = self.peers.read()
+            && let Some(peer) = guard.get(peer_device_id)
+        {
+            peer.node.track_inflight(frame);
+        }
+    }
+
+    /// Run one `500ms` UDP heartbeat against `peer_device_id`. After 3 consecutive
+    /// misses (`1.5s`), demote cleanly to `RelayWssActive`, update `DaemonIpcState`,
+    /// and reconcile in-flight frames via `wss_port` (`PostSendUnknownFailClosed`
+    /// preserved for sent mutating frames; read-only/unsent frames re-dispatched).
+    pub async fn heartbeat_peer_once(
+        &self,
+        peer_device_id: &str,
+        ipc_state: &DaemonIpcState,
+        wss_port: &(dyn ResidentDirectPoolPort + Send + Sync),
+    ) -> Result<Option<Vec<CrossDeviceOutcome>>, String> {
+        let peer = self
+            .peer_state(peer_device_id)
+            .ok_or_else(|| format!("unknown p2p peer '{peer_device_id}'"))?;
+        let expected_gen = peer.peer_gen;
+        let expected_node = Arc::clone(&peer.node);
+        let reconciliation = expected_node
+            .run_heartbeat_once(peer_device_id, peer.peer_addr)
+            .await
+            .map_err(|e| format!("p2p heartbeat: {e}"))?;
+
+        let next_state = expected_node.state();
+        let next_rtt = expected_node.last_rtt_ms();
+        let mut stale = false;
+        let mut stop_entry: Option<ResponderEntry> = None;
+        if let Ok(mut guard) = self.peers.write() {
+            match guard.get_mut(peer_device_id) {
+                Some(entry)
+                    if entry.peer_gen == expected_gen
+                        && Arc::ptr_eq(&entry.node, &expected_node) =>
+                {
+                    entry.state = next_state;
+                    entry.rtt_ms = next_rtt;
+                    ipc_state.set_p2p_status(next_state, next_rtt);
+                    if next_state != P2pMeshState::DirectP2PPromoted
+                        && let Ok(mut stops) = self.responder_shutdowns.lock()
+                        && stops
+                            .get(peer_device_id)
+                            .is_some_and(|r| r.peer_gen == expected_gen)
+                    {
+                        stop_entry = stops.remove(peer_device_id);
+                    }
+                    Self::sync_peer_computers_locked(&guard, ipc_state);
+                }
+                _ => {
+                    stale = true;
+                }
+            }
+        } else {
+            stale = true;
+        }
+        if let Some(entry) = stop_entry {
+            let _ = entry.stop_tx.send(true);
+            entry.join_handle.abort();
+        }
+        if stale {
+            return Ok(None);
+        }
+
+        Ok(reconciliation.map(|rec| reconcile_with_wss_fallback(rec, wss_port)))
+    }
+
+    /// Run `500ms` UDP heartbeats across all currently promoted peers.
+    pub async fn heartbeat_all_promoted(
+        &self,
+        ipc_state: &DaemonIpcState,
+        wss_port: &(dyn ResidentDirectPoolPort + Send + Sync),
+    ) {
+        let promoted_ids: Vec<String> = self
+            .peers
+            .read()
+            .map(|g| {
+                g.values()
+                    .filter(|p| p.state == P2pMeshState::DirectP2PPromoted)
+                    .map(|p| p.device_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for peer_id in promoted_ids {
+            let _ = self
+                .heartbeat_peer_once(&peer_id, ipc_state, wss_port)
+                .await;
+        }
+    }
+}
+
+impl Drop for HostP2pMeshController {
+    fn drop(&mut self) {
+        if let Ok(stops) = self.responder_shutdowns.lock() {
+            for entry in stops.values() {
+                let _ = entry.stop_tx.send(true);
+                entry.join_handle.abort();
+            }
+        }
+    }
+}
+
+/// Production adapter bridging `mmmux_core`'s [`ResidentDirectPoolPort`] onto
+/// `v1.7.1`'s live [`crate::pool_slot::CrossDevicePoolSlot`] plus promoted tun-less
+/// UDP P2P routes from [`HostP2pMeshController`].
+///
+/// Resolves the slot per call (never capturing a stale `None` before lazy Link
+/// initialization) and preserves `v1.7.1` pre-send fallback vs post-send
+/// `unknown` fail-closed semantics.
+pub struct HostCrossDevicePoolAdapter {
+    slot: crate::pool_slot::CrossDevicePoolSlot,
+    p2p: Arc<HostP2pMeshController>,
+    mutation_dedupe: Arc<SharedMutationDedupeRegistry>,
+    wss_fallback: RwLock<Option<Arc<dyn ResidentDirectPoolPort + Send + Sync>>>,
+    p2p_rpc_timeout: Duration,
+}
+
+impl HostCrossDevicePoolAdapter {
+    #[allow(dead_code)]
+    pub fn new(
+        slot: crate::pool_slot::CrossDevicePoolSlot,
+        p2p: Arc<HostP2pMeshController>,
+    ) -> Self {
+        Self::with_shared_dedupe(slot, p2p, Arc::new(SharedMutationDedupeRegistry::default()))
+    }
+
+    pub fn with_shared_dedupe(
+        slot: crate::pool_slot::CrossDevicePoolSlot,
+        p2p: Arc<HostP2pMeshController>,
+        mutation_dedupe: Arc<SharedMutationDedupeRegistry>,
+    ) -> Self {
+        Self {
+            slot,
+            p2p,
+            mutation_dedupe,
+            wss_fallback: RwLock::new(None),
+            p2p_rpc_timeout: Duration::from_millis(500),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_wss_fallback(
+        &self,
+        fallback: Option<Arc<dyn ResidentDirectPoolPort + Send + Sync>>,
+    ) {
+        if let Ok(mut g) = self.wss_fallback.write() {
+            *g = fallback;
+        }
+    }
+
+    fn dispatch_pool_or_fallback(
+        &self,
+        route: DirectRoute,
+        req: &CrossDeviceDispatchRequest,
+    ) -> CrossDeviceOutcome {
+        let pool = {
+            let Ok(guard) = self.slot.read() else {
+                return CrossDeviceOutcome::NotDelivered {
+                    route,
+                    reason: "cross_device_pool_slot lock poisoned".to_owned(),
+                };
+            };
+            guard.as_ref().map(Arc::clone)
+        };
+        if let Some(pool) = pool
+            && route != DirectRoute::ManagedCloudRelay
+        {
+            let request_id = Value::String(req.client_request_id.clone());
+            let mut rpc = json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": req.method,
+                "params": req.payload,
+            });
+            if req.is_mutating
+                && let Some(args) = rpc
+                    .pointer_mut("/params/arguments")
+                    .and_then(Value::as_object_mut)
+                && !args.contains_key("client_request_id")
+            {
+                args.insert(
+                    "client_request_id".to_owned(),
+                    Value::String(req.client_request_id.clone()),
+                );
+            }
+
+            return match pool.dispatch_rpc(&req.target_device_or_alias, &rpc, &request_id) {
+                Ok(outcome) => {
+                    let mapped_route = match outcome.route.transport {
+                        crate::pool_slot::RemoteTransportRoute::TailnetDirect => {
+                            DirectRoute::TailnetDirect
+                        }
+                        crate::pool_slot::RemoteTransportRoute::Edge => {
+                            DirectRoute::DiyCloudflareEdge
+                        }
+                    };
+                    CrossDeviceOutcome::Delivered {
+                        route: mapped_route,
+                        result: outcome.response,
+                    }
+                }
+                Err(err) if err.delivery_state == "unknown" => {
+                    CrossDeviceOutcome::PostSendUnknownFailClosed {
+                        route,
+                        reason: format!("{}: {}", err.code, err.message),
+                    }
+                }
+                Err(err) => CrossDeviceOutcome::NotDelivered {
+                    route,
+                    reason: format!("{}: {}", err.code, err.message),
+                },
+            };
+        }
+
+        if let Ok(fb_guard) = self.wss_fallback.read()
+            && let Some(fb) = fb_guard.as_ref()
+        {
+            return fb.dispatch_on_route(route, req);
+        }
+
+        CrossDeviceOutcome::NotDelivered {
+            route,
+            reason: "cross_device_pool_unavailable".to_owned(),
+        }
+    }
+
+    /// Async dispatch prioritizing promoted tun-less UDP P2P before falling back
+    /// on pre-send `NotDelivered` to `CrossDevicePool` / WSS, while strictly
+    /// preserving `PostSendUnknownFailClosed` with zero write replay.
+    #[allow(dead_code)]
+    pub async fn dispatch_async(&self, req: &CrossDeviceDispatchRequest) -> CrossDeviceOutcome {
+        self.dispatch_async_with_context(
+            req,
+            &IngressAuthority::LocalLoopbackOrIpc,
+            "local",
+            "host_adapter",
+        )
+        .await
+    }
+
+    /// Context-aware async cross-device dispatch enforcing the RC1 cross-hop
+    /// taint invariant (`hosted_secondary_hop_forbidden`) and canonical 5-tuple dedupe.
+    #[allow(dead_code)]
+    pub async fn dispatch_async_with_context(
+        &self,
+        req: &CrossDeviceDispatchRequest,
+        authority: &IngressAuthority,
+        tenant_id: &str,
+        caller_principal: &str,
+    ) -> CrossDeviceOutcome {
+        if !authority.allows_secondary_cross_device_hop() {
+            return CrossDeviceOutcome::NotDelivered {
+                route: DirectRoute::ManagedCloudRelay,
+                reason: "hosted_secondary_hop_forbidden: secondary cross-device forwarding from HostedCloudRelay is forbidden".to_owned(),
+            };
+        }
+        let safety = match canonicalize_dispatch_safety(req) {
+            Ok(s) => s,
+            Err(reason) => {
+                return CrossDeviceOutcome::NotDelivered {
+                    route: DirectRoute::ManagedCloudRelay,
+                    reason,
+                };
+            }
+        };
+        let mut canonical_req = req.clone();
+        canonical_req.is_mutating = safety.is_mutating;
+        canonical_req.required_dedupe_kind = safety.required_dedupe_kind.to_owned();
+        if let Some(canon_cid) = safety.business_id.clone() {
+            canonical_req.client_request_id = canon_cid;
+        }
+
+        let digest = dispatch_request_digest_b64(&canonical_req.method, &canonical_req.payload);
+        let now = unix_now();
+        let mut inflight_guard = if canonical_req.is_mutating {
+            let dedupe_key = match SharedDedupeKey::try_new(
+                tenant_id,
+                caller_principal,
+                &canonical_req.target_device_or_alias,
+                &safety.canonical_tool_name,
+                &canonical_req.client_request_id,
+            ) {
+                Ok(k) => k,
+                Err(reason) => {
+                    return CrossDeviceOutcome::NotDelivered {
+                        route: DirectRoute::ManagedCloudRelay,
+                        reason,
+                    };
+                }
+            };
+            match self
+                .mutation_dedupe
+                .begin_or_lookup_key(&dedupe_key, &digest, now)
+            {
+                SharedDedupeLookup::Proceed => Some(OwnedInFlightDedupeGuard::new(
+                    Arc::clone(&self.mutation_dedupe),
+                    dedupe_key,
+                )),
+                SharedDedupeLookup::ReplayCached(result) => {
+                    return CrossDeviceOutcome::Delivered {
+                        route: DirectRoute::ManagedCloudRelay,
+                        result,
+                    };
+                }
+                SharedDedupeLookup::InFlightDuplicate => {
+                    return CrossDeviceOutcome::InFlightDuplicate {
+                        route: DirectRoute::ManagedCloudRelay,
+                        reason: format!(
+                            "mutating request '{}' already in-flight",
+                            canonical_req.client_request_id
+                        ),
+                    };
+                }
+                SharedDedupeLookup::UnknownPostSend(reason) => {
+                    return CrossDeviceOutcome::PostSendUnknownFailClosed {
+                        route: DirectRoute::ManagedCloudRelay,
+                        reason,
+                    };
+                }
+                SharedDedupeLookup::Conflict(reason) => {
+                    return CrossDeviceOutcome::NotDelivered {
+                        route: DirectRoute::ManagedCloudRelay,
+                        reason,
+                    };
+                }
+                SharedDedupeLookup::CapacityExhausted => {
+                    return CrossDeviceOutcome::DedupeCapacityExhausted {
+                        route: DirectRoute::ManagedCloudRelay,
+                        reason: "shared mutation dedupe registry full of unexpired entries"
+                            .to_owned(),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
+        let routes = self.candidate_routes(&canonical_req.target_device_or_alias);
+        if routes.is_empty() {
+            if let Some(guard) = inflight_guard {
+                guard.abort_pre_send();
+            }
+            return CrossDeviceOutcome::NotDelivered {
+                route: DirectRoute::ManagedCloudRelay,
+                reason: format!(
+                    "no routes available for '{}'",
+                    canonical_req.target_device_or_alias
+                ),
+            };
+        }
+
+        if let Some(g) = inflight_guard.as_mut() {
+            g.mark_side_effect_started();
+        }
+        let mut final_outcome = CrossDeviceOutcome::NotDelivered {
+            route: DirectRoute::ManagedCloudRelay,
+            reason: "all routes failed before send".to_owned(),
+        };
+        for route in routes {
+            let outcome = if self
+                .p2p
+                .promoted_route_for(&canonical_req.target_device_or_alias)
+                == Some(route)
+            {
+                let udp_out = self
+                    .p2p
+                    .dispatch_data_rpc(&canonical_req, self.p2p_rpc_timeout)
+                    .await;
+                match udp_out {
+                    ok @ CrossDeviceOutcome::Delivered { .. } => {
+                        final_outcome = ok;
+                        break;
+                    }
+                    fail @ (CrossDeviceOutcome::PostSendUnknownFailClosed { .. }
+                    | CrossDeviceOutcome::InFlightDuplicate { .. }
+                    | CrossDeviceOutcome::DedupeCapacityExhausted { .. }) => {
+                        final_outcome = fail;
+                        break;
+                    }
+                    nd @ CrossDeviceOutcome::NotDelivered { .. } => {
+                        if route == DirectRoute::TailnetDirect {
+                            self.dispatch_pool_or_fallback(route, &canonical_req)
+                        } else {
+                            nd
+                        }
+                    }
+                }
+            } else {
+                self.dispatch_pool_or_fallback(route, &canonical_req)
+            };
+
+            match outcome {
+                ok @ CrossDeviceOutcome::Delivered { .. } => {
+                    final_outcome = ok;
+                    break;
+                }
+                fail @ (CrossDeviceOutcome::PostSendUnknownFailClosed { .. }
+                | CrossDeviceOutcome::InFlightDuplicate { .. }
+                | CrossDeviceOutcome::DedupeCapacityExhausted { .. }) => {
+                    final_outcome = fail;
+                    break;
+                }
+                nd @ CrossDeviceOutcome::NotDelivered { .. } => {
+                    final_outcome = nd;
+                }
+            }
+        }
+
+        if let Some(guard) = inflight_guard {
+            let done_now = unix_now();
+            match &final_outcome {
+                CrossDeviceOutcome::Delivered { result, .. } => {
+                    guard.complete(result.clone(), done_now);
+                }
+                CrossDeviceOutcome::PostSendUnknownFailClosed { reason, .. } => {
+                    guard.mark_post_send_unknown(reason.clone(), done_now);
+                }
+                CrossDeviceOutcome::NotDelivered { .. }
+                | CrossDeviceOutcome::InFlightDuplicate { .. }
+                | CrossDeviceOutcome::DedupeCapacityExhausted { .. } => {
+                    guard.abort_pre_send();
+                }
+            }
+        }
+
+        final_outcome
+    }
+}
+
+impl ResidentDirectPoolPort for HostCrossDevicePoolAdapter {
+    fn candidate_routes(&self, target_device_or_alias: &str) -> Vec<DirectRoute> {
+        let mut routes = Vec::new();
+        if let Some(promoted) = self.p2p.promoted_route_for(target_device_or_alias) {
+            routes.push(promoted);
+        }
+        let has_pool = self.slot.read().ok().is_some_and(|guard| guard.is_some());
+        if has_pool {
+            for r in [DirectRoute::TailnetDirect, DirectRoute::DiyCloudflareEdge] {
+                if !routes.contains(&r) {
+                    routes.push(r);
+                }
+            }
+        }
+        if let Ok(fb_guard) = self.wss_fallback.read()
+            && let Some(fb) = fb_guard.as_ref()
+        {
+            for r in fb.candidate_routes(target_device_or_alias) {
+                if !routes.contains(&r) {
+                    routes.push(r);
+                }
+            }
+        }
+        routes
+    }
+
+    fn dispatch_on_route(
+        &self,
+        route: DirectRoute,
+        req: &CrossDeviceDispatchRequest,
+    ) -> CrossDeviceOutcome {
+        let safety = match canonicalize_dispatch_safety(req) {
+            Ok(s) => s,
+            Err(reason) => return CrossDeviceOutcome::NotDelivered { route, reason },
+        };
+        let mut canonical_req = req.clone();
+        canonical_req.is_mutating = safety.is_mutating;
+        canonical_req.required_dedupe_kind = safety.required_dedupe_kind.to_owned();
+
+        if self
+            .p2p
+            .promoted_route_for(&canonical_req.target_device_or_alias)
+            == Some(route)
+        {
+            let udp_out = match tokio::runtime::Handle::try_current() {
+                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| {
+                        h.block_on(
+                            self.p2p
+                                .dispatch_data_rpc(&canonical_req, self.p2p_rpc_timeout),
+                        )
+                    })
+                }
+                Ok(_) => CrossDeviceOutcome::NotDelivered {
+                    route,
+                    reason: "udp p2p sync dispatch requires multi_thread tokio runtime; use dispatch_async".to_owned(),
+                },
+                Err(_) => match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(
+                        self.p2p
+                            .dispatch_data_rpc(&canonical_req, self.p2p_rpc_timeout),
+                    ),
+                    Err(e) => CrossDeviceOutcome::NotDelivered {
+                        route,
+                        reason: format!("build tokio runtime for udp p2p dispatch: {e}"),
+                    },
+                },
+            };
+            match udp_out {
+                ok @ CrossDeviceOutcome::Delivered { .. } => return ok,
+                fail @ (CrossDeviceOutcome::PostSendUnknownFailClosed { .. }
+                | CrossDeviceOutcome::InFlightDuplicate { .. }
+                | CrossDeviceOutcome::DedupeCapacityExhausted { .. }) => return fail,
+                nd @ CrossDeviceOutcome::NotDelivered { .. } => {
+                    if route != DirectRoute::TailnetDirect {
+                        return nd;
+                    }
+                }
+            }
+        }
+
+        self.dispatch_pool_or_fallback(route, &canonical_req)
+    }
+}
+
+/// Tracked background `run_command` entry scoped by `(tenant_id, session_epoch, caller_principal)`.
+pub struct BackgroundCommandEntry {
+    pub tenant_id: String,
+    pub session_epoch: u64,
+    pub caller_principal: String,
+    pub workspace_root: Option<PathBuf>,
+    pub cancel_tx: watch::Sender<bool>,
+    pub outcome: Arc<Mutex<Option<Value>>>,
+    pub join_handle: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+struct ActiveExecHandle {
+    workspace_root: PathBuf,
+    pgid: Option<libc::pid_t>,
+    cancel_tx: watch::Sender<bool>,
+    reaped_tx: watch::Sender<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunCommandMode {
+    Start { command: String, cwd: String },
+    Continue { run_id: String },
+    Stop { run_id: String },
+}
+
+/// Validate that `run_command` specifies exactly one of `command`,
+/// `continue_run_id`, or `stop_run_id` (with non-empty `cwd` for `command`).
+pub fn validate_run_command_mutex(args: &Value) -> Result<RunCommandMode, String> {
+    let cmd = args
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cont = args
+        .get("continue_run_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let stop = args
+        .get("stop_run_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let count = [cmd.is_some(), cont.is_some(), stop.is_some()]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+    if count != 1 {
+        return Err(
+            "run_command requires exactly one of command, continue_run_id, or stop_run_id"
+                .to_owned(),
+        );
+    }
+    if let Some(c) = cmd {
+        let Some(cwd) = args
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err("run_command requires cwd".to_owned());
+        };
+        Ok(RunCommandMode::Start {
+            command: c.to_owned(),
+            cwd: cwd.to_owned(),
+        })
+    } else if let Some(id) = cont {
+        Ok(RunCommandMode::Continue {
+            run_id: id.to_owned(),
+        })
+    } else {
+        Ok(RunCommandMode::Stop {
+            run_id: stop.unwrap_or("").to_owned(),
+        })
+    }
+}
+
+/// Module-private proof that a shell execution request passed Gate 4
+/// (`ScopedAutomationRule`) or Gate 5 (`LocalApprovalGate`), bound to the
+/// pinned workspace root descriptor and exact command string.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct ExecAuthorizationProof {
+    #[cfg(unix)]
+    pinned_root: Arc<PinnedWorkspaceRoot>,
+    canon_root: PathBuf,
+    command: String,
+}
+
+#[cfg(unix)]
+type DirMutationLockMap = BTreeMap<(u64, u64), Arc<tokio::sync::Mutex<()>>>;
+
+/// Persistent local terminal session backed by an in-memory ring/notification
+/// buffer and optional Unix PTY fd whose lifetime outlives individual `PtyAttachV2`
+/// bridges (`detach()` never kills the underlying shell).
+pub struct LocalPtySession {
+    generation: AtomicU64,
+    alive: AtomicBool,
+    output_eof: AtomicBool,
+    input_eof_closed: AtomicBool,
+    cols: Mutex<u16>,
+    rows: Mutex<u16>,
+    output_buf: Mutex<std::collections::VecDeque<u8>>,
+    output_notify: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    written_inputs: Mutex<Vec<u8>>,
+    resize_history: Mutex<Vec<(u16, u16)>>,
+    #[cfg(unix)]
+    pty_master: Mutex<Option<std::os::fd::OwnedFd>>,
+}
+
+impl LocalPtySession {
+    pub fn new(_terminal_id: impl Into<String>) -> Self {
+        Self {
+            generation: AtomicU64::new(1),
+            alive: AtomicBool::new(true),
+            output_eof: AtomicBool::new(false),
+            input_eof_closed: AtomicBool::new(false),
+            cols: Mutex::new(80),
+            rows: Mutex::new(24),
+            output_buf: Mutex::new(std::collections::VecDeque::new()),
+            output_notify: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            written_inputs: Mutex::new(Vec::new()),
+            resize_history: Mutex::new(Vec::new()),
+            #[cfg(unix)]
+            pty_master: Mutex::new(None),
+        }
+    }
+
+    pub fn push_output(&self, bytes: &[u8]) {
+        const MAX_OUTPUT_RING_BYTES: usize = 256 * 1024;
+        if bytes.is_empty() {
+            return;
+        }
+        {
+            let mut buf = self.output_buf.lock().unwrap_or_else(|e| e.into_inner());
+            if bytes.len() >= MAX_OUTPUT_RING_BYTES {
+                buf.clear();
+                buf.extend(&bytes[bytes.len() - MAX_OUTPUT_RING_BYTES..]);
+            } else {
+                let overflow = (buf.len() + bytes.len()).saturating_sub(MAX_OUTPUT_RING_BYTES);
+                if overflow > 0 {
+                    buf.drain(..overflow);
+                }
+                buf.extend(bytes);
+            }
+        }
+        self.output_notify.notify_waiters();
+    }
+
+    pub fn mark_output_eof(&self) {
+        self.output_eof.store(true, Ordering::Release);
+        self.output_notify.notify_waiters();
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn take_written_input(&self) -> Vec<u8> {
+        let mut guard = self
+            .written_inputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+}
+
+struct LocalPtySessionHandle {
+    session: Arc<LocalPtySession>,
+}
+
+impl PtyTerminalHandle for LocalPtySessionHandle {
+    fn terminal_generation(&self) -> u64 {
+        self.session.generation.load(Ordering::Acquire)
+    }
+
+    fn read_output(
+        &self,
+        max_bytes: usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PtyReadOutcome, String>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            loop {
+                let notified = self.session.output_notify.notified();
+                {
+                    let mut buf = self
+                        .session
+                        .output_buf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !buf.is_empty() {
+                        let take = buf.len().min(max_bytes.max(1));
+                        let chunk: Vec<u8> = buf.drain(..take).collect();
+                        return Ok(PtyReadOutcome::Data(chunk));
+                    }
+                    if self.session.output_eof.load(Ordering::Acquire) {
+                        return Ok(PtyReadOutcome::Eof);
+                    }
+                }
+                notified.await;
+            }
+        })
+    }
+
+    fn write_input(&self, data: &[u8]) -> Result<(), String> {
+        if !self.session.is_alive() {
+            return Err("terminal session is not alive".to_owned());
+        }
+        #[cfg(not(any(unix, test)))]
+        let _ = data;
+        #[cfg(test)]
+        {
+            let mut guard = self
+                .session
+                .written_inputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.extend_from_slice(data);
+        }
+        #[cfg(unix)]
+        if let Ok(guard) = self.session.pty_master.lock()
+            && let Some(ref fd) = *guard
+        {
+            use std::os::fd::AsRawFd as _;
+            let mut off = 0usize;
+            while off < data.len() {
+                let rc = unsafe {
+                    libc::write(
+                        fd.as_raw_fd(),
+                        data[off..].as_ptr().cast::<libc::c_void>(),
+                        data.len() - off,
+                    )
+                };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(format!("pty write failed: {err}"));
+                }
+                off += rc as usize;
+            }
+        }
+        Ok(())
+    }
+
+    fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        if let Ok(mut c) = self.session.cols.lock() {
+            *c = cols;
+        }
+        if let Ok(mut r) = self.session.rows.lock() {
+            *r = rows;
+        }
+        if let Ok(mut hist) = self.session.resize_history.lock() {
+            hist.push((cols, rows));
+        }
+        #[cfg(unix)]
+        if let Ok(guard) = self.session.pty_master.lock()
+            && let Some(ref fd) = *guard
+        {
+            use std::os::fd::AsRawFd as _;
+            let ws = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            let _ = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+        }
+        Ok(())
+    }
+
+    fn close_input_eof(&self) -> Result<(), String> {
+        self.session.input_eof_closed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn detach(&self) {
+        // Non-destructive detach: leave underlying shell/session alive.
+    }
+}
+
+/// Registry of live local terminal sessions backing [`PtyAttachHostManager`].
+#[derive(Default)]
+pub struct LocalPtySessionRegistry {
+    sessions: Mutex<BTreeMap<String, Arc<LocalPtySession>>>,
+}
+
+impl LocalPtySessionRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub fn register_session(&self, terminal_id: impl Into<String>) -> Arc<LocalPtySession> {
+        let tid = terminal_id.into();
+        let session = Arc::new(LocalPtySession::new(tid.clone()));
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(tid, Arc::clone(&session));
+        session
+    }
+
+    pub fn get_session(&self, terminal_id: &str) -> Option<Arc<LocalPtySession>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(terminal_id)
+            .cloned()
+    }
+
+    #[cfg(unix)]
+    pub fn spawn_shell_session(
+        &self,
+        terminal_id: impl Into<String>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Arc<LocalPtySession>, String> {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        let tid = terminal_id.into();
+        let mut master_raw: libc::c_int = -1;
+        let mut slave_raw: libc::c_int = -1;
+        if unsafe {
+            libc::openpty(
+                &mut master_raw,
+                &mut slave_raw,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } != 0
+        {
+            return Err(format!("openpty: {}", std::io::Error::last_os_error()));
+        }
+        let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
+        let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let _ = unsafe { libc::ioctl(master_fd.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(format!(
+                "fork pty shell: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if pid == 0 {
+            drop(master_fd);
+            unsafe {
+                libc::setsid();
+                #[cfg(target_env = "musl")]
+                libc::ioctl(slave_raw, libc::TIOCSCTTY as libc::c_int, 0);
+                #[cfg(not(target_env = "musl"))]
+                libc::ioctl(slave_raw, libc::TIOCSCTTY as libc::c_ulong, 0);
+                libc::dup2(slave_raw, libc::STDIN_FILENO);
+                libc::dup2(slave_raw, libc::STDOUT_FILENO);
+                libc::dup2(slave_raw, libc::STDERR_FILENO);
+                if slave_raw > 2 {
+                    libc::close(slave_raw);
+                }
+                let sh = c"/bin/sh";
+                let arg0 = c"sh";
+                let argv = [arg0.as_ptr(), std::ptr::null()];
+                libc::execvp(sh.as_ptr(), argv.as_ptr());
+                libc::_exit(127);
+            }
+        }
+        drop(slave_fd);
+
+        let session = Arc::new(LocalPtySession::new(tid.clone()));
+        if let Ok(mut c) = session.cols.lock() {
+            *c = cols;
+        }
+        if let Ok(mut r) = session.rows.lock() {
+            *r = rows;
+        }
+        let read_raw = unsafe { libc::dup(master_fd.as_raw_fd()) };
+        if read_raw >= 0 {
+            let read_fd = unsafe { OwnedFd::from_raw_fd(read_raw) };
+            let session_reader = Arc::clone(&session);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let rc = unsafe {
+                        libc::read(
+                            read_fd.as_raw_fd(),
+                            buf.as_mut_ptr().cast::<libc::c_void>(),
+                            buf.len(),
+                        )
+                    };
+                    if rc > 0 {
+                        session_reader.push_output(&buf[..rc as usize]);
+                    } else if rc == 0 {
+                        session_reader.mark_output_eof();
+                        break;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        session_reader.mark_output_eof();
+                        break;
+                    }
+                }
+            });
+        }
+        if let Ok(mut g) = session.pty_master.lock() {
+            *g = Some(master_fd);
+        }
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(tid, Arc::clone(&session));
+        Ok(session)
+    }
+}
+
+impl PtyTerminalBackend for LocalPtySessionRegistry {
+    fn terminal_generation(&self, terminal_id: &str) -> Result<u64, String> {
+        let session = self
+            .get_session(terminal_id)
+            .ok_or_else(|| format!("unknown terminal_id '{terminal_id}'"))?;
+        if !session.is_alive() {
+            return Err(format!("terminal '{terminal_id}' is not alive"));
+        }
+        Ok(session.generation.load(Ordering::Acquire))
+    }
+
+    fn open_session(&self, spec: PtyOpenSpec) -> Result<Arc<dyn PtyTerminalHandle>, String> {
+        let session = self
+            .get_session(&spec.terminal_id)
+            .ok_or_else(|| format!("unknown terminal_id '{}'", spec.terminal_id))?;
+        if !session.is_alive() {
+            return Err(format!("terminal '{}' is not alive", spec.terminal_id));
+        }
+        let handle = Arc::new(LocalPtySessionHandle { session });
+        let _ = handle.resize(spec.cols, spec.rows);
+        Ok(handle)
+    }
+}
+
+/// Shared Host-owned `v2.0` runtime state: single `LocalGuardPipeline`,
+/// verified `EntitlementTicket`, live pool adapter, and `mmmuxd.sock` IPC state.
+pub struct HostV2Runtime {
+    pub guard: Arc<LocalGuardPipeline>,
+    pub entitlement: Arc<RwLock<EntitlementTicket>>,
+    pub pool_slot: crate::pool_slot::CrossDevicePoolSlot,
+    pub local_device_id: Option<String>,
+    pub p2p: Arc<HostP2pMeshController>,
+    pub mutation_dedupe: Arc<SharedMutationDedupeRegistry>,
+    pub pool_adapter: Arc<HostCrossDevicePoolAdapter>,
+    pub ipc_state: Arc<DaemonIpcState>,
+    pub pty_backend: Arc<LocalPtySessionRegistry>,
+    pub pty_attach: Arc<PtyAttachHostManager>,
+    pub bg_commands: Mutex<BTreeMap<String, BackgroundCommandEntry>>,
+    #[cfg(unix)]
+    active_exec_commands: Arc<Mutex<BTreeMap<u64, ActiveExecHandle>>>,
+    #[cfg(target_os = "macos")]
+    next_exec_seq: AtomicU64,
+    #[cfg(unix)]
+    pub dir_mutation_locks: Mutex<DirMutationLockMap>,
+    next_session_epoch: AtomicU64,
+    next_bg_run_seq: AtomicU64,
+}
+
+impl HostV2Runtime {
+    pub fn new(
+        pool_slot: crate::pool_slot::CrossDevicePoolSlot,
+        local_device_id: Option<String>,
+    ) -> Self {
+        let now = unix_now();
+        let default_ticket = EntitlementTicket {
+            v: 1,
+            kid: "ed25519:local_free_starter".to_owned(),
+            jti: format!("ent_local_{now}"),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: local_device_id
+                .clone()
+                .unwrap_or_else(|| "local_free_tenant".to_owned()),
+            tier: PlanTier::FreeStarter,
+            max_devices: 1,
+            device_rank: 1,
+            capabilities: EntitlementTicket::free_starter_capabilities(),
+            iat: now,
+            exp: now + 3600,
+            offline_grace_until: now + 86400,
+        };
+        let guard = Arc::new(LocalGuardPipeline::new(Vec::new(), Vec::new()));
+        let p2p = Arc::new(HostP2pMeshController::new());
+        let mutation_dedupe = Arc::new(SharedMutationDedupeRegistry::default());
+        p2p.set_shared_dedupe(Some(Arc::clone(&mutation_dedupe)));
+        let pool_adapter = Arc::new(HostCrossDevicePoolAdapter::with_shared_dedupe(
+            pool_slot.clone(),
+            Arc::clone(&p2p),
+            Arc::clone(&mutation_dedupe),
+        ));
+        let ipc_state = Arc::new(DaemonIpcState::with_shared_dedupe(
+            Arc::clone(&guard),
+            Arc::clone(&pool_adapter) as Arc<dyn ResidentDirectPoolPort + Send + Sync>,
+            Arc::clone(&mutation_dedupe),
+            default_ticket.clone(),
+            Vec::new(),
+            ConnectMode::DiyCloudflare,
+        ));
+        let entitlement = Arc::new(RwLock::new(default_ticket));
+        let pty_backend = Arc::new(LocalPtySessionRegistry::new());
+        let pty_attach = Arc::new(PtyAttachHostManager::new(
+            Arc::clone(&guard),
+            Arc::clone(&entitlement),
+            local_device_id
+                .clone()
+                .unwrap_or_else(|| "dev_local".to_owned()),
+            Arc::clone(&pty_backend) as Arc<dyn PtyTerminalBackend>,
+        ));
+        ipc_state.set_pty_attach(Some(Arc::clone(&pty_attach)));
+        Self {
+            guard,
+            entitlement,
+            pool_slot,
+            local_device_id,
+            p2p,
+            mutation_dedupe,
+            pool_adapter,
+            ipc_state,
+            pty_backend,
+            pty_attach,
+            bg_commands: Mutex::new(BTreeMap::new()),
+            #[cfg(unix)]
+            active_exec_commands: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(target_os = "macos")]
+            next_exec_seq: AtomicU64::new(1),
+            #[cfg(unix)]
+            dir_mutation_locks: Mutex::new(BTreeMap::new()),
+            next_session_epoch: AtomicU64::new(1),
+            next_bg_run_seq: AtomicU64::new(1),
+        }
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    pub fn authorize_workspace(&self, raw: &Path) -> Result<Arc<PinnedWorkspaceRoot>, String> {
+        self.guard.authorize_workspace_pinned(raw)
+    }
+
+    #[cfg(not(unix))]
+    #[allow(dead_code)]
+    pub fn authorize_workspace(&self, raw: &Path) -> Result<PathBuf, String> {
+        self.guard.authorize_workspace(raw)
+    }
+
+    /// Atomically revoke `raw` from `guard.pinned_workspaces` and
+    /// `guard.authorized_workspaces`, and terminate/fence any active commands
+    /// rooted in that workspace.
+    #[allow(dead_code)]
+    pub fn revoke_workspace(&self, raw: &Path) -> Result<bool, String> {
+        let Some(revoked_root) = self.guard.revoke_workspace(raw)? else {
+            return Ok(false);
+        };
+        #[cfg(unix)]
+        {
+            let mut pgids_to_kill = Vec::new();
+            if let Ok(active) = self.active_exec_commands.lock() {
+                for handle in active.values() {
+                    if handle.workspace_root == revoked_root
+                        || handle.workspace_root.starts_with(&revoked_root)
+                    {
+                        let _ = handle.cancel_tx.send(true);
+                        if let Some(pgid) = handle.pgid
+                            && pgid > 1
+                        {
+                            pgids_to_kill.push(pgid);
+                        }
+                    }
+                }
+            }
+            for pgid in pgids_to_kill {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+            }
+        }
+        if let Ok(bgs) = self.bg_commands.lock() {
+            for entry in bgs.values() {
+                if entry
+                    .workspace_root
+                    .as_ref()
+                    .is_some_and(|r| r == &revoked_root || r.starts_with(&revoked_root))
+                {
+                    let _ = entry.cancel_tx.send(true);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Install the async workspace revocation handler on `ipc_state` so IPC
+    /// `workspaces.revoke` drains both filesystem leases and active child processes.
+    pub fn install_workspace_revocation_handler(self: &Arc<Self>) {
+        let rt_weak = Arc::downgrade(self);
+        self.ipc_state
+            .set_workspace_revocation_handler(Some(Arc::new(move |path: &Path| {
+                let path_owned = path.to_path_buf();
+                let rt_opt = rt_weak.upgrade();
+                Box::pin(async move {
+                    let Some(rt) = rt_opt else {
+                        return Err("host runtime dropped".to_owned());
+                    };
+                    rt.revoke_workspace_async(&path_owned, Duration::from_secs(5))
+                        .await
+                })
+            })));
+    }
+
+    /// Asynchronously revoke `raw`, draining active `WorkspaceRootLease` operations
+    /// and waiting for all active sandboxed child processes rooted in the workspace
+    /// to terminate and be reaped within `drain_timeout`.
+    pub async fn revoke_workspace_async(
+        self: &Arc<Self>,
+        raw: &Path,
+        drain_timeout: Duration,
+    ) -> Result<Option<PathBuf>, String> {
+        // Phase 1: Atomically close new admissions under pinned_workspaces.write()
+        // and mark root_activity revoking BEFORE snapshotting active execs.
+        let (removed, drain_key, revoke_gen) = self.guard.begin_revoke_workspace(raw)?;
+        let canon_target = drain_key.clone();
+
+        #[cfg(unix)]
+        let exec_waiters: Vec<(Option<libc::pid_t>, watch::Receiver<bool>)> = {
+            let mut waiters = Vec::new();
+            if let Ok(active) = self.active_exec_commands.lock() {
+                for handle in active.values() {
+                    if handle.workspace_root == canon_target
+                        || handle.workspace_root.starts_with(&canon_target)
+                        || handle.workspace_root == raw
+                    {
+                        let _ = handle.cancel_tx.send(true);
+                        waiters.push((handle.pgid, handle.reaped_tx.subscribe()));
+                    }
+                }
+            }
+            waiters
+        };
+
+        if let Ok(bgs) = self.bg_commands.lock() {
+            for entry in bgs.values() {
+                if entry
+                    .workspace_root
+                    .as_ref()
+                    .is_some_and(|r| r == &canon_target || r.starts_with(&canon_target) || r == raw)
+                {
+                    let _ = entry.cancel_tx.send(true);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        for (pgid_opt, _) in &exec_waiters {
+            if let Some(pgid) = pgid_opt
+                && *pgid > 1
+            {
+                unsafe {
+                    libc::kill(-*pgid, libc::SIGTERM);
+                }
+            }
+        }
+
+        self.guard
+            .drain_revoking_workspace(&drain_key, revoke_gen, drain_timeout)
+            .await?;
+
+        #[cfg(unix)]
+        {
+            let deadline = tokio::time::Instant::now() + drain_timeout;
+            for (pgid_opt, mut reaped_rx) in exec_waiters {
+                while !*reaped_rx.borrow() {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        if let Some(pgid) = pgid_opt
+                            && pgid > 1
+                        {
+                            unsafe {
+                                libc::kill(-pgid, libc::SIGKILL);
+                            }
+                        }
+                        return Err("revocation incomplete: active exec child did not exit within drain timeout".to_owned());
+                    }
+                    if tokio::time::timeout(deadline - now, reaped_rx.changed())
+                        .await
+                        .is_err()
+                    {
+                        return Err(
+                            "revocation incomplete: active exec child reap timed out".to_owned()
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(removed)
+    }
+
+    /// Unified admitted MCP tool execution path for stdio and HTTP transports.
+    ///
+    /// Checks kill-switch first, compiles consumer requests, computes post-compile
+    /// canonical dedupe digests, enforces `SharedMutationDedupeRegistry` + Gates 0–5,
+    /// and returns the **bare tool result `Value`** (never wrapped in a JSON-RPC envelope).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_admitted_tool_call(
+        &self,
+        authority: &IngressAuthority,
+        req_id: Value,
+        raw_tool_name: &str,
+        raw_args: &Value,
+        default_profile: Option<ToolProfile>,
+        caller_principal: &str,
+        device_id: &str,
+        session_scope: Option<(&str, u64)>,
+        hold_timeout: Duration,
+    ) -> Value {
+        if self.guard.kill_switch.is_engaged() {
+            return mcp_bare_tool_error("kill_switch_engaged", "mmmux kill switch is engaged");
+        }
+
+        let client_request_id =
+            mmmux_core::direct_pool_port::extract_business_client_request_id(raw_args);
+        let raw_req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id.clone(),
+            "method": "tools/call",
+            "params": {
+                "name": raw_tool_name,
+                "arguments": raw_args,
+            }
+        });
+        let compiled = match compile_consumer_tool_request(&raw_req, self) {
+            Ok(ConsumerCompiledAction::DispatchMcp(c)) => c,
+            Ok(ConsumerCompiledAction::DirectResponse(resp)) => {
+                return normalize_to_bare_tool_result(resp);
+            }
+            Err(err_resp) => {
+                return normalize_to_bare_tool_result(err_resp);
+            }
+        };
+
+        let compiled_name = compiled
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .unwrap_or(raw_tool_name)
+            .to_owned();
+        let compiled_args = compiled
+            .pointer("/params/arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let is_mutating =
+            mmmux_core::direct_pool_port::classify_dispatch_mutation("tools/call", &compiled).0;
+        let tenant_id = session_scope.map_or("local_standalone", |(t, _)| t);
+        let mut active_dedupe_key: Option<mmmux_core::direct_pool_port::SharedDedupeKey> = None;
+
+        if is_mutating && let Some(cid) = client_request_id {
+            let digest = mmmux_core::direct_pool_port::canonical_compiled_digest_b64(
+                &compiled_name,
+                &compiled_args,
+            );
+            let key = mmmux_core::direct_pool_port::SharedDedupeKey::new(
+                tenant_id,
+                caller_principal,
+                device_id,
+                mmmux_core::direct_pool_port::normalize_tool_name_for_dedupe(&compiled_name),
+                cid,
+            );
+            match self
+                .mutation_dedupe
+                .begin_or_lookup_key(&key, &digest, unix_now())
+            {
+                mmmux_core::direct_pool_port::SharedDedupeLookup::Proceed => {
+                    active_dedupe_key = Some(key);
+                }
+                mmmux_core::direct_pool_port::SharedDedupeLookup::ReplayCached(cached) => {
+                    return normalize_to_bare_tool_result(cached);
+                }
+                mmmux_core::direct_pool_port::SharedDedupeLookup::InFlightDuplicate => {
+                    return mcp_bare_tool_error(
+                        "in_flight_duplicate",
+                        "request with same client_request_id is already in flight",
+                    );
+                }
+                mmmux_core::direct_pool_port::SharedDedupeLookup::Conflict(msg) => {
+                    return mcp_bare_tool_error("dedupe_conflict", msg);
+                }
+                mmmux_core::direct_pool_port::SharedDedupeLookup::UnknownPostSend(msg) => {
+                    return mcp_bare_tool_error("post_send_unknown_fail_closed", msg);
+                }
+                mmmux_core::direct_pool_port::SharedDedupeLookup::CapacityExhausted => {
+                    return mcp_bare_tool_error(
+                        "dedupe_capacity_exhausted",
+                        "mutation dedupe registry is full",
+                    );
+                }
+            }
+        }
+
+        let (guard_err, exec_proof) = self
+            .guard_mcp_tool_call_with_ingress_and_hold_hook_and_exec_proof(
+                authority,
+                &compiled,
+                default_profile,
+                caller_principal,
+                device_id,
+                session_scope,
+                hold_timeout,
+                |_, _| {},
+            )
+            .await;
+
+        if let Some(err_resp) = guard_err {
+            if let Some(ref key) = active_dedupe_key {
+                self.mutation_dedupe.abort_pre_send_key(key);
+            }
+            return normalize_to_bare_tool_result(err_resp);
+        }
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let result = normalize_to_bare_tool_result(
+            execute_local_sandboxed_mcp_tool_with_proof(compiled, self, exec_proof, cancel_rx)
+                .await,
+        );
+        if let Some(ref key) = active_dedupe_key {
+            self.mutation_dedupe
+                .complete_key(key, result.clone(), unix_now());
+        }
+        result
+    }
+
+    #[cfg(unix)]
+    pub fn dir_mutation_lock_for(&self, dev: u64, ino: u64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .dir_mutation_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry((dev, ino))
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    pub fn next_session_epoch(&self) -> u64 {
+        self.next_session_epoch.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn next_bg_run_id(&self, session_epoch: u64) -> String {
+        let seq = self.next_bg_run_seq.fetch_add(1, Ordering::Relaxed);
+        format!("bg_{session_epoch}_{seq}")
+    }
+
+    /// Install a fail-closed UDP data-frame handler on `self.p2p` that re-checks
+    /// live `kill_switch` and, when in `ManagedCloud` mode, live `EntitlementTicket`
+    /// (`Capability::P2pMesh` + tool capability), or in standalone `DiyCloudflare`
+    /// mode uses `IngressAuthority::OwnerPairedDirectPeer` (100% free offline),
+    /// then refuses execution until a guarded UDP executor is attached.
+    pub fn install_default_udp_data_handler(self: &Arc<Self>) {
+        let rt = Arc::clone(self);
+        self.p2p.set_data_handler(Some(Arc::new(
+            move |_from_device_id, _req_id, _is_mutating, envelope| {
+                if rt.guard.kill_switch.is_engaged() {
+                    return json!({
+                        "ok": false,
+                        "code": "kill_switch_engaged",
+                        "message": "kill switch engaged on target peer"
+                    });
+                }
+                let ticket = match rt.entitlement.read() {
+                    Ok(g) => g.clone(),
+                    Err(_) => {
+                        return json!({
+                            "ok": false,
+                            "code": "entitlement_unavailable",
+                            "message": "entitlement lock poisoned"
+                        });
+                    }
+                };
+                let is_managed_cloud = rt.ipc_state.connect_mode == ConnectMode::ManagedCloud;
+                if is_managed_cloud && !ticket.has_capability(Capability::P2pMesh) {
+                    return json!({
+                        "ok": false,
+                        "code": "p2p_capability_revoked",
+                        "message": "target peer entitlement lacks p2p_mesh capability"
+                    });
+                }
+                let method = envelope
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tools/call");
+                let inner_payload = envelope
+                    .get("payload")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let tool_name = if method == "tools/call" {
+                    inner_payload
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            inner_payload
+                                .pointer("/params/name")
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("")
+                } else {
+                    method
+                };
+                let args = inner_payload
+                    .get("arguments")
+                    .or_else(|| inner_payload.pointer("/params/arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let authority = if is_managed_cloud {
+                    IngressAuthority::HostedCloudRelay {
+                        tenant_id: ticket.tenant_id.clone(),
+                        session_epoch: 0,
+                    }
+                } else {
+                    IngressAuthority::OwnerPairedDirectPeer
+                };
+                match authorize_tool_for_ingress(&authority, Some(&ticket), tool_name, &args) {
+                    mmmux_proto::authz::AuthzDecision::Allowed => {}
+                    mmmux_proto::authz::AuthzDecision::UpgradeRequired(payload) => {
+                        return json!({
+                            "ok": false,
+                            "code": payload.error_code,
+                            "message": payload.human_message
+                        });
+                    }
+                    mmmux_proto::authz::AuthzDecision::UnknownTool { tool_name } => {
+                        return json!({
+                            "ok": false,
+                            "code": "unknown_tool",
+                            "message": format!("unsupported tool '{tool_name}'")
+                        });
+                    }
+                }
+                json!({
+                    "ok": false,
+                    "code": "udp_executor_unattached",
+                    "message": "UDP tool executor not attached"
+                })
+            },
+        )));
+    }
+
+    pub fn update_ticket(&self, ticket: EntitlementTicket) {
+        if let Ok(mut g) = self.entitlement.write() {
+            *g = ticket.clone();
+        }
+        if let Ok(mut g) = self.ipc_state.entitlement.write() {
+            *g = ticket;
+        }
+        self.pty_attach.notify_policy_change();
+    }
+
+    /// Return MCP `tools/list` JSON definitions for the Consumer 6-Tool profile.
+    pub fn consumer_tool_catalog(&self) -> Vec<Value> {
+        consumer_tool_definitions()
+            .into_iter()
+            .map(|def| {
+                json!({
+                    "name": def.name,
+                    "description": def.description,
+                    "inputSchema": def.input_schema,
+                    "annotations": {
+                        "readOnlyHint": def.read_only,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Enforce Gate 0 (`KillSwitch`) for all calls, and full Gates 0–5 when
+    /// an explicit `v2` tool profile or Consumer6 tool name is requested.
+    pub async fn guard_mcp_tool_call_with_ingress(
+        &self,
+        authority: &IngressAuthority,
+        request: &Value,
+        profile: Option<ToolProfile>,
+        caller_principal: &str,
+        device_id: &str,
+    ) -> Option<Value> {
+        let (blocked, _) = self
+            .guard_mcp_tool_call_with_ingress_and_hold_hook_and_exec_proof(
+                authority,
+                request,
+                profile,
+                caller_principal,
+                device_id,
+                None,
+                DEFAULT_APPROVAL_HOLD_TIMEOUT,
+                |_, _| {},
+            )
+            .await;
+        blocked
+    }
+
+    /// Enforce Gate 0 (`KillSwitch`) for all calls, and full Gates 0–5 when
+    /// an explicit `v2` tool profile or Consumer6 tool name is requested.
+    #[allow(dead_code)]
+    pub async fn guard_mcp_tool_call(
+        &self,
+        request: &Value,
+        profile: Option<ToolProfile>,
+        caller_principal: &str,
+        device_id: &str,
+    ) -> Option<Value> {
+        self.guard_mcp_tool_call_with_hold_hook(
+            request,
+            profile,
+            caller_principal,
+            device_id,
+            DEFAULT_APPROVAL_HOLD_TIMEOUT,
+            |_, _| {},
+        )
+        .await
+    }
+
+    /// Same as [`Self::guard_mcp_tool_call`] with configurable `hold_timeout`
+    /// and an immediate `on_hold(approval_id, expires_in_sec)` callback for
+    /// emitting `ApprovalHoldV2` heartbeats over `/v2/ws`.
+    #[allow(dead_code)]
+    pub async fn guard_mcp_tool_call_with_hold_hook<H>(
+        &self,
+        request: &Value,
+        profile: Option<ToolProfile>,
+        caller_principal: &str,
+        device_id: &str,
+        hold_timeout: Duration,
+        on_hold: H,
+    ) -> Option<Value>
+    where
+        H: FnOnce(String, u64),
+    {
+        self.guard_mcp_tool_call_with_hold_hook_scoped(
+            request,
+            profile,
+            caller_principal,
+            device_id,
+            None,
+            hold_timeout,
+            on_hold,
+        )
+        .await
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub async fn guard_mcp_tool_call_with_hold_hook_scoped<H>(
+        &self,
+        request: &Value,
+        profile: Option<ToolProfile>,
+        caller_principal: &str,
+        device_id: &str,
+        session_scope: Option<(&str, u64)>,
+        hold_timeout: Duration,
+        on_hold: H,
+    ) -> Option<Value>
+    where
+        H: FnOnce(String, u64),
+    {
+        let (blocked, _) = self
+            .guard_mcp_tool_call_with_hold_hook_and_exec_proof(
+                request,
+                profile,
+                caller_principal,
+                device_id,
+                session_scope,
+                hold_timeout,
+                on_hold,
+            )
+            .await;
+        blocked
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub async fn guard_mcp_tool_call_with_hold_hook_and_exec_proof<H>(
+        &self,
+        request: &Value,
+        profile: Option<ToolProfile>,
+        caller_principal: &str,
+        device_id: &str,
+        session_scope: Option<(&str, u64)>,
+        hold_timeout: Duration,
+        on_hold: H,
+    ) -> (Option<Value>, Option<ExecAuthorizationProof>)
+    where
+        H: FnOnce(String, u64),
+    {
+        let (tenant_id, session_epoch) = if let Some((tid, ep)) = session_scope {
+            (tid.to_owned(), ep)
+        } else {
+            let tid = self
+                .entitlement
+                .read()
+                .map(|g| g.tenant_id.clone())
+                .unwrap_or_else(|_| "local_free_tenant".to_owned());
+            (tid, 0)
+        };
+        let authority = IngressAuthority::HostedCloudRelay {
+            tenant_id,
+            session_epoch,
+        };
+        self.guard_mcp_tool_call_with_ingress_and_hold_hook_and_exec_proof(
+            &authority,
+            request,
+            profile,
+            caller_principal,
+            device_id,
+            session_scope,
+            hold_timeout,
+            on_hold,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn guard_mcp_tool_call_with_ingress_and_hold_hook_and_exec_proof<H>(
+        &self,
+        authority: &IngressAuthority,
+        request: &Value,
+        profile: Option<ToolProfile>,
+        caller_principal: &str,
+        device_id: &str,
+        session_scope: Option<(&str, u64)>,
+        hold_timeout: Duration,
+        on_hold: H,
+    ) -> (Option<Value>, Option<ExecAuthorizationProof>)
+    where
+        H: FnOnce(String, u64),
+    {
+        let _ = profile;
+        let req_id = request.get("id").cloned().unwrap_or(Value::Null);
+        if self.guard.kill_switch.is_engaged() {
+            return (
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "mmmux kill switch is engaged" }],
+                        "structuredContent": {
+                            "ok": false,
+                            "code": "kill_switch_engaged",
+                            "retryable": false
+                        }
+                    }
+                })),
+                None,
+            );
+        }
+
+        let tool_name = request
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        let args = request
+            .pointer("/params/arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let ticket = self
+            .entitlement
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| EntitlementTicket {
+                v: 1,
+                kid: "ed25519:local_free_starter".to_owned(),
+                jti: "ent_fallback".to_owned(),
+                iss: "https://app.mmmux.com".to_owned(),
+                tenant_id: "local_free_tenant".to_owned(),
+                tier: PlanTier::FreeStarter,
+                max_devices: 1,
+                device_rank: 1,
+                capabilities: EntitlementTicket::free_starter_capabilities(),
+                iat: 0,
+                exp: u64::MAX,
+                offline_grace_until: u64::MAX,
+            });
+        let ticket_opt = if authority.requires_cloud_entitlement() {
+            Some(&ticket)
+        } else {
+            None
+        };
+
+        let target_paths = extract_all_target_paths(&args);
+        let commands = extract_all_commands(&args);
+
+        if tool_name == "run_command" {
+            match validate_run_command_mutex(&args) {
+                Err(msg) => {
+                    return (Some(mcp_tool_error(req_id, "invalid_params", msg)), None);
+                }
+                Ok(RunCommandMode::Continue { run_id }) => {
+                    let owned_registered = self.bg_commands.lock().ok().is_some_and(|map| {
+                        map.get(&run_id).is_some_and(|entry| {
+                            entry.caller_principal == caller_principal
+                                && session_scope.is_none_or(|(tid, epoch)| {
+                                    entry.tenant_id == tid && entry.session_epoch == epoch
+                                })
+                        })
+                    });
+                    if !owned_registered {
+                        return (
+                            Some(mcp_tool_error(
+                                req_id,
+                                "unknown_run_id",
+                                format!("unknown or unauthorized continue_run_id '{run_id}'"),
+                            )),
+                            None,
+                        );
+                    }
+                    match authorize_tool_for_ingress(authority, ticket_opt, tool_name, &args) {
+                        mmmux_proto::authz::AuthzDecision::Allowed => return (None, None),
+                        mmmux_proto::authz::AuthzDecision::UpgradeRequired(payload) => {
+                            return (
+                                Some(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": {
+                                        "isError": true,
+                                        "content": [{ "type": "text", "text": payload.human_message }],
+                                        "structuredContent": payload
+                                    }
+                                })),
+                                None,
+                            );
+                        }
+                        mmmux_proto::authz::AuthzDecision::UnknownTool { tool_name: name } => {
+                            return (
+                                Some(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": {
+                                        "isError": true,
+                                        "content": [{ "type": "text", "text": format!("unsupported tool '{name}'") }],
+                                        "structuredContent": { "ok": false, "code": "unknown_tool", "tool": name }
+                                    }
+                                })),
+                                None,
+                            );
+                        }
+                    }
+                }
+                Ok(RunCommandMode::Stop { .. }) | Ok(RunCommandMode::Start { .. }) => {}
+            }
+        }
+
+        // Capture pinned_root BEFORE any async approval hold so revocation during hold
+        // is detected by `Arc::ptr_eq` at execution time (`宿 1`).
+        #[cfg(unix)]
+        let captured_pinned_root = if matches!(tool_name, "run_command" | "mmmux_exec_start")
+            && let Some(raw_root) = target_paths.first()
+        {
+            resolve_workspace_root_and_rel_segments(&raw_root.to_string_lossy(), self)
+                .ok()
+                .map(|(p, _)| p)
+        } else {
+            None
+        };
+
+        let outcome = match self
+            .guard
+            .evaluate_multi_with_ingress_and_hold_hook(
+                authority,
+                ticket_opt,
+                caller_principal,
+                device_id,
+                tool_name,
+                &args,
+                &target_paths,
+                &commands,
+                unix_now(),
+                hold_timeout,
+                on_hold,
+            )
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                return (
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": err }],
+                            "structuredContent": { "ok": false, "code": "guard_error" }
+                        }
+                    })),
+                    None,
+                );
+            }
+        };
+
+        match outcome {
+            GuardOutcome::AllowedTier1Workspace => (None, None),
+            GuardOutcome::AllowedTier2Automation { .. }
+            | GuardOutcome::AllowedViaSingleUseGrant
+            | GuardOutcome::ApprovedInTurn { .. } => {
+                let proof = if matches!(tool_name, "run_command" | "mmmux_exec_start")
+                    && let Some(cmd_str) = commands.first()
+                    && let Some(raw_root) = target_paths.first()
+                    && let Ok(canon_root) = SensitivePathGuard::check_path(raw_root)
+                {
+                    #[cfg(unix)]
+                    let pinned_root_opt = captured_pinned_root.or_else(|| {
+                        resolve_workspace_root_and_rel_segments(&raw_root.to_string_lossy(), self)
+                            .ok()
+                            .map(|(p, _)| p)
+                    });
+                    #[cfg(unix)]
+                    {
+                        pinned_root_opt.map(|pinned_root| ExecAuthorizationProof {
+                            pinned_root,
+                            canon_root,
+                            command: cmd_str.clone(),
+                        })
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        Some(ExecAuthorizationProof {
+                            canon_root,
+                            command: cmd_str.clone(),
+                        })
+                    }
+                } else {
+                    None
+                };
+                (None, proof)
+            }
+            GuardOutcome::RejectedKillSwitch => (
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "mmmux kill switch is engaged" }],
+                        "structuredContent": { "ok": false, "code": "kill_switch_engaged" }
+                    }
+                })),
+                None,
+            ),
+            GuardOutcome::UpgradeRequired(payload) => (
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": payload.human_message }],
+                        "structuredContent": payload
+                    }
+                })),
+                None,
+            ),
+            GuardOutcome::RejectedUnknownTool(name) => (
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": format!("unsupported tool '{name}'") }],
+                        "structuredContent": { "ok": false, "code": "unknown_tool", "tool": name }
+                    }
+                })),
+                None,
+            ),
+            GuardOutcome::RejectedSensitivePath(reason) => (
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": reason }],
+                        "structuredContent": { "ok": false, "code": "sensitive_path_blocked", "message": reason }
+                    }
+                })),
+                None,
+            ),
+            GuardOutcome::ApprovalPending {
+                approval_id,
+                expires_in_sec,
+            } => (
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{
+                            "type": "text",
+                            "text": format!("approval_pending: {approval_id} (expires in {expires_in_sec}s)")
+                        }],
+                        "structuredContent": {
+                            "ok": false,
+                            "code": "approval_pending",
+                            "approval_id": approval_id,
+                            "expires_in_sec": expires_in_sec
+                        }
+                    }
+                })),
+                None,
+            ),
+            GuardOutcome::DeniedByUser => (
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "action denied by user" }],
+                        "structuredContent": { "ok": false, "code": "denied_by_user" }
+                    }
+                })),
+                None,
+            ),
+        }
+    }
+
+    /// Spawn the Unix domain socket `mmmuxd.sock` IPC server under `config_dir`.
+    #[cfg(unix)]
+    pub async fn spawn_ipc_server(
+        &self,
+        config_dir: &Path,
+    ) -> Result<Option<IpcServerHandle>, String> {
+        let sock_path = config_dir.join(BRAND_IPC_SOCKET_NAME);
+        // Unix domain socket sun_path is capped (~104 bytes on macOS); skip cleanly
+        // when isolated test temp directories exceed the kernel path limit.
+        if sock_path.to_string_lossy().len() >= 100 {
+            return Ok(None);
+        }
+        let server = IpcServer::bind_unix(&sock_path, Arc::clone(&self.ipc_state)).await?;
+        Ok(Some(server.spawn()))
+    }
+
+    #[cfg(not(unix))]
+    pub async fn spawn_ipc_server(
+        &self,
+        _config_dir: &Path,
+    ) -> Result<Option<IpcServerHandle>, String> {
+        Ok(None)
+    }
+}
+
+/// Result of compiling an incoming Consumer 6-Tool request onto existing
+/// Pro 18-Tool `mcp::handle` primitives or a Hub/Host-local inventory response.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConsumerCompiledAction {
+    DispatchMcp(Value),
+    DirectResponse(Value),
+}
+
+fn mcp_bare_tool_error(code: &str, message: impl Into<String>) -> Value {
+    let msg = message.into();
+    json!({
+        "isError": true,
+        "content": [{ "type": "text", "text": msg }],
+        "structuredContent": {
+            "ok": false,
+            "code": code,
+            "message": msg
+        }
+    })
+}
+
+fn normalize_to_bare_tool_result(val: Value) -> Value {
+    if val.get("jsonrpc").is_some()
+        && let Some(res) = val.get("result")
+    {
+        return res.clone();
+    }
+    val
+}
+
+fn mcp_tool_error(req_id: Value, code: &str, message: impl Into<String>) -> Value {
+    let bare = mcp_bare_tool_error(code, message);
+    json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": bare
+    })
+}
+
+/// Compile a Consumer 6-Tool JSON-RPC `tools/call` into existing `mmmux_*`
+/// primitives (or a direct `list_computers` inventory response). Non-Consumer
+/// tools pass through unchanged as `DispatchMcp(request.clone())`.
+pub fn compile_consumer_tool_request(
+    request: &Value,
+    v2_runtime: &HostV2Runtime,
+) -> Result<ConsumerCompiledAction, Value> {
+    let req_id = request.get("id").cloned().unwrap_or(Value::Null);
+    let tool_name = request
+        .pointer("/params/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let args = request
+        .pointer("/params/arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let compiled = match tool_name {
+        "list_computers" => {
+            let mut computers = v2_runtime
+                .ipc_state
+                .computers
+                .read()
+                .map(|g| {
+                    g.iter()
+                        .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if computers.is_empty() {
+                let folders = v2_runtime
+                    .guard
+                    .authorized_workspaces
+                    .lock()
+                    .map(|g| {
+                        g.iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let pool_ready = v2_runtime
+                    .pool_slot
+                    .read()
+                    .ok()
+                    .is_some_and(|g| g.is_some());
+                computers.push(json!({
+                    "device_id": v2_runtime.local_device_id.as_deref().unwrap_or("local"),
+                    "name": "this-workstation",
+                    "online": true,
+                    "pool_ready": pool_ready,
+                    "authorized_folders": folders
+                }));
+            }
+            return Ok(ConsumerCompiledAction::DirectResponse(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&computers).unwrap_or_else(|_| "[]".to_owned())
+                    }],
+                    "structuredContent": { "computers": computers }
+                }
+            })));
+        }
+        "browse_files" => {
+            let Some(path) = args
+                .get("folder_or_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "browse_files requires folder_or_path",
+                ));
+            };
+            if let Some(q) = args
+                .get("search_query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                json!({
+                    "name": "mmmux_fs_grep",
+                    "arguments": { "root": path, "pattern": q }
+                })
+            } else {
+                json!({
+                    "name": "mmmux_fs_list",
+                    "arguments": { "path": path }
+                })
+            }
+        }
+        "read_files" => {
+            let Some(paths) = args.get("paths").and_then(Value::as_array) else {
+                return Err(mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "read_files requires paths[]",
+                ));
+            };
+            if paths.is_empty() || paths.len() > 10 {
+                return Err(mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "read_files accepts 1..=10 paths",
+                ));
+            }
+            let (start_line, end_line) = match args.get("line_range").and_then(Value::as_array) {
+                Some(arr) if arr.len() == 2 => (arr[0].as_u64(), arr[1].as_u64()),
+                Some(_) => {
+                    return Err(mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "line_range must be [start, end]",
+                    ));
+                }
+                None => (None, None),
+            };
+            let mut reads = Vec::with_capacity(paths.len());
+            for p in paths {
+                let Some(path_str) = p.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "each path must be a non-empty string",
+                    ));
+                };
+                let mut item = serde_json::Map::new();
+                item.insert("path".to_owned(), Value::String(path_str.to_owned()));
+                if let Some(s) = start_line {
+                    item.insert("start_line".to_owned(), Value::from(s));
+                }
+                if let Some(e) = end_line {
+                    item.insert("end_line".to_owned(), Value::from(e));
+                }
+                reads.push(Value::Object(item));
+            }
+            json!({
+                "name": "mmmux_fs_read",
+                "arguments": { "reads": reads }
+            })
+        }
+        "write_file" => {
+            let Some(path) = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "write_file requires path",
+                ));
+            };
+            let mode = args.get("mode").and_then(Value::as_str).unwrap_or("");
+            match mode {
+                "create" | "overwrite" => {
+                    let Some(content) = args.get("content").and_then(Value::as_str) else {
+                        return Err(mcp_tool_error(
+                            req_id,
+                            "invalid_params",
+                            "create/overwrite requires content",
+                        ));
+                    };
+                    if args.get("old_text").is_some() || args.get("new_text").is_some() {
+                        return Err(mcp_tool_error(
+                            req_id,
+                            "invalid_params",
+                            "create/overwrite cannot be combined with old_text/new_text",
+                        ));
+                    }
+                    let mut out_args = serde_json::Map::new();
+                    out_args.insert("path".to_owned(), Value::String(path.to_owned()));
+                    out_args.insert("content".to_owned(), Value::String(content.to_owned()));
+                    out_args.insert("overwrite".to_owned(), Value::Bool(mode == "overwrite"));
+                    if let Some(cid) = args.get("client_request_id").cloned() {
+                        out_args.insert("client_request_id".to_owned(), cid);
+                    }
+                    json!({ "name": "mmmux_fs_write", "arguments": Value::Object(out_args) })
+                }
+                "replace_text" => {
+                    let (Some(old_t), Some(new_t)) = (
+                        args.get("old_text").and_then(Value::as_str),
+                        args.get("new_text").and_then(Value::as_str),
+                    ) else {
+                        return Err(mcp_tool_error(
+                            req_id,
+                            "invalid_params",
+                            "replace_text requires old_text and new_text",
+                        ));
+                    };
+                    if old_t.is_empty() || args.get("content").is_some() {
+                        return Err(mcp_tool_error(
+                            req_id,
+                            "invalid_params",
+                            "replace_text requires non-empty old_text without content",
+                        ));
+                    }
+                    let mut out_args = serde_json::Map::new();
+                    out_args.insert("path".to_owned(), Value::String(path.to_owned()));
+                    out_args.insert("old_string".to_owned(), Value::String(old_t.to_owned()));
+                    out_args.insert("new_string".to_owned(), Value::String(new_t.to_owned()));
+                    if let Some(cid) = args.get("client_request_id").cloned() {
+                        out_args.insert("client_request_id".to_owned(), cid);
+                    }
+                    json!({ "name": "mmmux_fs_edit", "arguments": Value::Object(out_args) })
+                }
+                _ => {
+                    return Err(mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "write_file mode must be create, overwrite, or replace_text",
+                    ));
+                }
+            }
+        }
+        "run_command" => {
+            let cmd = args
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cont = args
+                .get("continue_run_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let stop = args
+                .get("stop_run_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let count = [cmd.is_some(), cont.is_some(), stop.is_some()]
+                .into_iter()
+                .filter(|&b| b)
+                .count();
+            if count != 1 {
+                return Err(mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "run_command requires exactly one of command, continue_run_id, or stop_run_id",
+                ));
+            }
+            if let Some(c) = cmd {
+                let Some(cwd) = args
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "run_command requires cwd",
+                    ));
+                };
+                json!({
+                    "name": "mmmux_exec_start",
+                    "arguments": { "command": c, "root": cwd }
+                })
+            } else if let Some(id) = cont {
+                json!({
+                    "name": "mmmux_exec_read",
+                    "arguments": { "session_id": id }
+                })
+            } else {
+                json!({
+                    "name": "mmmux_exec_kill",
+                    "arguments": { "session_id": stop.unwrap_or("") }
+                })
+            }
+        }
+        "dispatch_agent" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+            match action {
+                "start" => json!({
+                    "name": "mmmux_call",
+                    "arguments": {
+                        "method": "mmmux.agent.task.dispatch",
+                        "params": {
+                            "agent": args.get("agent").cloned().unwrap_or_else(|| json!("auto")),
+                            "workspace_path": args.get("workspace_path").cloned().unwrap_or(Value::Null),
+                            "instruction": args.get("instruction").cloned().unwrap_or(Value::Null)
+                        }
+                    }
+                }),
+                "status" => json!({
+                    "name": "mmmux_call",
+                    "arguments": {
+                        "method": "mmmux.agent.task.status",
+                        "params": {
+                            "task_id": args.get("task_id").cloned().unwrap_or(Value::Null)
+                        }
+                    }
+                }),
+                "reply" | "stop" => {
+                    return Err(mcp_tool_error(
+                        req_id,
+                        "unsupported_action",
+                        format!("dispatch_agent action '{action}' is not supported yet"),
+                    ));
+                }
+                _ => {
+                    return Err(mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "dispatch_agent action must be start, status, reply, or stop",
+                    ));
+                }
+            }
+        }
+        _ => return Ok(ConsumerCompiledAction::DispatchMcp(request.clone())),
+    };
+
+    let mut next_req = request.clone();
+    if let Some(obj) = next_req.as_object_mut() {
+        obj.insert("params".to_owned(), compiled);
+    }
+    Ok(ConsumerCompiledAction::DispatchMcp(next_req))
+}
+
+/// Execute a Consumer `run_command` task with `sync_budget` (`12s` default):
+/// returns `status: "completed"` if finished within budget, or promotes cleanly
+/// to background (`status: "running_in_background"`, `continue_run_id`) without
+/// killing the in-flight task.
+#[allow(dead_code)]
+pub async fn execute_consumer_run_command_adaptive<F>(
+    run_id: String,
+    sync_budget: Duration,
+    fut: F,
+    tail_preview: String,
+) -> (Value, Option<tokio::task::JoinHandle<(i32, String)>>)
+where
+    F: std::future::Future<Output = (i32, String)> + Send + 'static,
+{
+    let (outcome, bg_handle) =
+        execute_adaptive_command(run_id, sync_budget, fut, tail_preview).await;
+    let result = match outcome {
+        AdaptiveCommandOutcome::SyncCompleted { exit_code, output } => json!({
+            "content": [{ "type": "text", "text": output }],
+            "structuredContent": {
+                "status": "completed",
+                "exit_code": exit_code,
+                "output": output
+            }
+        }),
+        AdaptiveCommandOutcome::PromotedToBackground {
+            continue_run_id,
+            tail_preview,
+        } => json!({
+            "content": [{
+                "type": "text",
+                "text": format!("command promoted to background; call run_command(continue_run_id=\"{continue_run_id}\") to collect output\n{tail_preview}")
+            }],
+            "structuredContent": {
+                "status": "running_in_background",
+                "continue_run_id": continue_run_id,
+                "tail_preview": tail_preview
+            }
+        }),
+    };
+    (result, bg_handle)
+}
+
+#[cfg(unix)]
+fn resolve_workspace_root_and_rel_segments(
+    raw: &str,
+    runtime: &HostV2Runtime,
+) -> Result<(Arc<PinnedWorkspaceRoot>, Vec<std::ffi::OsString>), String> {
+    use std::path::Component;
+
+    let raw_trimmed = raw.trim();
+    if raw_trimmed.is_empty() {
+        return Err("empty path".to_owned());
+    }
+    let _ = SensitivePathGuard::check_path(Path::new(raw_trimmed))?;
+
+    let mut clean_input = PathBuf::new();
+    for comp in Path::new(raw_trimmed).components() {
+        match comp {
+            Component::Prefix(p) => clean_input.push(p.as_os_str()),
+            Component::RootDir => clean_input.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err("parent traversal '..' is forbidden".to_owned());
+            }
+            Component::Normal(s) => clean_input.push(s),
+        }
+    }
+    let normalized_input = normalize_platform_leading_dir_aliases(&clean_input);
+
+    let pinned_guard = runtime
+        .guard
+        .pinned_workspaces
+        .read()
+        .map_err(|_| "poisoned pinned_workspaces lock".to_owned())?;
+    if pinned_guard.is_empty() {
+        return Err("no authorized workspaces configured".to_owned());
+    }
+
+    for pinned in pinned_guard.values() {
+        if let Ok(rel) = normalized_input.strip_prefix(&pinned.canonical_path) {
+            let segs: Vec<std::ffi::OsString> = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_os_string()),
+                    _ => None,
+                })
+                .collect();
+            return Ok((Arc::clone(pinned), segs));
+        }
+    }
+
+    Err(format!(
+        "path '{}' is outside authorized workspaces",
+        clean_input.display()
+    ))
+}
+
+#[cfg(unix)]
+fn open_dir_chain_nofollow(
+    pinned: &PinnedWorkspaceRoot,
+    dir_segments: &[std::ffi::OsString],
+    create_missing: bool,
+) -> Result<std::fs::File, (String, String)> {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut dir_fd: std::fs::File = pinned.dir_fd.try_clone().map_err(|e| {
+        (
+            "io_error".to_owned(),
+            format!("dup pinned workspace root: {e}"),
+        )
+    })?;
+
+    for seg in dir_segments {
+        let seg_bytes = seg.as_bytes();
+        if create_missing {
+            match mkdirat(&dir_fd, seg_bytes, Mode::from_raw_mode(0o755)) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => {
+                    return Err(("io_error".to_owned(), format!("mkdirat: {e}")));
+                }
+            }
+        }
+        let next = openat(
+            &dir_fd,
+            seg_bytes,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(std::fs::File::from)
+        .map_err(|err| {
+            if err == rustix::io::Errno::LOOP || err == rustix::io::Errno::NOTDIR {
+                (
+                    "symlink_not_allowed".to_owned(),
+                    "symbolic links or non-directories are forbidden inside workspace traversal"
+                        .to_owned(),
+                )
+            } else if err == rustix::io::Errno::NOENT {
+                (
+                    "path_not_found".to_owned(),
+                    format!("directory not found: {err}"),
+                )
+            } else {
+                ("io_error".to_owned(), format!("openat dir: {err}"))
+            }
+        })?;
+        dir_fd = next;
+    }
+
+    Ok(dir_fd)
+}
+
+#[cfg(unix)]
+fn open_leaf_file_nofollow(
+    parent_fd: &std::fs::File,
+    leaf: &std::ffi::OsStr,
+) -> Result<(std::fs::File, rustix::fs::Stat), (String, String)> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let file: std::fs::File = openat(
+        parent_fd,
+        leaf.as_bytes(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|err| {
+        if err == rustix::io::Errno::LOOP {
+            (
+                "symlink_not_allowed".to_owned(),
+                "symbolic links are forbidden inside authorized workspace".to_owned(),
+            )
+        } else if err == rustix::io::Errno::NOENT {
+            (
+                "path_not_found".to_owned(),
+                format!("file not found: {err}"),
+            )
+        } else {
+            ("io_error".to_owned(), format!("openat file: {err}"))
+        }
+    })?;
+
+    let st = fstat(&file).map_err(|e| ("io_error".to_owned(), format!("fstat: {e}")))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err((
+            "path_not_file".to_owned(),
+            "target is not a regular file".to_owned(),
+        ));
+    }
+    if st.st_size > 1024 * 1024 {
+        return Err((
+            "file_too_large".to_owned(),
+            "target file exceeds 1 MiB read limit".to_owned(),
+        ));
+    }
+    Ok((file, st))
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+#[inline]
+fn stat_dev_u64(st: &rustix::fs::Stat) -> u64 {
+    st.st_dev as u64
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+#[inline]
+fn stat_ino_u64(st: &rustix::fs::Stat) -> u64 {
+    st.st_ino as u64
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+#[inline]
+fn stat_mode_perm_u32(st: &rustix::fs::Stat) -> u32 {
+    (st.st_mode as u32) & 0o777
+}
+
+#[cfg(unix)]
+struct TempFileUnlinkGuard<'a> {
+    parent_fd: &'a std::fs::File,
+    name: Vec<u8>,
+    expected_dev: u64,
+    expected_ino: u64,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl<'a> TempFileUnlinkGuard<'a> {
+    fn new(
+        parent_fd: &'a std::fs::File,
+        name: Vec<u8>,
+        expected_dev: u64,
+        expected_ino: u64,
+    ) -> Self {
+        Self {
+            parent_fd,
+            name,
+            expected_dev,
+            expected_ino,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TempFileUnlinkGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(st) = rustix::fs::statat(
+                self.parent_fd,
+                self.name.as_slice(),
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            && stat_dev_u64(&st) == self.expected_dev
+            && stat_ino_u64(&st) == self.expected_ino
+        {
+            let _ = rustix::fs::unlinkat(
+                self.parent_fd,
+                self.name.as_slice(),
+                rustix::fs::AtFlags::empty(),
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn random_hex_16() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| format!("getrandom: {e}"))?;
+    let mut s = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    Ok(s)
+}
+
+#[cfg(unix)]
+fn commit_atomic_temp_in_dir(
+    parent_fd: &std::fs::File,
+    leaf: &std::ffi::OsStr,
+    content: &[u8],
+    expected_existing_stat: Option<&rustix::fs::Stat>,
+) -> Result<(), (String, String)> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, openat, renameat, statat};
+    use std::io::Write as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let rand_hex = random_hex_16().map_err(|e| ("io_error".to_owned(), e))?;
+    let tmp_name = format!(".mmmux_tmp_{}", &rand_hex[..16]);
+    let mut tmp_file: std::fs::File = openat(
+        parent_fd,
+        tmp_name.as_bytes(),
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map(std::fs::File::from)
+    .map_err(|e| ("io_error".to_owned(), format!("create temp file: {e}")))?;
+    let tmp_stat = rustix::fs::fstat(&tmp_file)
+        .map_err(|e| ("io_error".to_owned(), format!("fstat temp file: {e}")))?;
+    let mut tmp_guard = TempFileUnlinkGuard::new(
+        parent_fd,
+        tmp_name.as_bytes().to_vec(),
+        stat_dev_u64(&tmp_stat),
+        stat_ino_u64(&tmp_stat),
+    );
+
+    tmp_file
+        .write_all(content)
+        .map_err(|e| ("io_error".to_owned(), format!("write temp file: {e}")))?;
+
+    let target_mode: u32 = match statat(parent_fd, leaf.as_bytes(), AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(cur) => {
+            if FileType::from_raw_mode(cur.st_mode) != FileType::RegularFile {
+                return Err((
+                    "symlink_not_allowed".to_owned(),
+                    "target is a symlink or non-regular file".to_owned(),
+                ));
+            }
+            if let Some(exp) = expected_existing_stat
+                && (cur.st_dev != exp.st_dev
+                    || cur.st_ino != exp.st_ino
+                    || cur.st_size != exp.st_size
+                    || cur.st_mtime != exp.st_mtime
+                    || cur.st_mtime_nsec != exp.st_mtime_nsec)
+            {
+                return Err((
+                    "edit_concurrent_modification".to_owned(),
+                    "target file changed concurrently during edit".to_owned(),
+                ));
+            }
+            stat_mode_perm_u32(&cur)
+        }
+        Err(rustix::io::Errno::NOENT) => {
+            if expected_existing_stat.is_some() {
+                return Err((
+                    "edit_concurrent_modification".to_owned(),
+                    "target file disappeared during edit".to_owned(),
+                ));
+            }
+            0o644
+        }
+        Err(e) => {
+            return Err(("io_error".to_owned(), format!("statat target: {e}")));
+        }
+    };
+
+    fchmod(&tmp_file, Mode::from_raw_mode(target_mode as _))
+        .map_err(|e| ("io_error".to_owned(), format!("fchmod temp file: {e}")))?;
+    tmp_file
+        .sync_all()
+        .map_err(|e| ("io_error".to_owned(), format!("fsync temp file: {e}")))?;
+    drop(tmp_file);
+
+    renameat(parent_fd, tmp_name.as_bytes(), parent_fd, leaf.as_bytes())
+        .map_err(|e| ("io_error".to_owned(), format!("renameat: {e}")))?;
+    tmp_guard.disarm();
+    let _ = parent_fd.sync_all();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn pgid_is_alive(pgid: libc::pid_t) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "macos")]
+type PipeCollector = (Arc<Mutex<Vec<u8>>>, Option<tokio::task::JoinHandle<()>>);
+
+#[cfg(target_os = "macos")]
+fn spawn_nonblocking_pipe_collector(
+    pipe: Option<impl Into<std::os::unix::io::OwnedFd>>,
+) -> Result<PipeCollector, String> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::io::Read as _;
+    use tokio::io::unix::AsyncFd;
+
+    const MAX_BYTES_PER_POLL: usize = 64 * 1024;
+
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let Some(owned) = pipe.map(Into::into) else {
+        return Ok((buf, None));
+    };
+    let file = std::fs::File::from(owned);
+    let flags = fcntl_getfl(&file).map_err(|e| format!("fcntl_getfl pipe: {e}"))?;
+    fcntl_setfl(&file, flags | OFlags::NONBLOCK)
+        .map_err(|e| format!("fcntl_setfl O_NONBLOCK pipe: {e}"))?;
+    let async_fd = AsyncFd::new(file).map_err(|e| format!("AsyncFd::new pipe: {e}"))?;
+    let buf_clone = Arc::clone(&buf);
+    let handle = tokio::spawn(async move {
+        let mut chunk = [0u8; 8192];
+        loop {
+            let Ok(mut guard) = async_fd.readable().await else {
+                break;
+            };
+            let mut eof = false;
+            let mut poll_bytes = 0usize;
+            loop {
+                if poll_bytes >= MAX_BYTES_PER_POLL {
+                    break;
+                }
+                match guard.get_inner().read(&mut chunk) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        poll_bytes += n;
+                        if let Ok(mut retained) = buf_clone.lock() {
+                            let rem = (256usize * 1024).saturating_sub(retained.len());
+                            if rem > 0 {
+                                retained.extend_from_slice(&chunk[..n.min(rem)]);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        guard.clear_ready();
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+            if eof {
+                break;
+            }
+            if poll_bytes >= MAX_BYTES_PER_POLL {
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    Ok((buf, Some(handle)))
+}
+
+#[cfg(target_os = "macos")]
+async fn terminate_and_verify_pgid(
+    pgid: libc::pid_t,
+    child: &mut std::process::Child,
+    mut reaped: bool,
+) -> bool {
+    unsafe {
+        libc::kill(-pgid, libc::SIGTERM);
+    }
+    let term_deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+    while tokio::time::Instant::now() < term_deadline {
+        if !reaped && matches!(child.try_wait(), Ok(Some(_))) {
+            reaped = true;
+        }
+        if reaped && !pgid_is_alive(pgid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    if !reaped || pgid_is_alive(pgid) {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+        if !reaped {
+            let _ = child.kill();
+        }
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while tokio::time::Instant::now() < kill_deadline {
+            if !reaped && matches!(child.try_wait(), Ok(Some(_))) {
+                reaped = true;
+            }
+            if reaped && !pgid_is_alive(pgid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+    reaped && !pgid_is_alive(pgid)
+}
+
+#[cfg(target_os = "macos")]
+async fn drain_pipe_collector(
+    buf: Arc<Mutex<Vec<u8>>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+    budget: Duration,
+) -> String {
+    if let Some(h) = handle {
+        let abort_h = h.abort_handle();
+        if tokio::time::timeout(budget, h).await.is_err() {
+            abort_h.abort();
+        }
+    }
+    let bytes = buf.lock().map(|g| g.clone()).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_passwd_home_dir() -> Result<PathBuf, String> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let uid = unsafe { libc::geteuid() };
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return Err(format!("getpwuid_r failed for uid {uid}: rc={rc}"));
+    }
+    let pwd = unsafe { pwd.assume_init() };
+    if pwd.pw_dir.is_null() {
+        return Err("getpwuid_r returned null pw_dir".to_owned());
+    }
+    let cstr = unsafe { CStr::from_ptr(pwd.pw_dir) };
+    let home = PathBuf::from(std::ffi::OsStr::from_bytes(cstr.to_bytes()));
+    Ok(std::fs::canonicalize(&home).unwrap_or(home))
+}
+
+#[cfg(target_os = "macos")]
+fn validate_sbpl_param_value(val: &str, name: &str) -> Result<String, String> {
+    if val.is_empty() || val.contains('\0') {
+        return Err(format!("invalid sandbox param '{name}'"));
+    }
+    Ok(val.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_sandbox_profile(
+    canon_root: &Path,
+    run_tmp: &Path,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let real_home = resolve_passwd_home_dir()?;
+    let mut homes = vec![real_home.clone()];
+    if let Some(env_home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(env_home);
+        let p_canon = std::fs::canonicalize(&p).unwrap_or(p);
+        if !homes.contains(&p_canon) {
+            homes.push(p_canon);
+        }
+    }
+
+    let mut params = vec![
+        (
+            "ROOT".to_owned(),
+            validate_sbpl_param_value(&canon_root.to_string_lossy(), "ROOT")?,
+        ),
+        (
+            "RUNTMP".to_owned(),
+            validate_sbpl_param_value(&run_tmp.to_string_lossy(), "RUNTMP")?,
+        ),
+    ];
+
+    let mut sbpl = String::from(
+        "(version 1)\n\
+         (allow default)\n\
+         (deny file-write* (subpath \"/\"))\n\
+         (allow file-write* (subpath (param \"ROOT\")) (subpath (param \"RUNTMP\")))\n\
+         (allow file-read* file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\"))\n\
+         (deny file-read-data (subpath \"/\"))\n\
+         (allow file-read-metadata (subpath \"/\"))\n\
+         (allow file-read-data (literal \"/\") (subpath \"/usr/lib\") (subpath \"/usr/libexec\") (subpath \"/usr/share\") (subpath \"/usr/bin\") (subpath \"/usr/sbin\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/System\") (subpath \"/Library/Preferences\") (subpath \"/Library/Apple\") (subpath \"/Library/Developer\") (subpath \"/Applications/Xcode.app\") (subpath \"/private/var/db\") (subpath \"/private/var/cryptexes\") (subpath \"/private/etc\") (subpath \"/dev\") (subpath \"/opt/homebrew\") (subpath \"/usr/local\"))\n\
+         (allow file-read* file-read-data (subpath (param \"ROOT\")) (subpath (param \"RUNTMP\")))\n",
+    );
+
+    // Narrow read-only toolchain subpaths only (never ~/.local/share or ~/.cargo/git).
+    let mut tc_idx = 0usize;
+    for rel in [".cargo/bin", ".cargo/registry", ".rustup", ".local/bin"] {
+        let tc = real_home.join(rel);
+        if tc.is_dir() {
+            let key = format!("TC{tc_idx}");
+            tc_idx += 1;
+            params.push((
+                key.clone(),
+                validate_sbpl_param_value(&tc.to_string_lossy(), &key)?,
+            ));
+            sbpl.push_str(&format!(
+                "(allow file-read* file-read-data (subpath (param \"{key}\")))\n"
+            ));
+        }
+    }
+
+    // Trailing sensitive path denials (unified with mmmux-core SensitivePathGuard).
+    let mut sens_idx = 0usize;
+    for home_path in &homes {
+        for sensitive in [
+            home_path.join(".ssh"),
+            home_path.join(".aws"),
+            home_path.join(".gnupg"),
+            home_path.join("Library/Keychains"),
+            home_path.join(".config/mmmux"),
+            home_path.join(".netrc"),
+            home_path.join("_netrc"),
+            home_path.join(".git-credentials"),
+        ] {
+            let key = format!("SENS{sens_idx}");
+            sens_idx += 1;
+            params.push((
+                key.clone(),
+                validate_sbpl_param_value(&sensitive.to_string_lossy(), &key)?,
+            ));
+            sbpl.push_str(&format!(
+                "(deny file-read* file-read-data file-read-metadata file-write* (subpath (param \"{key}\")))\n"
+            ));
+        }
+    }
+    // Case-insensitive POSIX ERE regexes for sensitive files anywhere (including inside workspace).
+    sbpl.push_str(
+        "(deny file-read* file-read-data file-read-metadata file-write*\n  \
+         (regex #\"/[.][eE][nN][vV]([^/]*($|/))\"\n         \
+                #\"[.]([pP][eE][mM]|[kK][eE][yY]|[pP]12|[pP][fF][xX]|[kK][eE][yY][cC][hH][aA][iI][nN](-[dD][bB])?)$\"\n         \
+                #\"/[iI][dD]_[^/]+$\"\n         \
+                #\"/[.]?[nN][eE][tT][rR][cC]$\"\n         \
+                #\"/[_][nN][eE][tT][rR][cC]$\"\n         \
+                #\"/[.][gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]$\"\n         \
+                #\"/[mM][mM][mM][uU][xX][dD][.][sS][oO][cC][kK]$\"\n         \
+                #\"/([.][sS][sS][hH]|[.][aA][wW][sS]|[.][gG][nN][uU][pP][gG]|[.][cC][oO][nN][fF][iI][gG]/[mM][mM][mM][uU][xX]|[kK][eE][yY][cC][hH][aA][iI][nN][sS])($|/)\"))\n",
+    );
+    Ok((sbpl, params))
+}
+
+#[cfg(target_os = "macos")]
+struct PerRunTempDir {
+    parent_fd: std::fs::File,
+    name: String,
+    dir_fd: std::fs::File,
+    dev: u64,
+    ino: u64,
+    path: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl PerRunTempDir {
+    fn create() -> Result<Self, String> {
+        use rustix::fs::{AtFlags, Mode, OFlags, fstat, mkdirat, openat, statat, unlinkat};
+
+        let base_tmp = Path::new("/private/tmp");
+
+        let (base_clean, parent_fd, _, _) = walk_dir_from_slash_nofollow(base_tmp)?;
+        let current_uid = rustix::process::geteuid().as_raw();
+
+        for _ in 0..8 {
+            let name = format!("mmx_run_{}", random_hex_16()?);
+            match mkdirat(&parent_fd, name.as_bytes(), Mode::from_raw_mode(0o700)) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(e) => return Err(format!("mkdirat run tmpdir: {e}")),
+            }
+            let open_res = openat(
+                &parent_fd,
+                name.as_bytes(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map(std::fs::File::from);
+            let dir_fd = match open_res {
+                Ok(fd) => fd,
+                Err(e) => {
+                    if let Ok(st) = statat(&parent_fd, name.as_bytes(), AtFlags::SYMLINK_NOFOLLOW)
+                        && st.st_uid == current_uid
+                    {
+                        let _ = unlinkat(&parent_fd, name.as_bytes(), AtFlags::REMOVEDIR);
+                    }
+                    return Err(format!("openat run tmpdir: {e}"));
+                }
+            };
+            let st = match fstat(&dir_fd) {
+                Ok(s) => s,
+                Err(e) => {
+                    if let Ok(cur_st) =
+                        statat(&parent_fd, name.as_bytes(), AtFlags::SYMLINK_NOFOLLOW)
+                        && cur_st.st_uid == current_uid
+                    {
+                        let _ = unlinkat(&parent_fd, name.as_bytes(), AtFlags::REMOVEDIR);
+                    }
+                    return Err(format!("fstat run tmpdir: {e}"));
+                }
+            };
+            if st.st_uid != current_uid {
+                return Err("run tmpdir uid mismatch".to_owned());
+            }
+            if (st.st_mode & 0o777) != 0o700 {
+                let _ = unlinkat(&parent_fd, name.as_bytes(), AtFlags::REMOVEDIR);
+                return Err("run tmpdir permissions != 0700".to_owned());
+            }
+            return Ok(Self {
+                parent_fd,
+                path: base_clean.join(&name),
+                name,
+                dir_fd,
+                dev: stat_dev_u64(&st),
+                ino: stat_ino_u64(&st),
+            });
+        }
+        Err("failed to create unique PerRunTempDir after retries".to_owned())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn remove_dir_contents_fd_nofollow(dir_fd: &std::fs::File, depth: usize) -> bool {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
+
+    if depth > 32 {
+        return false;
+    }
+    let Ok(dup_fd) = dir_fd.try_clone() else {
+        return false;
+    };
+    let Ok(mut dir_iter) = Dir::read_from(&dup_fd) else {
+        return false;
+    };
+    let mut names = Vec::new();
+    for entry in dir_iter.by_ref().flatten() {
+        let nb = entry.file_name().to_bytes();
+        if nb == b"." || nb == b".." {
+            continue;
+        }
+        names.push(nb.to_vec());
+    }
+    let mut all_ok = true;
+    for nb in names {
+        let Ok(st) = statat(dir_fd, nb.as_slice(), AtFlags::SYMLINK_NOFOLLOW) else {
+            all_ok = false;
+            continue;
+        };
+        if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+            if let Ok(sub_fd) = openat(
+                dir_fd,
+                nb.as_slice(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map(std::fs::File::from)
+            {
+                if !remove_dir_contents_fd_nofollow(&sub_fd, depth + 1) {
+                    all_ok = false;
+                }
+            } else {
+                all_ok = false;
+            }
+            if unlinkat(dir_fd, nb.as_slice(), AtFlags::REMOVEDIR).is_err() {
+                all_ok = false;
+            }
+        } else if unlinkat(dir_fd, nb.as_slice(), AtFlags::empty()).is_err() {
+            all_ok = false;
+        }
+    }
+    all_ok
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for PerRunTempDir {
+    fn drop(&mut self) {
+        let fd_ok = rustix::fs::fstat(&self.dir_fd)
+            .is_ok_and(|st| stat_dev_u64(&st) == self.dev && stat_ino_u64(&st) == self.ino);
+        let parent_entry_ok = rustix::fs::statat(
+            &self.parent_fd,
+            self.name.as_bytes(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .is_ok_and(|st| stat_dev_u64(&st) == self.dev && stat_ino_u64(&st) == self.ino);
+        if fd_ok && parent_entry_ok {
+            let drained = remove_dir_contents_fd_nofollow(&self.dir_fd, 0);
+            let rmdir_ok = rustix::fs::unlinkat(
+                &self.parent_fd,
+                self.name.as_bytes(),
+                rustix::fs::AtFlags::REMOVEDIR,
+            )
+            .is_ok();
+            if !drained || !rmdir_ok {
+                eprintln!(
+                    "mmmux: incomplete PerRunTempDir cleanup for {}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
+/// Real sandboxed local tool executor used by `mmmuxd serve`.
+/// Fails closed if `mmmux_exec_start` is invoked without a matching Gate 4/5 [`ExecAuthorizationProof`].
+#[allow(dead_code)]
+pub async fn execute_local_sandboxed_mcp_tool(
+    compiled: Value,
+    runtime: &HostV2Runtime,
+    cancel_rx: watch::Receiver<bool>,
+) -> Value {
+    execute_local_sandboxed_mcp_tool_with_proof(compiled, runtime, None, cancel_rx).await
+}
+
+/// Descriptor-relative (`openat` + `O_NOFOLLOW`) FS executor + OS-isolated (`sandbox-exec` + PGID)
+/// child command executor requiring an explicit Gate 4/5 [`ExecAuthorizationProof`] for shell exec.
+pub async fn execute_local_sandboxed_mcp_tool_with_proof(
+    compiled: Value,
+    runtime: &HostV2Runtime,
+    exec_proof: Option<ExecAuthorizationProof>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Value {
+    let req_id = compiled.get("id").cloned().unwrap_or(Value::Null);
+    let name = compiled
+        .pointer("/params/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let args = compiled
+        .pointer("/params/arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    #[cfg(not(unix))]
+    let _ = (runtime, &args);
+
+    match name {
+        "mmmux_fs_list" => {
+            #[cfg(unix)]
+            {
+                use rustix::fs::{AtFlags, Dir, FileType, statat};
+
+                let Some(raw) = args.get("path").and_then(Value::as_str) else {
+                    return mcp_tool_error(req_id, "invalid_params", "mmmux_fs_list requires path");
+                };
+                let (pinned, segs) = match resolve_workspace_root_and_rel_segments(raw, runtime) {
+                    Ok(v) => v,
+                    Err(e) => return mcp_tool_error(req_id, "path_denied", e),
+                };
+                let dir_fd = match open_dir_chain_nofollow(&pinned, &segs, false) {
+                    Ok(fd) => fd,
+                    Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+                };
+                let mut dir_iter = match Dir::read_from(&dir_fd) {
+                    Ok(d) => d,
+                    Err(e) => return mcp_tool_error(req_id, "io_error", format!("read_dir: {e}")),
+                };
+                let mut entries = Vec::new();
+                for entry in dir_iter.by_ref().flatten() {
+                    if entries.len() >= 500 {
+                        break;
+                    }
+                    let name_bytes = entry.file_name().to_bytes();
+                    if name_bytes == b"." || name_bytes == b".." {
+                        continue;
+                    }
+                    let is_dir = statat(&dir_fd, name_bytes, AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory);
+                    entries.push(json!({
+                        "name": String::from_utf8_lossy(name_bytes),
+                        "is_dir": is_dir,
+                    }));
+                }
+                let shown_path = if segs.is_empty() {
+                    pinned.canonical_path.clone()
+                } else {
+                    segs.iter()
+                        .fold(pinned.canonical_path.clone(), |acc, s| acc.join(s))
+                };
+                json!({
+                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_owned()) }],
+                    "structuredContent": { "path": shown_path.display().to_string(), "entries": entries }
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                mcp_tool_error(
+                    req_id,
+                    "unsupported_platform",
+                    "descriptor-relative fs_list requires Unix",
+                )
+            }
+        }
+        "mmmux_fs_grep" => {
+            #[cfg(unix)]
+            {
+                use rustix::fs::{AtFlags, Dir, FileType, statat};
+                use std::io::Read as _;
+
+                let (Some(root_raw), Some(pattern)) = (
+                    args.get("root").and_then(Value::as_str),
+                    args.get("pattern").and_then(Value::as_str),
+                ) else {
+                    return mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "mmmux_fs_grep requires root and pattern",
+                    );
+                };
+                let (pinned, segs) =
+                    match resolve_workspace_root_and_rel_segments(root_raw, runtime) {
+                        Ok(v) => v,
+                        Err(e) => return mcp_tool_error(req_id, "path_denied", e),
+                    };
+                let dir_fd = match open_dir_chain_nofollow(&pinned, &segs, false) {
+                    Ok(fd) => fd,
+                    Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+                };
+                let base_display = if segs.is_empty() {
+                    pinned.canonical_path.clone()
+                } else {
+                    segs.iter()
+                        .fold(pinned.canonical_path.clone(), |acc, s| acc.join(s))
+                };
+                let mut dir_iter = match Dir::read_from(&dir_fd) {
+                    Ok(d) => d,
+                    Err(e) => return mcp_tool_error(req_id, "io_error", format!("read_dir: {e}")),
+                };
+                let mut matches = Vec::new();
+                for entry in dir_iter.by_ref().flatten() {
+                    if matches.len() >= 200 {
+                        break;
+                    }
+                    let name_bytes = entry.file_name().to_bytes();
+                    if name_bytes == b"." || name_bytes == b".." {
+                        continue;
+                    }
+                    let Ok(st) = statat(&dir_fd, name_bytes, AtFlags::SYMLINK_NOFOLLOW) else {
+                        continue;
+                    };
+                    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                        continue;
+                    }
+                    let entry_os =
+                        std::ffi::OsString::from(String::from_utf8_lossy(name_bytes).into_owned());
+                    let entry_path = base_display.join(&entry_os);
+                    if SensitivePathGuard::check_path(&entry_path).is_err() {
+                        continue;
+                    }
+                    let Ok((mut file, _)) = open_leaf_file_nofollow(&dir_fd, &entry_os) else {
+                        continue;
+                    };
+                    let mut text = String::new();
+                    if file.read_to_string(&mut text).is_ok() {
+                        for (idx, line) in text.lines().enumerate() {
+                            if line.contains(pattern) {
+                                matches.push(json!({
+                                    "path": entry_path.display().to_string(),
+                                    "line": idx + 1,
+                                    "text": line,
+                                }));
+                                if matches.len() >= 200 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                json!({
+                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&matches).unwrap_or_else(|_| "[]".to_owned()) }],
+                    "structuredContent": { "matches": matches }
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                mcp_tool_error(
+                    req_id,
+                    "unsupported_platform",
+                    "descriptor-relative fs_grep requires Unix",
+                )
+            }
+        }
+        "mmmux_fs_read" => {
+            #[cfg(unix)]
+            {
+                use std::io::Read as _;
+
+                let Some(reads) = args.get("reads").and_then(Value::as_array) else {
+                    return mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "mmmux_fs_read requires reads[]",
+                    );
+                };
+                let mut out = Vec::new();
+                for item in reads.iter().take(10) {
+                    let Some(raw) = item.get("path").and_then(Value::as_str) else {
+                        return mcp_tool_error(req_id, "invalid_params", "read entry missing path");
+                    };
+                    let (pinned, segs) = match resolve_workspace_root_and_rel_segments(raw, runtime)
+                    {
+                        Ok(v) => v,
+                        Err(e) => return mcp_tool_error(req_id, "path_denied", e),
+                    };
+                    let Some((leaf, parent_segs)) = segs.split_last() else {
+                        return mcp_tool_error(
+                            req_id,
+                            "path_not_file",
+                            "cannot read workspace root as file",
+                        );
+                    };
+                    let parent_fd = match open_dir_chain_nofollow(&pinned, parent_segs, false) {
+                        Ok(fd) => fd,
+                        Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+                    };
+                    let (mut file, _) = match open_leaf_file_nofollow(&parent_fd, leaf) {
+                        Ok(f) => f,
+                        Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+                    };
+                    let mut text = String::new();
+                    if let Err(e) = file.read_to_string(&mut text) {
+                        return mcp_tool_error(req_id, "io_error", format!("read: {e}"));
+                    }
+                    let lines: Vec<&str> = text.lines().collect();
+                    let start = item
+                        .get("start_line")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .max(1) as usize;
+                    let end = item
+                        .get("end_line")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize)
+                        .unwrap_or(lines.len())
+                        .min(lines.len());
+                    let slice = if start <= end && start >= 1 {
+                        lines[start - 1..end].join("\n")
+                    } else {
+                        String::new()
+                    };
+                    let display_path = segs
+                        .iter()
+                        .fold(pinned.canonical_path.clone(), |acc, s| acc.join(s));
+                    out.push(json!({
+                        "path": display_path.display().to_string(),
+                        "content": slice,
+                    }));
+                }
+                json!({
+                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".to_owned()) }],
+                    "structuredContent": { "files": out }
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                mcp_tool_error(
+                    req_id,
+                    "unsupported_platform",
+                    "descriptor-relative fs_read requires Unix",
+                )
+            }
+        }
+        "mmmux_fs_write" => {
+            #[cfg(unix)]
+            {
+                use rustix::fs::{Mode, OFlags, openat};
+                use std::io::Write as _;
+                use std::os::unix::ffi::OsStrExt as _;
+
+                let (Some(raw), Some(content)) = (
+                    args.get("path").and_then(Value::as_str),
+                    args.get("content").and_then(Value::as_str),
+                ) else {
+                    return mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "mmmux_fs_write requires path and content",
+                    );
+                };
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let (pinned, segs) = match resolve_workspace_root_and_rel_segments(raw, runtime) {
+                    Ok(v) => v,
+                    Err(e) => return mcp_tool_error(req_id, "path_denied", e),
+                };
+                let root_lease = match runtime.guard.acquire_root_write_lease_pinned(&pinned) {
+                    Ok(l) => l,
+                    Err(e) => return mcp_tool_error(req_id, "workspace_root_revoked", e),
+                };
+                let Some((leaf, parent_segs)) = segs.split_last() else {
+                    return mcp_tool_error(
+                        req_id,
+                        "path_not_file",
+                        "cannot write workspace root as file",
+                    );
+                };
+                let parent_fd = match open_dir_chain_nofollow(&pinned, parent_segs, true) {
+                    Ok(fd) => fd,
+                    Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+                };
+                let parent_stat = match rustix::fs::fstat(&parent_fd) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return mcp_tool_error(req_id, "io_error", format!("fstat parent: {e}"));
+                    }
+                };
+                let dir_lock = runtime
+                    .dir_mutation_lock_for(stat_dev_u64(&parent_stat), stat_ino_u64(&parent_stat));
+                let lock_guard = dir_lock.lock_owned().await;
+
+                let display_path = segs
+                    .iter()
+                    .fold(pinned.canonical_path.clone(), |acc, s| acc.join(s));
+                let leaf_owned = leaf.clone();
+                let content_bytes = content.as_bytes().to_vec();
+                let display_for_err = display_path.clone();
+                let write_res = tokio::task::spawn_blocking(move || {
+                    let _root_lease = root_lease;
+                    let _dir_lock_guard = lock_guard;
+                    if !overwrite {
+                        let mut file: std::fs::File = match openat(
+                            &parent_fd,
+                            leaf_owned.as_bytes(),
+                            OFlags::CREATE
+                                | OFlags::EXCL
+                                | OFlags::WRONLY
+                                | OFlags::NOFOLLOW
+                                | OFlags::CLOEXEC,
+                            Mode::from_raw_mode(0o644),
+                        ) {
+                            Ok(fd) => std::fs::File::from(fd),
+                            Err(rustix::io::Errno::EXIST) => {
+                                return Err((
+                                    "already_exists".to_owned(),
+                                    format!(
+                                        "file '{}' exists and overwrite=false",
+                                        display_for_err.display()
+                                    ),
+                                ));
+                            }
+                            Err(rustix::io::Errno::LOOP) => {
+                                return Err((
+                                    "symlink_not_allowed".to_owned(),
+                                    "symbolic links are forbidden inside authorized workspace"
+                                        .to_owned(),
+                                ));
+                            }
+                            Err(e) => {
+                                return Err(("io_error".to_owned(), format!("openat create: {e}")));
+                            }
+                        };
+                        let created_st = rustix::fs::fstat(&file)
+                            .map_err(|e| ("io_error".to_owned(), format!("fstat created: {e}")))?;
+                        let mut fail_cleanup = TempFileUnlinkGuard::new(
+                            &parent_fd,
+                            leaf_owned.as_bytes().to_vec(),
+                            stat_dev_u64(&created_st),
+                            stat_ino_u64(&created_st),
+                        );
+                        file.write_all(&content_bytes)
+                            .and_then(|()| file.sync_all())
+                            .map_err(|e| ("io_error".to_owned(), format!("write: {e}")))?;
+                        fail_cleanup.disarm();
+                        let _ = parent_fd.sync_all();
+                        Ok(())
+                    } else {
+                        commit_atomic_temp_in_dir(&parent_fd, &leaf_owned, &content_bytes, None)
+                    }
+                })
+                .await;
+
+                match write_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err((code, msg))) => return mcp_tool_error(req_id, &code, msg),
+                    Err(e) => {
+                        return mcp_tool_error(req_id, "io_error", format!("join write: {e}"));
+                    }
+                }
+
+                json!({
+                    "content": [{ "type": "text", "text": format!("wrote {} bytes to {}", content.len(), display_path.display()) }],
+                    "structuredContent": { "ok": true, "path": display_path.display().to_string(), "bytes": content.len() }
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                mcp_tool_error(
+                    req_id,
+                    "unsupported_platform",
+                    "descriptor-relative fs_write requires Unix",
+                )
+            }
+        }
+        "mmmux_fs_edit" => {
+            #[cfg(unix)]
+            {
+                use std::io::Read as _;
+
+                let (Some(raw), Some(old_s), Some(new_s)) = (
+                    args.get("path").and_then(Value::as_str),
+                    args.get("old_string").and_then(Value::as_str),
+                    args.get("new_string").and_then(Value::as_str),
+                ) else {
+                    return mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "mmmux_fs_edit requires path, old_string, new_string",
+                    );
+                };
+                if old_s.is_empty() {
+                    return mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "mmmux_fs_edit requires non-empty old_string",
+                    );
+                }
+                let replace_all = args
+                    .get("replace_all")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let (pinned, segs) = match resolve_workspace_root_and_rel_segments(raw, runtime) {
+                    Ok(v) => v,
+                    Err(e) => return mcp_tool_error(req_id, "path_denied", e),
+                };
+                let root_lease = match runtime.guard.acquire_root_write_lease_pinned(&pinned) {
+                    Ok(l) => l,
+                    Err(e) => return mcp_tool_error(req_id, "workspace_root_revoked", e),
+                };
+                let Some((leaf, parent_segs)) = segs.split_last() else {
+                    return mcp_tool_error(
+                        req_id,
+                        "path_not_file",
+                        "cannot edit workspace root as file",
+                    );
+                };
+                let parent_fd = match open_dir_chain_nofollow(&pinned, parent_segs, false) {
+                    Ok(fd) => fd,
+                    Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+                };
+                let parent_stat = match rustix::fs::fstat(&parent_fd) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return mcp_tool_error(req_id, "io_error", format!("fstat parent: {e}"));
+                    }
+                };
+                let dir_lock = runtime
+                    .dir_mutation_lock_for(stat_dev_u64(&parent_stat), stat_ino_u64(&parent_stat));
+                let lock_guard = dir_lock.lock_owned().await;
+
+                let leaf_owned = leaf.clone();
+                let old_owned = old_s.to_owned();
+                let new_owned = new_s.to_owned();
+                let edit_res = tokio::task::spawn_blocking(move || {
+                    let _root_lease = root_lease;
+                    let _dir_lock_guard = lock_guard;
+                    let (mut file, orig_stat) = open_leaf_file_nofollow(&parent_fd, &leaf_owned)?;
+                    let mut text = String::new();
+                    file.read_to_string(&mut text)
+                        .map_err(|e| ("io_error".to_owned(), format!("read: {e}")))?;
+                    drop(file);
+
+                    let match_count = text.matches(&old_owned).count();
+                    if match_count == 0 {
+                        return Err((
+                            "edit_no_match".to_owned(),
+                            "old_string not found in file".to_owned(),
+                        ));
+                    }
+                    if match_count > 1 && !replace_all {
+                        return Err((
+                            "edit_ambiguous_multiple_matches".to_owned(),
+                            format!("old_string matched {match_count} times; set replace_all=true"),
+                        ));
+                    }
+                    let updated = if replace_all {
+                        text.replace(&old_owned, &new_owned)
+                    } else {
+                        text.replacen(&old_owned, &new_owned, 1)
+                    };
+                    commit_atomic_temp_in_dir(
+                        &parent_fd,
+                        &leaf_owned,
+                        updated.as_bytes(),
+                        Some(&orig_stat),
+                    )
+                })
+                .await;
+
+                match edit_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err((code, msg))) => return mcp_tool_error(req_id, &code, msg),
+                    Err(e) => return mcp_tool_error(req_id, "io_error", format!("join edit: {e}")),
+                }
+                let display_path = segs
+                    .iter()
+                    .fold(pinned.canonical_path.clone(), |acc, s| acc.join(s));
+                json!({
+                    "content": [{ "type": "text", "text": format!("edited {}", display_path.display()) }],
+                    "structuredContent": { "ok": true, "path": display_path.display().to_string() }
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                mcp_tool_error(
+                    req_id,
+                    "unsupported_platform",
+                    "descriptor-relative fs_edit requires Unix",
+                )
+            }
+        }
+        "mmmux_exec_start" => {
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::io::AsRawFd as _;
+                use std::os::unix::process::CommandExt as _;
+
+                let (Some(cmd_str), Some(root_raw)) = (
+                    args.get("command").and_then(Value::as_str),
+                    args.get("root").and_then(Value::as_str),
+                ) else {
+                    return mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "mmmux_exec_start requires command and root",
+                    );
+                };
+                let (pinned, segs) =
+                    match resolve_workspace_root_and_rel_segments(root_raw, runtime) {
+                        Ok(v) => v,
+                        Err(e) => return mcp_tool_error(req_id, "path_denied", e),
+                    };
+                let canon_root = if segs.is_empty() {
+                    pinned.canonical_path.clone()
+                } else {
+                    segs.iter()
+                        .fold(pinned.canonical_path.clone(), |acc, s| acc.join(s))
+                };
+                let Some(proof) = exec_proof else {
+                    return mcp_tool_error(
+                        req_id,
+                        "exec_approval_required",
+                        "shell execution requires Gate 4 automation rule or Gate 5 approval proof",
+                    );
+                };
+                if proof.command != cmd_str || proof.canon_root != canon_root {
+                    return mcp_tool_error(
+                        req_id,
+                        "exec_approval_required",
+                        "shell execution proof mismatches command or workspace root",
+                    );
+                }
+
+                if !Path::new("/usr/bin/sandbox-exec").is_file() {
+                    return mcp_tool_error(
+                        req_id,
+                        "exec_isolation_unavailable",
+                        "/usr/bin/sandbox-exec is required for OS filesystem isolation",
+                    );
+                }
+
+                let cwd_dir_fd = match open_dir_chain_nofollow(&pinned, &segs, false) {
+                    Ok(fd) => fd,
+                    Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+                };
+                let cwd_stat = match rustix::fs::fstat(&cwd_dir_fd) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        return mcp_tool_error(
+                            req_id,
+                            "workspace_root_replaced",
+                            format!("fstat cwd: {e}"),
+                        );
+                    }
+                };
+
+                let run_tmp = match PerRunTempDir::create() {
+                    Ok(t) => t,
+                    Err(e) => return mcp_tool_error(req_id, "exec_spawn_failed", e),
+                };
+                let cargo_home = run_tmp.path.join("cargo");
+                let _ = rustix::fs::mkdirat(
+                    &run_tmp.dir_fd,
+                    &b"cargo"[..],
+                    rustix::fs::Mode::from_raw_mode(0o700),
+                );
+                let (sbpl, sbpl_params) =
+                    match build_macos_sandbox_profile(&canon_root, &run_tmp.path) {
+                        Ok(s) => s,
+                        Err(e) => return mcp_tool_error(req_id, "exec_isolation_unavailable", e),
+                    };
+
+                let exec_seq = runtime.next_exec_seq.fetch_add(1, Ordering::Relaxed);
+                let (revoke_cancel_tx, mut revoke_cancel_rx) = watch::channel(false);
+                let (reaped_tx, _) = watch::channel(false);
+
+                let mut child = {
+                    let pinned_guard = match runtime.guard.pinned_workspaces.read() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            return mcp_tool_error(
+                                req_id,
+                                "exec_spawn_failed",
+                                "poisoned pinned_workspaces lock",
+                            );
+                        }
+                    };
+                    let still_authorized = pinned_guard
+                        .get(&pinned.canonical_path)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &pinned))
+                        && Arc::ptr_eq(&proof.pinned_root, &pinned);
+                    if !still_authorized {
+                        return mcp_tool_error(
+                            req_id,
+                            "workspace_root_revoked",
+                            "workspace root authorization was revoked or replaced before exec",
+                        );
+                    }
+                    // Re-walk authorized root from `/` with O_NOFOLLOW and verify `(st_dev, st_ino)`
+                    // STILL matches the pinned workspace root FD before spawning `/usr/bin/sandbox-exec`.
+                    match walk_dir_from_slash_nofollow(&pinned.canonical_path) {
+                        Ok((_, _, cur_dev, cur_ino))
+                            if cur_dev == pinned.dev && cur_ino == pinned.ino => {}
+                        Ok(_) | Err(_) => {
+                            return mcp_tool_error(
+                                req_id,
+                                "workspace_root_replaced",
+                                "authorized workspace root changed or replaced with symlink before exec",
+                            );
+                        }
+                    }
+                    if !segs.is_empty() {
+                        match walk_dir_from_slash_nofollow(&canon_root) {
+                            Ok((_, _, sub_dev, sub_ino))
+                                if sub_dev == stat_dev_u64(&cwd_stat)
+                                    && sub_ino == stat_ino_u64(&cwd_stat) => {}
+                            _ => {
+                                return mcp_tool_error(
+                                    req_id,
+                                    "workspace_root_replaced",
+                                    "execution subdirectory swapped or inaccessible before exec",
+                                );
+                            }
+                        }
+                    }
+                    if runtime.guard.kill_switch.is_engaged() || *cancel_rx.borrow() {
+                        return mcp_tool_error(
+                            req_id,
+                            "kill_switch_engaged",
+                            "shell execution aborted before spawn",
+                        );
+                    }
+
+                    let fchdir_fd = match cwd_dir_fd.try_clone() {
+                        Ok(fd) => fd,
+                        Err(e) => {
+                            return mcp_tool_error(
+                                req_id,
+                                "exec_spawn_failed",
+                                format!("dup cwd fd: {e}"),
+                            );
+                        }
+                    };
+                    let mut cmd = std::process::Command::new("/usr/bin/sandbox-exec");
+                    for (k, v) in &sbpl_params {
+                        cmd.arg("-D").arg(format!("{k}={v}"));
+                    }
+                    cmd.arg("-p")
+                        .arg(&sbpl)
+                        .arg("/bin/sh")
+                        .arg("-c")
+                        .arg(cmd_str)
+                        .env_clear()
+                        .env(
+                            "PATH",
+                            "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
+                        )
+                        .env("HOME", &run_tmp.path)
+                        .env("TMPDIR", &run_tmp.path)
+                        .env("CARGO_HOME", &cargo_home)
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .env("GIT_CONFIG_COUNT", "1")
+                        .env("GIT_CONFIG_KEY_0", "credential.helper")
+                        .env("GIT_CONFIG_VALUE_0", "")
+                        .env("LANG", "en_US.UTF-8")
+                        .env("TERM", "dumb")
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .process_group(0);
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            if libc::fchdir(fchdir_fd.as_raw_fd()) == -1 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            Ok(())
+                        });
+                    }
+
+                    let c = match cmd.spawn() {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return mcp_tool_error(
+                                req_id,
+                                "exec_spawn_failed",
+                                format!("spawn: {e}"),
+                            );
+                        }
+                    };
+                    let pgid = c.id() as libc::pid_t;
+                    if let Ok(mut active) = runtime.active_exec_commands.lock() {
+                        active.insert(
+                            exec_seq,
+                            ActiveExecHandle {
+                                workspace_root: pinned.canonical_path.clone(),
+                                pgid: (pgid > 1).then_some(pgid),
+                                cancel_tx: revoke_cancel_tx,
+                                reaped_tx,
+                            },
+                        );
+                    }
+                    drop(pinned_guard);
+                    c
+                };
+
+                let pgid = child.id() as libc::pid_t;
+                if pgid <= 1 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return mcp_tool_error(
+                        req_id,
+                        "exec_spawn_failed",
+                        "invalid child process group id",
+                    );
+                }
+                let (out_buf, out_handle) =
+                    match spawn_nonblocking_pipe_collector(child.stdout.take()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let confirmed =
+                                terminate_and_verify_pgid(pgid, &mut child, false).await;
+                            if confirmed
+                                && let Ok(mut map) = runtime.active_exec_commands.lock()
+                                && let Some(entry) = map.remove(&exec_seq)
+                            {
+                                let _ = entry.reaped_tx.send(true);
+                            }
+                            return mcp_tool_error(req_id, "exec_pipe_init_failed", e);
+                        }
+                    };
+                let (err_buf, err_handle) =
+                    match spawn_nonblocking_pipe_collector(child.stderr.take()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if let Some(h) = out_handle {
+                                h.abort();
+                            }
+                            let confirmed =
+                                terminate_and_verify_pgid(pgid, &mut child, false).await;
+                            if confirmed
+                                && let Ok(mut map) = runtime.active_exec_commands.lock()
+                                && let Some(entry) = map.remove(&exec_seq)
+                            {
+                                let _ = entry.reaped_tx.send(true);
+                            }
+                            return mcp_tool_error(req_id, "exec_pipe_init_failed", e);
+                        }
+                    };
+
+                // Dedicated supervisor task owns `child`, signals, and reaping so dropping
+                // the caller future never emits a false `reaped=true` or leaves a live pgid.
+                let active_map = Arc::clone(&runtime.active_exec_commands);
+                let (mut res_tx, res_rx) = tokio::sync::oneshot::channel::<Value>();
+                let req_id_sup = req_id.clone();
+                let mut cancel_rx_sup = cancel_rx.clone();
+                tokio::spawn(async move {
+                    let mut final_res: Option<Value> = None;
+                    let mut confirmed_exit = false;
+
+                    loop {
+                        let exited_nonblock = {
+                            let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                            let rc = unsafe {
+                                libc::waitid(
+                                    libc::P_PID,
+                                    pgid as libc::id_t,
+                                    &mut si,
+                                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                                )
+                            };
+                            rc == 0 && si.si_pid == pgid
+                        };
+
+                        if exited_nonblock {
+                            match child.try_wait() {
+                                Ok(Some(status)) => {
+                                    let stdout_s = drain_pipe_collector(
+                                        Arc::clone(&out_buf),
+                                        out_handle,
+                                        Duration::from_millis(250),
+                                    )
+                                    .await;
+                                    let stderr_s = drain_pipe_collector(
+                                        Arc::clone(&err_buf),
+                                        err_handle,
+                                        Duration::from_millis(250),
+                                    )
+                                    .await;
+                                    if pgid_is_alive(pgid)
+                                        && !terminate_and_verify_pgid(pgid, &mut child, true).await
+                                    {
+                                        final_res = Some(json!({
+                                            "isError": true,
+                                            "content": [{ "type": "text", "text": format!("process group {pgid} survived leader exit") }],
+                                            "structuredContent": {
+                                                "ok": false,
+                                                "status": "stop_unconfirmed",
+                                                "code": "stop_unconfirmed",
+                                                "pgid": pgid
+                                            }
+                                        }));
+                                        break;
+                                    }
+                                    confirmed_exit = !pgid_is_alive(pgid);
+                                    let code = status.code().unwrap_or(-1);
+                                    let combined = if stderr_s.is_empty() {
+                                        stdout_s
+                                    } else if stdout_s.is_empty() {
+                                        stderr_s
+                                    } else {
+                                        format!("{stdout_s}\n{stderr_s}")
+                                    };
+                                    final_res = Some(json!({
+                                        "content": [{ "type": "text", "text": combined }],
+                                        "structuredContent": {
+                                            "status": "completed",
+                                            "exit_code": code,
+                                            "output": combined
+                                        }
+                                    }));
+                                    break;
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    confirmed_exit =
+                                        terminate_and_verify_pgid(pgid, &mut child, false).await;
+                                    final_res = Some(mcp_tool_error(
+                                        req_id_sup.clone(),
+                                        "exec_wait_failed",
+                                        format!("wait: {e}"),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+
+                        tokio::select! {
+                            _ = cancel_rx_sup.changed() => {
+                                confirmed_exit = terminate_and_verify_pgid(pgid, &mut child, false).await;
+                                let _ = drain_pipe_collector(Arc::clone(&out_buf), out_handle, Duration::from_millis(250)).await;
+                                let _ = drain_pipe_collector(Arc::clone(&err_buf), err_handle, Duration::from_millis(250)).await;
+                                final_res = Some(if confirmed_exit {
+                                    json!({
+                                        "content": [{ "type": "text", "text": "command killed on stop/shutdown" }],
+                                        "structuredContent": {
+                                            "status": "stopped",
+                                            "code": "command_cancelled",
+                                            "pgid": pgid
+                                        }
+                                    })
+                                } else {
+                                    json!({
+                                        "isError": true,
+                                        "content": [{ "type": "text", "text": format!("process group {pgid} exit unconfirmed") }],
+                                        "structuredContent": {
+                                            "ok": false,
+                                            "status": "stop_unconfirmed",
+                                            "code": "stop_unconfirmed",
+                                            "pgid": pgid
+                                        }
+                                    })
+                                });
+                                break;
+                            }
+                            _ = revoke_cancel_rx.changed() => {
+                                confirmed_exit = terminate_and_verify_pgid(pgid, &mut child, false).await;
+                                let _ = drain_pipe_collector(Arc::clone(&out_buf), out_handle, Duration::from_millis(250)).await;
+                                let _ = drain_pipe_collector(Arc::clone(&err_buf), err_handle, Duration::from_millis(250)).await;
+                                final_res = Some(if confirmed_exit {
+                                    mcp_tool_error(
+                                        req_id_sup.clone(),
+                                        "workspace_root_revoked",
+                                        "command terminated because workspace authorization was revoked",
+                                    )
+                                } else {
+                                    mcp_tool_error(
+                                        req_id_sup.clone(),
+                                        "stop_unconfirmed",
+                                        format!("process group {pgid} exit unconfirmed after workspace revocation"),
+                                    )
+                                });
+                                break;
+                            }
+                            () = res_tx.closed() => {
+                                confirmed_exit = terminate_and_verify_pgid(pgid, &mut child, false).await;
+                                let _ = drain_pipe_collector(Arc::clone(&out_buf), out_handle, Duration::from_millis(250)).await;
+                                let _ = drain_pipe_collector(Arc::clone(&err_buf), err_handle, Duration::from_millis(250)).await;
+                                break;
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+                        }
+                    }
+
+                    if confirmed_exit
+                        && let Ok(mut map) = active_map.lock()
+                        && let Some(entry) = map.remove(&exec_seq)
+                    {
+                        let _ = entry.reaped_tx.send(true);
+                    }
+                    if let Some(res) = final_res {
+                        let _ = res_tx.send(res);
+                    }
+                });
+
+                match res_rx.await {
+                    Ok(v) => v,
+                    Err(_) => mcp_tool_error(req_id, "exec_wait_failed", "exec supervisor dropped"),
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (&cancel_rx, &exec_proof);
+                mcp_tool_error(
+                    req_id,
+                    "exec_isolation_unavailable",
+                    "OS-level filesystem isolation for standalone shell exec is only available on macOS sandbox-exec",
+                )
+            }
+        }
+        other => mcp_tool_error(
+            req_id,
+            "backend_unavailable",
+            format!("no local backend attached for '{other}' in standalone serve mode"),
+        ),
+    }
+}
+
+/// Configuration for connecting `HostV2Runtime` to `mmmux/mmmux-cloud` `/v2/ws`.
+#[allow(dead_code)]
+pub struct ManagedCloudV2ClientConfig {
+    pub ws_url: String,
+    pub device_id: String,
+    pub tenant_id: String,
+    pub device_signing_key: SigningKey,
+    pub keyring: EntitlementKeyring,
+    pub os_arch: String,
+    pub p2p_peers: PeerKeyring,
+    pub p2p_bind_addr: Option<SocketAddr>,
+    pub approval_hold_timeout: Duration,
+    pub approval_heartbeat_interval: Duration,
+    pub sync_command_budget: Duration,
+    pub p2p_heartbeat_interval: Option<Duration>,
+}
+
+impl fmt::Debug for ManagedCloudV2ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManagedCloudV2ClientConfig")
+            .field("ws_url", &self.ws_url)
+            .field("device_id", &self.device_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("device_signing_key", &"[REDACTED]")
+            .field("os_arch", &self.os_arch)
+            .field("p2p_bind_addr", &self.p2p_bind_addr)
+            .finish()
+    }
+}
+
+impl ManagedCloudV2ClientConfig {
+    #[allow(dead_code)]
+    pub fn new(
+        ws_url: String,
+        device_id: String,
+        tenant_id: String,
+        device_signing_key: SigningKey,
+        keyring: EntitlementKeyring,
+        os_arch: String,
+    ) -> Self {
+        Self {
+            ws_url,
+            device_id,
+            tenant_id,
+            device_signing_key,
+            keyring,
+            os_arch,
+            p2p_peers: PeerKeyring::default(),
+            p2p_bind_addr: None,
+            approval_hold_timeout: DEFAULT_APPROVAL_HOLD_TIMEOUT,
+            approval_heartbeat_interval: Duration::from_secs(5),
+            sync_command_budget: DEFAULT_SYNC_COMMAND_BUDGET,
+            p2p_heartbeat_interval: Some(Duration::from_millis(500)),
+        }
+    }
+}
+
+/// Run a real `ManagedCloud` `/v2/ws` session against `mmmux-relayd`:
+/// `auth_challenge_v2` -> `Pair-Ed25519` `HelloV2` -> `hello_ack_v2` ->
+/// live `EntitlementPushV2` hot-unlock, `P2pSignalV2` tun-less UDP mesh,
+/// `ApprovalHoldV2` heartbeats, and `tool_call_v2` execution.
+#[allow(dead_code)]
+pub async fn run_managed_cloud_v2_session<F, Fut>(
+    cfg: &ManagedCloudV2ClientConfig,
+    v2_runtime: Arc<HostV2Runtime>,
+    stop_rx: watch::Receiver<bool>,
+    execute_compiled: F,
+) -> Result<(), String>
+where
+    F: FnMut(Value) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Value> + Send + 'static,
+{
+    let exec_mutex = Arc::new(tokio::sync::Mutex::new(execute_compiled));
+    run_managed_cloud_v2_session_with_cancel(cfg, v2_runtime, stop_rx, move |compiled, _cancel| {
+        let em = Arc::clone(&exec_mutex);
+        async move {
+            let fut = {
+                let mut g = em.lock().await;
+                (*g)(compiled)
+            };
+            fut.await
+        }
+    })
+    .await
+}
+
+/// Enforce `wss://` for all remote ManagedCloud hosts; allow `ws://` ONLY for
+/// strict loopback (`localhost`, `127.0.0.1`, `::1`, `[::1]`).
+pub fn validate_managed_cloud_ws_url(ws_url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(ws_url.trim())
+        .map_err(|e| format!("invalid managed cloud ws_url '{ws_url}': {e}"))?;
+    match parsed.scheme() {
+        "wss" => Ok(()),
+        "ws" => {
+            let host = parsed.host_str().unwrap_or("");
+            if matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+                Ok(())
+            } else {
+                Err(format!(
+                    "plaintext ws:// is forbidden for non-loopback host '{host}'; use wss://"
+                ))
+            }
+        }
+        other => Err(format!(
+            "unsupported websocket scheme '{other}'; expected wss:// (or ws:// on loopback)"
+        )),
+    }
+}
+
+/// Same as [`run_managed_cloud_v2_session`] but passes a per-task cancellation
+/// `watch::Receiver<bool>` to the executor so `stop_run_id` / session shutdown
+/// can terminate real child processes and await clean exit.
+#[allow(dead_code)]
+pub async fn run_managed_cloud_v2_session_with_cancel<F, Fut>(
+    cfg: &ManagedCloudV2ClientConfig,
+    v2_runtime: Arc<HostV2Runtime>,
+    stop_rx: watch::Receiver<bool>,
+    execute_compiled: F,
+) -> Result<(), String>
+where
+    F: Fn(Value, watch::Receiver<bool>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Value> + Send + 'static,
+{
+    run_managed_cloud_v2_session_with_proof(
+        cfg,
+        v2_runtime,
+        stop_rx,
+        move |compiled, _proof, cancel_rx| execute_compiled(compiled, cancel_rx),
+    )
+    .await
+}
+
+/// Full ManagedCloud `/v2/ws` session runner passing both Gate 4/5 [`ExecAuthorizationProof`]
+/// and per-task cancellation `watch::Receiver<bool>` to the local tool executor.
+#[allow(dead_code)]
+pub async fn run_managed_cloud_v2_session_with_proof<F, Fut>(
+    cfg: &ManagedCloudV2ClientConfig,
+    v2_runtime: Arc<HostV2Runtime>,
+    mut stop_rx: watch::Receiver<bool>,
+    execute_compiled: F,
+) -> Result<(), String>
+where
+    F: Fn(Value, Option<ExecAuthorizationProof>, watch::Receiver<bool>) -> Fut
+        + Send
+        + Sync
+        + 'static,
+    Fut: std::future::Future<Output = Value> + Send + 'static,
+{
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+    const MAX_CONCURRENT_TOOL_TASKS: usize = 32;
+    const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+    validate_managed_cloud_ws_url(&cfg.ws_url)?;
+
+    let (ws, _) = tokio::select! {
+        changed = stop_rx.changed() => {
+            let _ = changed;
+            return Ok(());
+        }
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_async(&cfg.ws_url)) => {
+            match res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => return Err(format!("connect {}: {e}", cfg.ws_url)),
+                Err(_) => return Err(format!("connect {} timed out", cfg.ws_url)),
+            }
+        }
+    };
+    let (mut tx, mut rx) = ws.split();
+
+    // 1. Receive auth_challenge_v2 (bounded + cancellable by stop_rx)
+    let challenge_frame = tokio::select! {
+        changed = stop_rx.changed() => {
+            let _ = changed;
+            return Ok(());
+        }
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, rx.next()) => {
+            res.map_err(|_| "timed out awaiting auth_challenge_v2".to_owned())?
+        }
+    };
+    let challenge_txt = match challenge_frame {
+        Some(Ok(Message::Text(t))) => t,
+        Some(Ok(other)) => return Err(format!("unexpected initial ws frame: {other:?}")),
+        Some(Err(e)) => return Err(format!("ws read challenge: {e}")),
+        None => return Err("ws closed before auth_challenge_v2".to_owned()),
+    };
+    let challenge: Value = serde_json::from_str(&challenge_txt)
+        .map_err(|e| format!("invalid auth_challenge_v2 json: {e}"))?;
+    if challenge.get("kind").and_then(Value::as_str) != Some("auth_challenge_v2") {
+        return Err("expected auth_challenge_v2".to_owned());
+    }
+    let nonce_b64 = challenge
+        .get("nonce_b64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing nonce_b64".to_owned())?;
+    let nonce_bytes = URL_SAFE_NO_PAD
+        .decode(nonce_b64.as_bytes())
+        .map_err(|e| format!("decode nonce_b64: {e}"))?;
+
+    let mut sig_input = Vec::with_capacity(nonce_bytes.len() + cfg.device_id.len());
+    sig_input.extend_from_slice(&nonce_bytes);
+    sig_input.extend_from_slice(cfg.device_id.as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(cfg.device_signing_key.sign(&sig_input).to_bytes());
+    let pub_b64 = URL_SAFE_NO_PAD.encode(cfg.device_signing_key.verifying_key().to_bytes());
+
+    let p2p_capabilities = if cfg.p2p_peers.is_empty() {
+        Vec::new()
+    } else {
+        vec!["udp_ed25519_v1".to_owned()]
+    };
+    let hello = HelloV2 {
+        protocol_version: PROTOCOL_VERSION_V2,
+        device_id: cfg.device_id.clone(),
+        pubkey_ed25519: pub_b64,
+        client_version: env!("CARGO_PKG_VERSION").to_owned(),
+        os_arch: cfg.os_arch.clone(),
+        connect_mode: ConnectMode::ManagedCloud,
+        device_rank: 1,
+        p2p_capabilities,
+        cached_entitlement_jti: None,
+    };
+    let _ = encode_frame(
+        &ControlFrameV2::HelloV2(hello.clone()),
+        ConnectMode::ManagedCloud,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let hello_envelope = json!({ "hello": hello, "signature_b64": sig_b64 }).to_string();
+    tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        tx.send(Message::Text(hello_envelope.into())),
+    )
+    .await
+    .map_err(|_| "timed out sending hello".to_owned())?
+    .map_err(|e| format!("send hello: {e}"))?;
+
+    // 2. Receive hello_ack_v2 and verify initial EntitlementTicket (bounded + cancellable)
+    let ack_frame = tokio::select! {
+        changed = stop_rx.changed() => {
+            let _ = changed;
+            return Ok(());
+        }
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, rx.next()) => {
+            res.map_err(|_| "timed out awaiting hello_ack_v2".to_owned())?
+        }
+    };
+    let ack_txt = match ack_frame {
+        Some(Ok(Message::Text(t))) => t,
+        Some(Ok(other)) => return Err(format!("unexpected ack frame: {other:?}")),
+        Some(Err(e)) => return Err(format!("ws read ack: {e}")),
+        None => return Err("ws closed before hello_ack_v2".to_owned()),
+    };
+    let ack: Value = serde_json::from_str(&ack_txt).map_err(|e| format!("ack json: {e}"))?;
+    if ack.get("kind").and_then(Value::as_str) != Some("hello_ack_v2") {
+        return Err("expected hello_ack_v2".to_owned());
+    }
+    let env = ack
+        .get("entitlement_envelope")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing entitlement_envelope".to_owned())?;
+    let initial_ticket = verify_ticket(env, &cfg.keyring, unix_now(), false)
+        .map_err(|e| format!("verify initial ticket: {e}"))?;
+    if initial_ticket.tenant_id != cfg.tenant_id {
+        return Err("initial ticket tenant mismatch".to_owned());
+    }
+    v2_runtime.update_ticket(initial_ticket.clone());
+
+    // 3. Dedicated bounded outbound writer task + session epoch + independent P2P heartbeat task
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+    let writer_task = tokio::spawn(async move {
+        while let Some(encoded) = out_rx.recv().await {
+            if tx.send(Message::Text(encoded.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let session_epoch = v2_runtime.next_session_epoch();
+    v2_runtime
+        .pty_attach
+        .set_active_hosted_session_epoch(session_epoch);
+    let (session_alive_tx, session_alive_rx) = watch::channel(true);
+    let (pty_out_tx, mut pty_out_rx) = mpsc::channel::<ControlFrameV2>(128);
+    let out_tx_pty = out_tx.clone();
+    let pty_fwd_task = tokio::spawn(async move {
+        while let Some(frame) = pty_out_rx.recv().await {
+            if let Ok(encoded) = encode_frame(&frame, ConnectMode::ManagedCloud)
+                && out_tx_pty.send(encoded).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    let session_closing = Arc::new(AtomicBool::new(false));
+    let mut tool_tasks = tokio::task::JoinSet::<()>::new();
+    let task_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_TASKS));
+    let exec_fn = Arc::new(execute_compiled);
+    let hold_timeout = cfg.approval_hold_timeout;
+    let hb_interval = cfg.approval_heartbeat_interval;
+    let sync_budget = cfg.sync_command_budget;
+    let local_device_id = cfg.device_id.clone();
+    let tenant_id = cfg.tenant_id.clone();
+    let local_signing_key = cfg.device_signing_key.clone();
+    let p2p_peers = cfg.p2p_peers.clone();
+    let p2p_bind = cfg.p2p_bind_addr;
+
+    let p2p_hb_task = cfg.p2p_heartbeat_interval.map(|interval| {
+        let rt_hb = Arc::clone(&v2_runtime);
+        let mut hb_alive = session_alive_rx.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    changed = hb_alive.changed() => {
+                        if changed.is_err() || !*hb_alive.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if !*hb_alive.borrow() {
+                            break;
+                        }
+                        rt_hb
+                            .p2p
+                            .heartbeat_all_promoted(&rt_hb.ipc_state, rt_hb.pool_adapter.as_ref())
+                            .await;
+                    }
+                }
+            }
+        })
+    });
+
+    let mut session_err: Option<String> = None;
+
+    // 4. Process live frames (`EntitlementPushV2`, `P2pSignalV2`, and `tool_call_v2`)
+    loop {
+        tokio::select! {
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tool_tasks.join_next(), if !tool_tasks.is_empty() => {}
+            frame = rx.next() => {
+                let Some(frame) = frame else { break };
+                let msg = match frame {
+                    Ok(m) => m,
+                    Err(e) => {
+                        session_err = Some(format!("ws recv: {e}"));
+                        break;
+                    }
+                };
+                let Message::Text(txt) = msg else { continue };
+                if txt.len() > MAX_FRAME_BYTES {
+                    session_err = Some("inbound ws frame exceeds 1 MiB".to_owned());
+                    break;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                if val.get("kind").and_then(Value::as_str) == Some("tool_call_v2") {
+                    let req_id = val.get("request_id").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let tool_name = val.get("tool_name").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let raw_caller = val
+                        .get("caller_principal")
+                        .or_else(|| val.get("principal"))
+                        .or_else(|| val.get("sub"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let Some(raw_caller) = raw_caller else {
+                        let missing_reply = json!({
+                            "kind": "tool_result_v2",
+                            "request_id": req_id,
+                            "result": mcp_tool_error(
+                                json!(req_id),
+                                "missing_caller_principal",
+                                "authenticated caller_principal is required on tool_call_v2",
+                            )
+                            .get("result")
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                        });
+                        let _ = out_tx.try_send(missing_reply.to_string());
+                        continue;
+                    };
+                    let caller_principal_owned =
+                        format!("tenant:{tenant_id}:caller:{raw_caller}");
+                    let arguments = val
+                        .get("args")
+                        .or_else(|| val.get("arguments"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let profile = if matches!(
+                        tool_name.as_str(),
+                        "list_computers"
+                            | "browse_files"
+                            | "read_files"
+                            | "write_file"
+                            | "run_command"
+                            | "dispatch_agent"
+                    ) {
+                        ToolProfile::Consumer6
+                    } else {
+                        ToolProfile::Pro18
+                    };
+                    let rpc = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/call",
+                        "params": { "name": tool_name, "arguments": arguments }
+                    });
+
+                    let Ok(permit) = Arc::clone(&task_sem).try_acquire_owned() else {
+                        let busy_reply = json!({
+                            "kind": "tool_result_v2",
+                            "request_id": req_id,
+                            "result": mcp_tool_error(
+                                json!(req_id),
+                                "server_busy",
+                                "concurrent tool execution queue is saturated",
+                            )
+                            .get("result")
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                        });
+                        let _ = out_tx.try_send(busy_reply.to_string());
+                        continue;
+                    };
+
+                    let rt_clone = Arc::clone(&v2_runtime);
+                    let out_tx_task = out_tx.clone();
+                    let exec_clone = Arc::clone(&exec_fn);
+                    let dev_id_clone = local_device_id.clone();
+                    let tenant_clone = tenant_id.clone();
+                    let closing_clone = Arc::clone(&session_closing);
+                    let mut alive_rx = session_alive_rx.clone();
+
+                    tool_tasks.spawn(async move {
+                        let _permit = permit;
+                        let caller_principal = caller_principal_owned.as_str();
+                        if !*alive_rx.borrow() || closing_clone.load(Ordering::Acquire) {
+                            return;
+                        }
+
+                        let ingress = IngressAuthority::HostedCloudRelay {
+                            tenant_id: tenant_clone.clone(),
+                            session_epoch,
+                        };
+                        let foreign_device_target = arguments
+                            .get("device")
+                            .or_else(|| arguments.get("target_device"))
+                            .or_else(|| arguments.get("target_device_or_alias"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|d| !d.is_empty() && *d != dev_id_clone);
+                        if !ingress.allows_secondary_cross_device_hop()
+                            && foreign_device_target.is_some()
+                        {
+                            let _ = out_tx_task
+                                .send(
+                                    json!({
+                                        "kind": "tool_result_v2",
+                                        "request_id": req_id,
+                                        "result": mcp_tool_error(
+                                            json!(req_id),
+                                            "hosted_secondary_hop_forbidden",
+                                            "secondary cross-device forwarding from HostedCloudRelay is forbidden",
+                                        )
+                                        .get("result")
+                                        .cloned()
+                                        .unwrap_or(Value::Null)
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                            return;
+                        }
+
+                        let (is_mutating_call, _) =
+                            mmmux_core::direct_pool_port::classify_dispatch_mutation(
+                                "tools/call",
+                                &json!({ "name": &tool_name, "arguments": &arguments }),
+                            );
+                        let trimmed_req_id = req_id.trim();
+                        if is_mutating_call && trimmed_req_id.is_empty() {
+                            let _ = out_tx_task
+                                .send(
+                                    json!({
+                                        "kind": "tool_result_v2",
+                                        "request_id": req_id,
+                                        "result": mcp_tool_error(
+                                            json!(req_id),
+                                            "invalid_params",
+                                            "mutating tool_call_v2 requires non-empty request_id",
+                                        )
+                                        .get("result")
+                                        .cloned()
+                                        .unwrap_or(Value::Null)
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                            return;
+                        }
+                        let mut wss_dedupe_guard = if is_mutating_call {
+                            let dedupe_key = match SharedDedupeKey::try_new(
+                                &tenant_clone,
+                                caller_principal,
+                                &dev_id_clone,
+                                &tool_name,
+                                trimmed_req_id,
+                            ) {
+                                Ok(k) => k,
+                                Err(msg) => {
+                                    let _ = out_tx_task
+                                        .send(
+                                            json!({
+                                                "kind": "tool_result_v2",
+                                                "request_id": req_id,
+                                                "result": mcp_tool_error(
+                                                    json!(req_id),
+                                                    "invalid_params",
+                                                    msg,
+                                                )
+                                                .get("result")
+                                                .cloned()
+                                                .unwrap_or(Value::Null)
+                                            })
+                                            .to_string(),
+                                        )
+                                        .await;
+                                    return;
+                                }
+                            };
+                            let digest = canonical_tool_digest_b64(&tool_name, &arguments);
+                            match rt_clone.mutation_dedupe.begin_or_lookup_key(
+                                &dedupe_key,
+                                &digest,
+                                unix_now(),
+                            ) {
+                                SharedDedupeLookup::Proceed => Some(OwnedInFlightDedupeGuard::new(
+                                    Arc::clone(&rt_clone.mutation_dedupe),
+                                    dedupe_key,
+                                )),
+                                SharedDedupeLookup::ReplayCached(cached_res) => {
+                                    if rt_clone.guard.kill_switch.is_engaged() {
+                                        let _ = out_tx_task
+                                            .send(
+                                                json!({
+                                                    "kind": "tool_result_v2",
+                                                    "request_id": req_id,
+                                                    "result": mcp_tool_error(
+                                                        json!(req_id),
+                                                        "kill_switch_engaged",
+                                                        "kill switch engaged before cached replay",
+                                                    )
+                                                    .get("result")
+                                                    .cloned()
+                                                    .unwrap_or(Value::Null)
+                                                })
+                                                .to_string(),
+                                            )
+                                            .await;
+                                        return;
+                                    }
+                                    let live_ticket =
+                                        rt_clone.entitlement.read().ok().map(|g| g.clone());
+                                    if !matches!(
+                                        authorize_tool_for_ingress(
+                                            &ingress,
+                                            live_ticket.as_ref(),
+                                            &tool_name,
+                                            &arguments,
+                                        ),
+                                        mmmux_proto::authz::AuthzDecision::Allowed
+                                    ) {
+                                        let _ = out_tx_task
+                                            .send(
+                                                json!({
+                                                    "kind": "tool_result_v2",
+                                                    "request_id": req_id,
+                                                    "result": mcp_tool_error(
+                                                        json!(req_id),
+                                                        "entitlement_revoked_before_replay",
+                                                        "entitlement downgraded before cached replay",
+                                                    )
+                                                    .get("result")
+                                                    .cloned()
+                                                    .unwrap_or(Value::Null)
+                                                })
+                                                .to_string(),
+                                            )
+                                            .await;
+                                        return;
+                                    }
+                                    let _ = out_tx_task
+                                        .send(
+                                            json!({
+                                                "kind": "tool_result_v2",
+                                                "request_id": req_id,
+                                                "dedupe_replayed": true,
+                                                "result": cached_res
+                                            })
+                                            .to_string(),
+                                        )
+                                        .await;
+                                    return;
+                                }
+                                SharedDedupeLookup::InFlightDuplicate => {
+                                    let _ = out_tx_task
+                                        .send(
+                                            json!({
+                                                "kind": "tool_result_v2",
+                                                "request_id": req_id,
+                                                "result": mcp_tool_error(
+                                                    json!(req_id),
+                                                    "inflight_duplicate",
+                                                    "mutating request already in-flight",
+                                                )
+                                                .get("result")
+                                                .cloned()
+                                                .unwrap_or(Value::Null)
+                                            })
+                                            .to_string(),
+                                        )
+                                        .await;
+                                    return;
+                                }
+                                SharedDedupeLookup::UnknownPostSend(reason) => {
+                                    let _ = out_tx_task
+                                        .send(
+                                            json!({
+                                                "kind": "tool_result_v2",
+                                                "request_id": req_id,
+                                                "result": mcp_tool_error(
+                                                    json!(req_id),
+                                                    "post_send_unknown_fail_closed",
+                                                    reason,
+                                                )
+                                                .get("result")
+                                                .cloned()
+                                                .unwrap_or(Value::Null)
+                                            })
+                                            .to_string(),
+                                        )
+                                        .await;
+                                    return;
+                                }
+                                SharedDedupeLookup::Conflict(msg) => {
+                                    let _ = out_tx_task
+                                        .send(
+                                            json!({
+                                                "kind": "tool_result_v2",
+                                                "request_id": req_id,
+                                                "result": mcp_tool_error(
+                                                    json!(req_id),
+                                                    "dedupe_conflict",
+                                                    msg,
+                                                )
+                                                .get("result")
+                                                .cloned()
+                                                .unwrap_or(Value::Null)
+                                            })
+                                            .to_string(),
+                                        )
+                                        .await;
+                                    return;
+                                }
+                                SharedDedupeLookup::CapacityExhausted => {
+                                    let _ = out_tx_task
+                                        .send(
+                                            json!({
+                                                "kind": "tool_result_v2",
+                                                "request_id": req_id,
+                                                "result": mcp_tool_error(
+                                                    json!(req_id),
+                                                    "dedupe_capacity_exhausted",
+                                                    "mutation dedupe registry full of unexpired entries",
+                                                )
+                                                .get("result")
+                                                .cloned()
+                                                .unwrap_or(Value::Null)
+                                            })
+                                            .to_string(),
+                                        )
+                                        .await;
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
+                        if tool_name == "run_command"
+                            && let Err(msg) = validate_run_command_mutex(&arguments)
+                        {
+                            let err_reply = json!({
+                                "kind": "tool_result_v2",
+                                "request_id": req_id,
+                                "result": mcp_tool_error(json!(req_id), "invalid_params", msg)
+                                    .get("result")
+                                    .cloned()
+                                    .unwrap_or(Value::Null)
+                            });
+                            let _ = out_tx_task.send(err_reply.to_string()).await;
+                            return;
+                        }
+
+                        let (hold_cancel_tx, mut hold_cancel_rx) = watch::channel(false);
+                        let (hold_reg_tx, hold_reg_rx) = tokio::sync::oneshot::channel::<(String, u64)>();
+                        let hold_reg_tx = std::sync::Mutex::new(Some(hold_reg_tx));
+
+                        let hb_out = out_tx_task.clone();
+                        let hb_req_id = req_id.clone();
+                        let hb_task = tokio::spawn(async move {
+                            let Ok((approval_id, expires_in_sec)) = hold_reg_rx.await else {
+                                return;
+                            };
+                            let hold_deadline =
+                                tokio::time::Instant::now() + Duration::from_secs(expires_in_sec);
+                            let send_hold = |exp: u64| {
+                                let frame = ControlFrameV2::ApprovalHoldV2(ApprovalHoldV2 {
+                                    protocol_version: PROTOCOL_VERSION_V2,
+                                    request_id: hb_req_id.clone(),
+                                    approval_id: approval_id.clone(),
+                                    expires_in_sec: exp.clamp(1, 3600) as u32,
+                                });
+                                if let Ok(encoded) = encode_frame(&frame, ConnectMode::ManagedCloud) {
+                                    let _ = hb_out.try_send(encoded);
+                                }
+                            };
+                            send_hold(expires_in_sec);
+                            let mut ticker = tokio::time::interval(hb_interval);
+                            ticker.tick().await;
+                            loop {
+                                tokio::select! {
+                                    _ = hold_cancel_rx.changed() => break,
+                                    _ = ticker.tick() => {
+                                        let rem = hold_deadline
+                                            .saturating_duration_since(tokio::time::Instant::now())
+                                            .as_secs()
+                                            .max(1);
+                                        send_hold(rem);
+                                    }
+                                }
+                            }
+                        });
+
+                        let guard_fut = rt_clone.guard_mcp_tool_call_with_ingress_and_hold_hook_and_exec_proof(
+                            &ingress,
+                            &rpc,
+                            Some(profile),
+                            caller_principal,
+                            &dev_id_clone,
+                            Some((&tenant_clone, session_epoch)),
+                            hold_timeout,
+                            move |approval_id, exp| {
+                                if let Ok(mut g) = hold_reg_tx.lock()
+                                    && let Some(sender) = g.take()
+                                {
+                                    let _ = sender.send((approval_id, exp));
+                                }
+                            },
+                        );
+
+                        let guard_res = tokio::select! {
+                            b = guard_fut => Ok(b),
+                            _ = alive_rx.changed() => Err(()),
+                        };
+                        let _ = hold_cancel_tx.send(true);
+                        let _ = hb_task.await;
+
+                        let Ok((blocked, exec_proof)) = guard_res else {
+                            return;
+                        };
+                        if !*alive_rx.borrow() || closing_clone.load(Ordering::Acquire) {
+                            return;
+                        };
+
+                        let post_hold_refusal = if blocked.is_none() {
+                            if rt_clone.guard.kill_switch.is_engaged() {
+                                Some(mcp_tool_error(json!(req_id), "kill_switch_engaged", "AI access paused during approval hold"))
+                            } else {
+                                let live_ticket = rt_clone.entitlement.read().ok().map(|g| g.clone());
+                                match live_ticket {
+                                    Some(ref t) => match authorize_tool_for_ingress(
+                                        &ingress,
+                                        Some(t),
+                                        &tool_name,
+                                        &arguments,
+                                    ) {
+                                        mmmux_proto::authz::AuthzDecision::Allowed => None,
+                                        _ => Some(mcp_tool_error(json!(req_id), "entitlement_revoked_during_hold", "entitlement downgraded before execution")),
+                                    },
+                                    None => Some(mcp_tool_error(json!(req_id), "entitlement_unavailable", "entitlement lock poisoned")),
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
+                        let reply = if let Some(refused) = blocked.or(post_hold_refusal) {
+                            if let Some(g) = wss_dedupe_guard.take() {
+                                g.abort_pre_send();
+                            }
+                            json!({
+                                "kind": "tool_result_v2",
+                                "request_id": req_id,
+                                "result": refused.get("result").cloned().unwrap_or(Value::Null)
+                            })
+                        } else if tool_name == "run_command" {
+                            if let Some(g) = wss_dedupe_guard.as_mut() {
+                                g.mark_side_effect_started();
+                            }
+                            match validate_run_command_mutex(&arguments) {
+                                Err(msg) => json!({
+                                    "kind": "tool_result_v2",
+                                    "request_id": req_id,
+                                    "result": mcp_tool_error(json!(req_id), "invalid_params", msg)
+                                        .get("result")
+                                        .cloned()
+                                        .unwrap_or(Value::Null)
+                                }),
+                                Ok(RunCommandMode::Continue { run_id: cont_id }) => {
+                                    let entry_info = {
+                                        let map = rt_clone.bg_commands.lock().unwrap();
+                                        map.get(&cont_id).and_then(|e| {
+                                            if e.tenant_id == tenant_clone
+                                                && e.session_epoch == session_epoch
+                                                && e.caller_principal == caller_principal
+                                            {
+                                                Some((e.join_handle.is_finished(), Arc::clone(&e.outcome)))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    };
+                                    match entry_info {
+                                        None => json!({
+                                            "kind": "tool_result_v2",
+                                            "request_id": req_id,
+                                            "result": mcp_tool_error(
+                                                json!(req_id),
+                                                "unknown_run_id",
+                                                format!("unknown or unauthorized continue_run_id '{cont_id}'"),
+                                            )
+                                            .get("result")
+                                            .cloned()
+                                            .unwrap_or(Value::Null)
+                                        }),
+                                        Some((true, outcome_arc)) => {
+                                            let finished_entry = {
+                                                let mut map = rt_clone.bg_commands.lock().unwrap();
+                                                map.remove(&cont_id)
+                                            };
+                                            if let Some(e) = finished_entry {
+                                                let _ = e.join_handle.await;
+                                            }
+                                            let val = outcome_arc
+                                                .lock()
+                                                .ok()
+                                                .and_then(|mut g| g.take())
+                                                .unwrap_or_else(|| json!({"error": "background command produced no result"}));
+                                            json!({
+                                                "kind": "tool_result_v2",
+                                                "request_id": req_id,
+                                                "result": val.get("result").cloned().unwrap_or(val)
+                                            })
+                                        }
+                                        Some((false, _)) => json!({
+                                            "kind": "tool_result_v2",
+                                            "request_id": req_id,
+                                            "result": {
+                                                "content": [{ "type": "text", "text": "still running" }],
+                                                "structuredContent": { "status": "running_in_background", "continue_run_id": cont_id }
+                                            }
+                                        }),
+                                    }
+                                }
+                                Ok(RunCommandMode::Stop { run_id: stop_id }) => {
+                                    let entry_opt = {
+                                        let mut map = rt_clone.bg_commands.lock().unwrap();
+                                        let authorized = map.get(&stop_id).is_some_and(|e| {
+                                            e.tenant_id == tenant_clone
+                                                && e.session_epoch == session_epoch
+                                                && e.caller_principal == caller_principal
+                                        });
+                                        if authorized {
+                                            map.remove(&stop_id)
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(mut entry) = entry_opt {
+                                        let _ = entry.cancel_tx.send(true);
+                                        match tokio::time::timeout(Duration::from_secs(2), &mut entry.join_handle).await {
+                                            Ok(Ok(())) => {
+                                                let exec_val = entry
+                                                    .outcome
+                                                    .lock()
+                                                    .ok()
+                                                    .and_then(|mut g| g.take());
+                                                if let Some(v) = exec_val {
+                                                    let status_s = v
+                                                        .pointer("/structuredContent/status")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("");
+                                                    if status_s == "completed" {
+                                                        json!({
+                                                            "kind": "tool_result_v2",
+                                                            "request_id": req_id,
+                                                            "result": v.get("result").cloned().unwrap_or(v)
+                                                        })
+                                                    } else if status_s == "stopped" {
+                                                        json!({
+                                                            "kind": "tool_result_v2",
+                                                            "request_id": req_id,
+                                                            "result": {
+                                                                "content": [{ "type": "text", "text": "stopped background command" }],
+                                                                "structuredContent": { "status": "stopped", "stop_run_id": stop_id }
+                                                            }
+                                                        })
+                                                    } else {
+                                                        json!({
+                                                            "kind": "tool_result_v2",
+                                                            "request_id": req_id,
+                                                            "result": mcp_tool_error(
+                                                                json!(req_id),
+                                                                "stop_unconfirmed",
+                                                                format!("background command '{stop_id}' returned unconfirmed status '{status_s}'"),
+                                                            )
+                                                            .get("result")
+                                                            .cloned()
+                                                            .unwrap_or(Value::Null)
+                                                        })
+                                                    }
+                                                } else {
+                                                    json!({
+                                                        "kind": "tool_result_v2",
+                                                        "request_id": req_id,
+                                                        "result": mcp_tool_error(
+                                                            json!(req_id),
+                                                            "stop_unconfirmed",
+                                                            format!("background command '{stop_id}' exited without stop receipt"),
+                                                        )
+                                                        .get("result")
+                                                        .cloned()
+                                                        .unwrap_or(Value::Null)
+                                                    })
+                                                }
+                                            }
+                                            _ => {
+                                                entry.join_handle.abort();
+                                                json!({
+                                                    "kind": "tool_result_v2",
+                                                    "request_id": req_id,
+                                                    "result": mcp_tool_error(
+                                                        json!(req_id),
+                                                        "stop_unconfirmed",
+                                                        format!("failed to confirm exit of '{stop_id}' within 2s"),
+                                                    )
+                                                    .get("result")
+                                                    .cloned()
+                                                    .unwrap_or(Value::Null)
+                                                })
+                                            }
+                                        }
+                                    } else {
+                                        json!({
+                                            "kind": "tool_result_v2",
+                                            "request_id": req_id,
+                                            "result": mcp_tool_error(
+                                                json!(req_id),
+                                                "unknown_run_id",
+                                                format!("unknown or unauthorized stop_run_id '{stop_id}'"),
+                                            )
+                                            .get("result")
+                                            .cloned()
+                                            .unwrap_or(Value::Null)
+                                        })
+                                    }
+                                }
+                                Ok(RunCommandMode::Start { .. }) => {
+                                    match compile_consumer_tool_request(&rpc, &rt_clone) {
+                                        Ok(ConsumerCompiledAction::DispatchMcp(compiled)) => {
+                                            let bg_id = rt_clone.next_bg_run_id(session_epoch);
+                                            let (cancel_tx, cancel_rx) = watch::channel(false);
+                                            let outcome_slot = Arc::new(Mutex::new(None::<Value>));
+                                            let outcome_slot_cb = Arc::clone(&outcome_slot);
+                                            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                                            let exec_for_cmd = Arc::clone(&exec_clone);
+                                            let proof_for_cmd = exec_proof.clone();
+                                            let ws_root_for_bg =
+                                                exec_proof.as_ref().map(|p| p.canon_root.clone());
+                                            // Register foreground command BEFORE spawning so session shutdown
+                                            // drains & terminates its PGID even during the sync window (`宿 8`).
+                                            let registered = if let Ok(mut map) = rt_clone.bg_commands.lock() {
+                                                if closing_clone.load(Ordering::Acquire) {
+                                                    false
+                                                } else {
+                                                    let join_handle = tokio::spawn(async move {
+                                                        let res = (*exec_for_cmd)(compiled, proof_for_cmd, cancel_rx).await;
+                                                        if let Ok(mut g) = outcome_slot_cb.lock() {
+                                                            *g = Some(res);
+                                                        }
+                                                        let _ = done_tx.send(());
+                                                    });
+                                                    map.insert(
+                                                        bg_id.clone(),
+                                                        BackgroundCommandEntry {
+                                                            tenant_id: tenant_clone.clone(),
+                                                            session_epoch,
+                                                            caller_principal: caller_principal.to_owned(),
+                                                            workspace_root: ws_root_for_bg,
+                                                            cancel_tx: cancel_tx.clone(),
+                                                            outcome: Arc::clone(&outcome_slot),
+                                                            join_handle,
+                                                        },
+                                                    );
+                                                    true
+                                                }
+                                            } else {
+                                                false
+                                            };
+                                            if !registered {
+                                                json!({
+                                                    "kind": "tool_result_v2",
+                                                    "request_id": req_id,
+                                                    "result": mcp_tool_error(
+                                                        json!(req_id),
+                                                        "session_closing",
+                                                        "session closing before command launch",
+                                                    )
+                                                    .get("result")
+                                                    .cloned()
+                                                    .unwrap_or(Value::Null)
+                                                })
+                                            } else {
+                                                let mut pinned_done = Box::pin(done_rx);
+                                                let wait_res = tokio::select! {
+                                                    r = tokio::time::timeout(sync_budget, &mut pinned_done) => Some(r),
+                                                    _ = alive_rx.changed() => None,
+                                                };
+                                                match wait_res {
+                                                    Some(Ok(Ok(()))) => {
+                                                        let removed = rt_clone
+                                                            .bg_commands
+                                                            .lock()
+                                                            .ok()
+                                                            .and_then(|mut m| m.remove(&bg_id));
+                                                        if let Some(e) = removed {
+                                                            let _ = e.join_handle.await;
+                                                        }
+                                                        let res = outcome_slot
+                                                            .lock()
+                                                            .ok()
+                                                            .and_then(|mut g| g.take())
+                                                            .unwrap_or(Value::Null);
+                                                        json!({
+                                                            "kind": "tool_result_v2",
+                                                            "request_id": req_id,
+                                                            "result": res.get("result").cloned().unwrap_or(res)
+                                                        })
+                                                    }
+                                                    Some(Ok(Err(_))) => {
+                                                        if let Ok(mut m) = rt_clone.bg_commands.lock() {
+                                                            m.remove(&bg_id);
+                                                        }
+                                                        json!({
+                                                            "kind": "tool_result_v2",
+                                                            "request_id": req_id,
+                                                            "error": "command task terminated unexpectedly"
+                                                        })
+                                                    }
+                                                    Some(Err(_)) => {
+                                                        json!({
+                                                            "kind": "tool_result_v2",
+                                                            "request_id": req_id,
+                                                            "result": {
+                                                                "content": [{
+                                                                    "type": "text",
+                                                                    "text": format!("command promoted to background; call run_command(continue_run_id='{bg_id}')")
+                                                                }],
+                                                                "structuredContent": {
+                                                                    "status": "running_in_background",
+                                                                    "continue_run_id": bg_id
+                                                                }
+                                                            }
+                                                        })
+                                                    }
+                                                    None => {
+                                                        let _ = cancel_tx.send(true);
+                                                        json!({
+                                                            "kind": "tool_result_v2",
+                                                            "request_id": req_id,
+                                                            "result": mcp_tool_error(
+                                                                json!(req_id),
+                                                                "session_closing",
+                                                                "session closing during command execution",
+                                                            )
+                                                            .get("result")
+                                                            .cloned()
+                                                            .unwrap_or(Value::Null)
+                                                        })
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(ConsumerCompiledAction::DirectResponse(direct)) => json!({
+                                            "kind": "tool_result_v2",
+                                            "request_id": req_id,
+                                            "result": direct.get("result").cloned().unwrap_or(Value::Null)
+                                        }),
+                                        Err(err_resp) => json!({
+                                            "kind": "tool_result_v2",
+                                            "request_id": req_id,
+                                            "result": err_resp.get("result").cloned().unwrap_or(Value::Null)
+                                        }),
+                                    }
+                                }
+                            }
+                        } else {
+                            match compile_consumer_tool_request(&rpc, &rt_clone) {
+                                Ok(ConsumerCompiledAction::DirectResponse(direct)) => json!({
+                                    "kind": "tool_result_v2",
+                                    "request_id": req_id,
+                                    "result": direct.get("result").cloned().unwrap_or(Value::Null)
+                                }),
+                                Ok(ConsumerCompiledAction::DispatchMcp(compiled)) => {
+                                    if let Some(g) = wss_dedupe_guard.as_mut() {
+                                        g.mark_side_effect_started();
+                                    }
+                                    let (c_tx, c_rx) = watch::channel(false);
+                                    let mut alive_watch = alive_rx.clone();
+                                    let fwd = tokio::spawn(async move {
+                                        if alive_watch.changed().await.is_ok()
+                                            && !*alive_watch.borrow()
+                                        {
+                                            let _ = c_tx.send(true);
+                                        }
+                                    });
+                                    let res = (*exec_clone)(compiled, exec_proof, c_rx).await;
+                                    fwd.abort();
+                                    json!({
+                                        "kind": "tool_result_v2",
+                                        "request_id": req_id,
+                                        "result": res.get("result").cloned().unwrap_or(res)
+                                    })
+                                }
+                                Err(err_resp) => {
+                                    if let Some(g) = wss_dedupe_guard.take() {
+                                        g.abort_pre_send();
+                                    }
+                                    json!({
+                                        "kind": "tool_result_v2",
+                                        "request_id": req_id,
+                                        "result": err_resp.get("result").cloned().unwrap_or(Value::Null)
+                                    })
+                                }
+                            }
+                        };
+                        if let Some(g) = wss_dedupe_guard {
+                            g.complete(
+                                reply.get("result").cloned().unwrap_or(Value::Null),
+                                unix_now(),
+                            );
+                        }
+                        let encoded = reply.to_string();
+                        let wire_msg = if encoded.len() <= MAX_FRAME_BYTES {
+                            encoded
+                        } else {
+                            json!({
+                                "kind": "tool_result_v2",
+                                "request_id": req_id,
+                                "error": {
+                                    "code": "frame_too_large",
+                                    "message": format!("tool_result_v2 exceeded {MAX_FRAME_BYTES} byte budget")
+                                }
+                            })
+                            .to_string()
+                        };
+                        let _ = out_tx_task.send(wire_msg).await;
+                    });
+                } else if let Ok(frame_v2) = decode_frame(&txt, ConnectMode::ManagedCloud) {
+                    match frame_v2 {
+                        ControlFrameV2::EntitlementPushV2(push) => {
+                            if let Ok(next_ticket) =
+                                verify_ticket(&push.entitlement_envelope, &cfg.keyring, unix_now(), false)
+                                && next_ticket.tenant_id == cfg.tenant_id
+                            {
+                                let lost_p2p = !next_ticket.has_capability(Capability::P2pMesh);
+                                v2_runtime.update_ticket(next_ticket);
+                                if lost_p2p {
+                                    v2_runtime.p2p.shutdown_all_async(&v2_runtime.ipc_state).await;
+                                }
+                            }
+                        }
+                        ControlFrameV2::P2pSignalV2(sig) => {
+                            let ticket = v2_runtime
+                                .entitlement
+                                .read()
+                                .map(|g| g.clone())
+                                .unwrap_or_else(|_| initial_ticket.clone());
+                            let identity = PairEd25519Identity::new(
+                                local_device_id.clone(),
+                                local_signing_key.clone(),
+                            );
+                            let _ = v2_runtime
+                                .p2p
+                                .process_p2p_signal(
+                                    &sig,
+                                    &ticket,
+                                    identity,
+                                    p2p_peers.clone(),
+                                    p2p_bind,
+                                    Duration::from_millis(250),
+                                    &v2_runtime.ipc_state,
+                                )
+                                .await;
+                        }
+                        ControlFrameV2::PtyAttachV2(pty_frame) => {
+                            v2_runtime.pty_attach.handle_inbound_frame(
+                                pty_frame,
+                                IngressAuthority::HostedCloudRelay {
+                                    tenant_id: tenant_id.clone(),
+                                    session_epoch,
+                                },
+                                format!("hosted:{tenant_id}"),
+                                pty_out_tx.clone(),
+                                session_alive_rx.clone(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    session_closing.store(true, Ordering::Release);
+    let _ = session_alive_tx.send(false);
+    if let Some(hb_task) = p2p_hb_task {
+        let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, hb_task).await;
+    }
+    v2_runtime
+        .p2p
+        .shutdown_all_async(&v2_runtime.ipc_state)
+        .await;
+    // Allow foreground tool tasks to observe `session_alive_tx = false` and finish
+    // PGID SIGTERM->SIGKILL cleanup BEFORE forcing `abort_all()`.
+    if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+        while tool_tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        tool_tasks.abort_all();
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            while tool_tasks.join_next().await.is_some() {}
+        })
+        .await;
+    }
+    // Terminate any background commands belonging to this session AFTER session_closing is set
+    let session_bgs: Vec<BackgroundCommandEntry> = v2_runtime
+        .bg_commands
+        .lock()
+        .ok()
+        .map(|mut map| {
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, e)| e.tenant_id == tenant_id && e.session_epoch == session_epoch)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        })
+        .unwrap_or_default();
+    for mut entry in session_bgs {
+        let _ = entry.cancel_tx.send(true);
+        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut entry.join_handle)
+            .await
+            .is_err()
+        {
+            entry.join_handle.abort();
+        }
+    }
+    drop(pty_out_tx);
+    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, pty_fwd_task).await;
+    drop(out_tx);
+    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, writer_task).await;
+    if let Some(err) = session_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Detect explicit `v2` tool profile selection from HTTP headers (`x-mmmux-profile`).
+/// Returns `None` for legacy `1.x` callers so existing frozen contracts are preserved.
+pub fn requested_tool_profile(headers: &HeaderMap) -> Option<ToolProfile> {
+    let raw = headers
+        .get("x-mmmux-profile")
+        .and_then(|v| v.to_str().ok())?
+        .trim()
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "consumer" | "consumer6" => Some(ToolProfile::Consumer6),
+        "pro" | "pro18" => Some(ToolProfile::Pro18),
+        _ => None,
+    }
+}
+
+fn push_non_empty_path(out: &mut Vec<PathBuf>, raw: Option<&str>) {
+    if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(s);
+        if !out.contains(&pb) {
+            out.push(pb);
+        }
+    }
+}
+
+fn extract_all_target_paths(args: &Value) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for key in [
+        "path",
+        "folder_or_path",
+        "cwd",
+        "root",
+        "workspace_path",
+        "project_root",
+    ] {
+        push_non_empty_path(&mut out, args.get(key).and_then(Value::as_str));
+    }
+    if let Some(arr) = args.get("paths").and_then(Value::as_array) {
+        for item in arr {
+            push_non_empty_path(&mut out, item.as_str());
+        }
+    }
+    for list_key in ["reads", "patches", "edits", "files"] {
+        if let Some(arr) = args.get(list_key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_non_empty_path(&mut out, Some(s));
+                } else {
+                    push_non_empty_path(&mut out, item.get("path").and_then(Value::as_str));
+                    push_non_empty_path(&mut out, item.get("file").and_then(Value::as_str));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_all_commands(args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["command", "cmd"] {
+        if let Some(c) = args
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(c.to_owned());
+        }
+    }
+    if let Some(steps) = args.get("steps").and_then(Value::as_array) {
+        for step in steps {
+            if let Some(c) = step
+                .as_str()
+                .or_else(|| step.get("command").and_then(Value::as_str))
+                .or_else(|| step.get("cmd").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(c.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Host handler adapter matching `desktop/mmmux-tray`'s `mmmux_ipc_send_line` contract.
+#[allow(dead_code)]
+pub fn handle_nsh_ipc_send_line(state: &DaemonIpcState, line: &str) -> Result<String, String> {
+    core_handle_nsh_ipc_send_line(state, line)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ServeCliArgs {
+    pub socket_dir: PathBuf,
+    pub ws_url: Option<String>,
+    pub device_id: String,
+    pub tenant_id: String,
+    pub device_key_file: Option<PathBuf>,
+    pub hub_pubkey_b64: Option<String>,
+    pub hub_kid: String,
+    pub workspaces: Vec<PathBuf>,
+    pub p2p_bind: Option<SocketAddr>,
+    pub os_arch: String,
+}
+
+impl fmt::Debug for ServeCliArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServeCliArgs")
+            .field("socket_dir", &self.socket_dir)
+            .field("ws_url", &self.ws_url)
+            .field("device_id", &self.device_id)
+            .field("tenant_id", &self.tenant_id)
+            .field(
+                "device_key_file",
+                &self.device_key_file.as_ref().map(|_| "[REDACTED_PATH]"),
+            )
+            .field("hub_kid", &self.hub_kid)
+            .field("workspaces", &self.workspaces)
+            .field("p2p_bind", &self.p2p_bind)
+            .field("os_arch", &self.os_arch)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachCliArgs {
+    pub target: String,
+    pub device_id: String,
+    pub read_only: bool,
+    pub socket: PathBuf,
+    pub ws_url: Option<String>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicV2Command {
+    Serve(ServeCliArgs),
+    Attach(AttachCliArgs),
+    Status {
+        json: bool,
+        socket: PathBuf,
+    },
+    Computers {
+        json: bool,
+        socket: PathBuf,
+    },
+    Pause {
+        json: bool,
+        socket: PathBuf,
+    },
+    Resume {
+        json: bool,
+        socket: PathBuf,
+    },
+    GuardList {
+        json: bool,
+        socket: PathBuf,
+    },
+    GuardApprove {
+        approval_id: String,
+        trust_folder: Option<PathBuf>,
+        json: bool,
+        socket: PathBuf,
+    },
+    GuardDeny {
+        approval_id: String,
+        json: bool,
+        socket: PathBuf,
+    },
+}
+
+fn is_v2_brand_argv0(argv0: Option<&OsStr>) -> bool {
+    let stem = argv0
+        .and_then(|raw| Path::new(raw).file_stem())
+        .and_then(OsStr::to_str)
+        .unwrap_or("");
+    stem.eq_ignore_ascii_case(BRAND_CLI_PRIMARY)
+        || stem.eq_ignore_ascii_case(BRAND_CLI_ALIAS)
+        || stem.eq_ignore_ascii_case(BRAND_DAEMON)
+}
+
+fn default_mmmux_config_dir() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| "HOME is not set; pass --socket or --socket-dir explicitly".to_owned())?;
+    Ok(Path::new(&home)
+        .join(".config")
+        .join(mmmux_core::brand::BRAND_CONFIG_DIR_NAME))
+}
+
+fn default_mmmux_socket_path() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| "HOME is not set; pass --socket explicitly".to_owned())?;
+    Ok(default_ipc_socket_path(Path::new(&home)))
+}
+
+fn parse_common_ipc_flags(
+    args: &[String],
+    usage: &str,
+) -> Result<(bool, Option<PathBuf>, Vec<String>), String> {
+    let mut json = false;
+    let mut socket: Option<PathBuf> = None;
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--socket" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("missing value for --socket\n{usage}"))?;
+                socket = Some(PathBuf::from(val));
+                i += 2;
+            }
+            arg if arg.starts_with("--socket=") => {
+                let val = &arg["--socket=".len()..];
+                if val.is_empty() {
+                    return Err(format!("empty --socket= value\n{usage}"));
+                }
+                socket = Some(PathBuf::from(val));
+                i += 1;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown flag '{arg}'\n{usage}"));
+            }
+            arg => {
+                positional.push(arg.to_owned());
+                i += 1;
+            }
+        }
+    }
+    Ok((json, socket, positional))
+}
+
+/// Pure parser for `v2` `mm` / `mmmux` / `mmmuxd` CLI subcommands.
+/// Returns `Ok(None)` when the invocation belongs to legacy `v1` `cli::parse`.
+pub fn parse_public_v2_cli(
+    argv0: Option<&OsStr>,
+    args: &[String],
+) -> Result<Option<PublicV2Command>, String> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return Ok(None);
+    };
+
+    match cmd {
+        "serve" => {
+            let mut socket_dir = None;
+            let mut ws_url = None;
+            let mut device_id = "dev_local".to_owned();
+            let mut tenant_id = "ten_local".to_owned();
+            let mut device_key_file = std::env::var_os("MMMUX_DEVICE_KEY_FILE").map(PathBuf::from);
+            let mut hub_pubkey_b64 = None;
+            let mut hub_kid = "ed25519:prod_kid_2026_01".to_owned();
+            let mut workspaces = Vec::new();
+            let mut p2p_bind = None;
+            let mut os_arch = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+
+            let rest = &args[1..];
+            let mut i = 0;
+            while i < rest.len() {
+                let flag = rest[i].as_str();
+                let next = |idx: usize| -> Result<&str, String> {
+                    rest.get(idx + 1)
+                        .map(String::as_str)
+                        .ok_or_else(|| format!("missing value for {flag}"))
+                };
+                match flag {
+                    "--socket-dir" => {
+                        socket_dir = Some(PathBuf::from(next(i)?));
+                        i += 2;
+                    }
+                    "--ws-url" => {
+                        ws_url = Some(next(i)?.to_owned());
+                        i += 2;
+                    }
+                    "--device-id" => {
+                        device_id = next(i)?.to_owned();
+                        i += 2;
+                    }
+                    "--tenant-id" => {
+                        tenant_id = next(i)?.to_owned();
+                        i += 2;
+                    }
+                    "--device-key-file" => {
+                        device_key_file = Some(PathBuf::from(next(i)?));
+                        i += 2;
+                    }
+                    "--hub-pubkey-b64" => {
+                        hub_pubkey_b64 = Some(next(i)?.to_owned());
+                        i += 2;
+                    }
+                    "--hub-kid" => {
+                        hub_kid = next(i)?.to_owned();
+                        i += 2;
+                    }
+                    "--workspace" => {
+                        workspaces.push(PathBuf::from(next(i)?));
+                        i += 2;
+                    }
+                    "--p2p-bind" => {
+                        let raw = next(i)?;
+                        p2p_bind = Some(
+                            raw.parse::<SocketAddr>()
+                                .map_err(|e| format!("invalid --p2p-bind '{raw}': {e}"))?,
+                        );
+                        i += 2;
+                    }
+                    "--os-arch" => {
+                        os_arch = next(i)?.to_owned();
+                        i += 2;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown serve flag '{other}'; usage: mmmuxd serve [--socket-dir <dir>] [--ws-url <url>] [--device-id <id>] [--tenant-id <tid>] [--device-key-file <path>] [--workspace <dir>]"
+                        ));
+                    }
+                }
+            }
+            let socket_dir = match socket_dir {
+                Some(d) => d,
+                None => default_mmmux_config_dir()?,
+            };
+            Ok(Some(PublicV2Command::Serve(ServeCliArgs {
+                socket_dir,
+                ws_url,
+                device_id,
+                tenant_id,
+                device_key_file,
+                hub_pubkey_b64,
+                hub_kid,
+                workspaces,
+                p2p_bind,
+                os_arch,
+            })))
+        }
+        "status" => {
+            let has_explicit_socket = args[1..]
+                .iter()
+                .any(|a| a == "--socket" || a.starts_with("--socket="));
+            if !is_v2_brand_argv0(argv0) && !has_explicit_socket {
+                return Ok(None);
+            }
+            if args[1..].iter().any(|a| a == "--verbose" || a == "-v") {
+                return Ok(None);
+            }
+            let (json, socket, pos) =
+                parse_common_ipc_flags(&args[1..], "usage: mm status [--json] [--socket <path>]")?;
+            if !pos.is_empty() {
+                return Err("usage: mm status [--json] [--socket <path>]".to_owned());
+            }
+            let socket = match socket {
+                Some(s) => s,
+                None => default_mmmux_socket_path()?,
+            };
+            Ok(Some(PublicV2Command::Status { json, socket }))
+        }
+        "computers" => {
+            let (json, socket, pos) = parse_common_ipc_flags(
+                &args[1..],
+                "usage: mm computers [--json] [--socket <path>]",
+            )?;
+            if !pos.is_empty() {
+                return Err("usage: mm computers [--json] [--socket <path>]".to_owned());
+            }
+            let socket = match socket {
+                Some(s) => s,
+                None => default_mmmux_socket_path()?,
+            };
+            Ok(Some(PublicV2Command::Computers { json, socket }))
+        }
+        "pause" => {
+            let (json, socket, pos) =
+                parse_common_ipc_flags(&args[1..], "usage: mm pause [--json] [--socket <path>]")?;
+            if !pos.is_empty() {
+                return Err("usage: mm pause [--json] [--socket <path>]".to_owned());
+            }
+            let socket = match socket {
+                Some(s) => s,
+                None => default_mmmux_socket_path()?,
+            };
+            Ok(Some(PublicV2Command::Pause { json, socket }))
+        }
+        "resume" => {
+            let (json, socket, pos) =
+                parse_common_ipc_flags(&args[1..], "usage: mm resume [--json] [--socket <path>]")?;
+            if !pos.is_empty() {
+                return Err("usage: mm resume [--json] [--socket <path>]".to_owned());
+            }
+            let socket = match socket {
+                Some(s) => s,
+                None => default_mmmux_socket_path()?,
+            };
+            Ok(Some(PublicV2Command::Resume { json, socket }))
+        }
+        "guard" => {
+            let Some(sub) = args.get(1).map(String::as_str) else {
+                return Err(
+                    "usage: mm guard <list|approve <id>|deny <id>> [--json] [--socket <path>]"
+                        .to_owned(),
+                );
+            };
+            match sub {
+                "list" => {
+                    let (json, socket, pos) = parse_common_ipc_flags(
+                        &args[2..],
+                        "usage: mm guard list [--json] [--socket <path>]",
+                    )?;
+                    if !pos.is_empty() {
+                        return Err("usage: mm guard list [--json] [--socket <path>]".to_owned());
+                    }
+                    let socket = match socket {
+                        Some(s) => s,
+                        None => default_mmmux_socket_path()?,
+                    };
+                    Ok(Some(PublicV2Command::GuardList { json, socket }))
+                }
+                "approve" => {
+                    let mut json = false;
+                    let mut socket: Option<PathBuf> = None;
+                    let mut trust_folder: Option<PathBuf> = None;
+                    let mut approval_id: Option<String> = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--json" => {
+                                json = true;
+                                i += 1;
+                            }
+                            "--socket" => {
+                                let val = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "missing value for --socket".to_owned())?;
+                                socket = Some(PathBuf::from(val));
+                                i += 2;
+                            }
+                            "--trust-folder" => {
+                                let val = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "missing value for --trust-folder".to_owned())?;
+                                trust_folder = Some(PathBuf::from(val));
+                                i += 2;
+                            }
+                            flag if flag.starts_with('-') => {
+                                return Err(format!(
+                                    "unknown flag '{flag}'; usage: mm guard approve <id> [--trust-folder <path>] [--json] [--socket <path>]"
+                                ));
+                            }
+                            id if approval_id.is_none() => {
+                                approval_id = Some(id.to_owned());
+                                i += 1;
+                            }
+                            extra => {
+                                return Err(format!(
+                                    "unexpected argument '{extra}'; usage: mm guard approve <id> [--trust-folder <path>] [--json] [--socket <path>]"
+                                ));
+                            }
+                        }
+                    }
+                    let approval_id = approval_id.ok_or_else(|| {
+                        "usage: mm guard approve <approval_id> [--trust-folder <path>] [--json] [--socket <path>]"
+                            .to_owned()
+                    })?;
+                    let socket = match socket {
+                        Some(s) => s,
+                        None => default_mmmux_socket_path()?,
+                    };
+                    Ok(Some(PublicV2Command::GuardApprove {
+                        approval_id,
+                        trust_folder,
+                        json,
+                        socket,
+                    }))
+                }
+                "deny" => {
+                    let (json, socket, pos) = parse_common_ipc_flags(
+                        &args[2..],
+                        "usage: mm guard deny <approval_id> [--json] [--socket <path>]",
+                    )?;
+                    if pos.len() != 1 {
+                        return Err(
+                            "usage: mm guard deny <approval_id> [--json] [--socket <path>]"
+                                .to_owned(),
+                        );
+                    }
+                    let socket = match socket {
+                        Some(s) => s,
+                        None => default_mmmux_socket_path()?,
+                    };
+                    Ok(Some(PublicV2Command::GuardDeny {
+                        approval_id: pos.into_iter().next().unwrap_or_default(),
+                        json,
+                        socket,
+                    }))
+                }
+                other => Err(format!(
+                    "unknown guard subcommand '{other}'; usage: mm guard <list|approve <id>|deny <id>> [--json] [--socket <path>]"
+                )),
+            }
+        }
+        "attach" => {
+            let has_explicit_transport = args[1..].iter().any(|a| {
+                a == "--socket"
+                    || a.starts_with("--socket=")
+                    || a == "--ws-url"
+                    || a.starts_with("--ws-url=")
+            });
+            if !is_v2_brand_argv0(argv0) && !has_explicit_transport {
+                return Ok(None);
+            }
+            const USAGE: &str = "usage: mm attach <terminal_id> [--device <id>|--on <id>] [--read-only|--observe|--write] [--socket <path>] [--ws-url <url>] [--cols <n>] [--rows <n>]";
+            let mut target: Option<String> = None;
+            let mut device_id = "dev_local".to_owned();
+            let mut read_only = false;
+            let mut socket: Option<PathBuf> = None;
+            let mut ws_url: Option<String> = None;
+            let mut cols: Option<u16> = None;
+            let mut rows: Option<u16> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--read-only" | "--observe" => {
+                        read_only = true;
+                        i += 1;
+                    }
+                    "--write" => {
+                        read_only = false;
+                        i += 1;
+                    }
+                    "--device" | "--on" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| format!("missing value for {}\n{USAGE}", args[i]))?;
+                        device_id = val.to_owned();
+                        i += 2;
+                    }
+                    "--socket" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| format!("missing value for --socket\n{USAGE}"))?;
+                        socket = Some(PathBuf::from(val));
+                        i += 2;
+                    }
+                    arg if arg.starts_with("--socket=") => {
+                        let val = &arg["--socket=".len()..];
+                        if val.is_empty() {
+                            return Err(format!("empty --socket= value\n{USAGE}"));
+                        }
+                        socket = Some(PathBuf::from(val));
+                        i += 1;
+                    }
+                    "--ws-url" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| format!("missing value for --ws-url\n{USAGE}"))?;
+                        validate_managed_cloud_ws_url(val)?;
+                        ws_url = Some(val.to_owned());
+                        i += 2;
+                    }
+                    "--cols" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| format!("missing value for --cols\n{USAGE}"))?;
+                        let parsed = val
+                            .parse::<u16>()
+                            .map_err(|e| format!("invalid --cols '{val}': {e}"))?;
+                        if parsed == 0 || parsed > PTY_MAX_RESIZE_DIM {
+                            return Err(format!("--cols must be within 1..={PTY_MAX_RESIZE_DIM}"));
+                        }
+                        cols = Some(parsed);
+                        i += 2;
+                    }
+                    "--rows" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| format!("missing value for --rows\n{USAGE}"))?;
+                        let parsed = val
+                            .parse::<u16>()
+                            .map_err(|e| format!("invalid --rows '{val}': {e}"))?;
+                        if parsed == 0 || parsed > PTY_MAX_RESIZE_DIM {
+                            return Err(format!("--rows must be within 1..={PTY_MAX_RESIZE_DIM}"));
+                        }
+                        rows = Some(parsed);
+                        i += 2;
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown flag '{flag}'\n{USAGE}"));
+                    }
+                    pos if target.is_none() => {
+                        if pos.trim().is_empty() {
+                            return Err(format!("terminal_id must not be empty\n{USAGE}"));
+                        }
+                        target = Some(pos.to_owned());
+                        i += 1;
+                    }
+                    extra => {
+                        return Err(format!("unexpected argument '{extra}'\n{USAGE}"));
+                    }
+                }
+            }
+            let target = target.ok_or_else(|| USAGE.to_owned())?;
+            let socket = match socket {
+                Some(s) => s,
+                None => default_mmmux_socket_path()?,
+            };
+            Ok(Some(PublicV2Command::Attach(AttachCliArgs {
+                target,
+                device_id,
+                read_only,
+                socket,
+                ws_url,
+                cols,
+                rows,
+            })))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(unix)]
+fn decode_ed25519_32(b64: &str, label: &str) -> Result<[u8; 32], String> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(b64.trim().as_bytes())
+        .map_err(|e| format!("invalid base64url {label}: {e}"))?;
+    raw.try_into()
+        .map_err(|_| format!("{label} must decode to exactly 32 bytes"))
+}
+
+#[cfg(unix)]
+fn load_device_signing_key_file(path: &Path) -> Result<SigningKey, String> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::io::Read as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let fd = openat(
+        rustix::fs::CWD,
+        path.as_os_str().as_bytes(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open device key file {}: {e}", path.display()))?;
+    let file = std::fs::File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("fstat device key file {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing non-regular device key file {}",
+            path.display()
+        ));
+    }
+    let current_uid = rustix::process::geteuid().as_raw();
+    if meta.uid() != current_uid {
+        return Err(format!(
+            "refusing device key file {} not owned by current user",
+            path.display()
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o600 {
+        return Err(format!(
+            "refusing device key file {} with permissions != 0600",
+            path.display()
+        ));
+    }
+    if meta.len() > 64 * 1024 {
+        return Err(format!(
+            "refusing oversized device key file {} (> 64 KiB)",
+            path.display()
+        ));
+    }
+    let mut raw = String::new();
+    file.take(64 * 1024 + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("read device key file {}: {e}", path.display()))?;
+    if raw.len() > 64 * 1024 {
+        return Err(format!(
+            "refusing oversized device key file {} (> 64 KiB)",
+            path.display()
+        ));
+    }
+    let bytes = decode_ed25519_32(&raw, "--device-key-file")?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
+
+/// Run `mmmuxd serve`: starts `HostV2Runtime`, binds `mmmuxd.sock`, and optionally
+/// maintains a `/v2/ws` session until `stop_rx` is signaled.
+#[cfg(unix)]
+pub async fn run_serve_command(
+    args: ServeCliArgs,
+    mut stop_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    // Validate all configuration & keys BEFORE binding mmmuxd.sock so invalid args
+    // fail cleanly without leaving an unbound/half-initialized daemon socket.
+    let prepared_ws_cfg = if let Some(ws_url) = args.ws_url.clone() {
+        validate_managed_cloud_ws_url(&ws_url)?;
+        let device_signing_key = match args.device_key_file.as_deref() {
+            Some(path) => load_device_signing_key_file(path)?,
+            None => generate_ephemeral_signing_key().map_err(|e| e.to_string())?,
+        };
+        let mut keyring = EntitlementKeyring::default();
+        if let Some(hub_b64) = args.hub_pubkey_b64.as_deref() {
+            let vk_bytes = decode_ed25519_32(hub_b64, "--hub-pubkey-b64")?;
+            let vk = ed25519_dalek::VerifyingKey::from_bytes(&vk_bytes)
+                .map_err(|e| format!("invalid --hub-pubkey-b64: {e}"))?;
+            keyring
+                .insert(args.hub_kid.clone(), vk)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut cfg = ManagedCloudV2ClientConfig::new(
+            ws_url,
+            args.device_id.clone(),
+            args.tenant_id.clone(),
+            device_signing_key,
+            keyring,
+            args.os_arch.clone(),
+        );
+        cfg.p2p_bind_addr = args.p2p_bind;
+        Some(cfg)
+    } else {
+        None
+    };
+
+    std::fs::create_dir_all(&args.socket_dir)
+        .map_err(|e| format!("create socket dir {}: {e}", args.socket_dir.display()))?;
+    let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+    let runtime = Arc::new(HostV2Runtime::new(slot, Some(args.device_id.clone())));
+    for ws in &args.workspaces {
+        runtime.authorize_workspace(ws)?;
+    }
+    runtime.install_default_udp_data_handler();
+    runtime.install_workspace_revocation_handler();
+    runtime
+        .ipc_state
+        .set_event_ledger_path(&args.socket_dir.join("events.db"))?;
+
+    let sock_path = args.socket_dir.join(BRAND_IPC_SOCKET_NAME);
+    let server = IpcServer::bind_unix(&sock_path, Arc::clone(&runtime.ipc_state)).await?;
+    let ipc_handle = server.spawn();
+
+    let ipc_maint = Arc::clone(&runtime.ipc_state);
+    let mut stop_maint = stop_rx.clone();
+    let maint_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        while !*stop_maint.borrow() {
+            tokio::select! {
+                changed = stop_maint.changed() => {
+                    if changed.is_err() || *stop_maint.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    if *stop_maint.borrow() {
+                        break;
+                    }
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    let ipc_bg = Arc::clone(&ipc_maint);
+                    if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+                        ipc_bg.run_event_ledger_maintenance(now_ms)
+                    })
+                    .await
+                    {
+                        eprintln!("warn: event ledger maintenance failed: {err}");
+                    }
+                }
+            }
+        }
+    });
+
+    let session_res = if let Some(cfg) = prepared_ws_cfg {
+        let rt_exec = Arc::clone(&runtime);
+        run_managed_cloud_v2_session_with_proof(
+            &cfg,
+            Arc::clone(&runtime),
+            stop_rx,
+            move |compiled, exec_proof, cancel_rx| {
+                let rt_inner = Arc::clone(&rt_exec);
+                async move {
+                    execute_local_sandboxed_mcp_tool_with_proof(
+                        compiled, &rt_inner, exec_proof, cancel_rx,
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+    } else {
+        while !*stop_rx.borrow() {
+            if stop_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    };
+
+    maint_task.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(2), maint_task).await;
+    ipc_handle.shutdown().await;
+    session_res
+}
+
+#[cfg(not(unix))]
+pub async fn run_serve_command(
+    _args: ServeCliArgs,
+    _stop_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    Err("mmmuxd serve Unix domain socket IPC is only supported on Unix targets".to_owned())
+}
+
+#[cfg(unix)]
+fn format_cli_output(json_mode: bool, value: &Value, human: String) -> Result<String, String> {
+    if json_mode {
+        serde_json::to_string_pretty(value).map_err(|e| format!("serialize cli output: {e}"))
+    } else {
+        Ok(human)
+    }
+}
+
+/// Execute a client `mm` / `mmmux` IPC command over `IpcClient::connect_unix`.
+#[cfg(unix)]
+pub async fn execute_public_v2_cli_command(cmd: PublicV2Command) -> Result<String, String> {
+    match cmd {
+        PublicV2Command::Serve(_) => Err("serve must be started via run_serve_command".to_owned()),
+        PublicV2Command::Attach(_) => {
+            Err("attach must be started via run_v2_attach_command".to_owned())
+        }
+        PublicV2Command::Status { json, socket } => {
+            let mut client = IpcClient::connect_unix(&socket).await?;
+            let val = client
+                .daemon_status()
+                .await
+                .map_err(|e| format!("daemon.status failed ({}): {}", e.code, e.message))?;
+            let human = format!(
+                "{} v{} | p2p={} | kill_switch={} | region={} | pending={} | workspaces={}",
+                val["daemon_name"].as_str().unwrap_or(BRAND_DAEMON),
+                val["version"].as_str().unwrap_or("?"),
+                val["active_p2p_state"].as_str().unwrap_or("?"),
+                val["kill_switch_engaged"].as_bool().unwrap_or(false),
+                val["active_region"].as_str().unwrap_or("none"),
+                val["pending_approvals_count"].as_u64().unwrap_or(0),
+                val["authorized_workspaces_count"].as_u64().unwrap_or(0),
+            );
+            format_cli_output(json, &val, human)
+        }
+        PublicV2Command::Computers { json, socket } => {
+            let mut client = IpcClient::connect_unix(&socket).await?;
+            let val = client
+                .computers_list()
+                .await
+                .map_err(|e| format!("computers.list failed ({}): {}", e.code, e.message))?;
+            let online_count = val["computers"].as_array().map_or(0, |arr| {
+                arr.iter()
+                    .filter(|c| c["online"].as_bool() == Some(true))
+                    .count()
+            });
+            let human = format!("{online_count} computer(s) online");
+            format_cli_output(json, &val, human)
+        }
+        PublicV2Command::Pause { json, socket } => {
+            let mut client = IpcClient::connect_unix(&socket).await?;
+            let res = client.guard_set_kill_switch(true).await;
+            let val = match res {
+                Ok(v) if v.get("engaged").and_then(Value::as_bool) == Some(true) => v,
+                Ok(v) => {
+                    return Err(format!(
+                        "kill switch pause conflict: daemon reported engaged={:?}",
+                        v.get("engaged")
+                    ));
+                }
+                Err(e) => {
+                    let readback = client.daemon_status().await.ok();
+                    return Err(format!(
+                        "guard.set_kill_switch(true) failed ({}): {}; live_engaged={:?}",
+                        e.code,
+                        e.message,
+                        readback.and_then(|s| s.get("kill_switch_engaged").cloned())
+                    ));
+                }
+            };
+            format_cli_output(
+                json,
+                &val,
+                "mmmux kill switch ENGAGED (AI paused)".to_owned(),
+            )
+        }
+        PublicV2Command::Resume { json, socket } => {
+            let mut client = IpcClient::connect_unix(&socket).await?;
+            let res = client.guard_set_kill_switch(false).await;
+            let val = match res {
+                Ok(v) if v.get("engaged").and_then(Value::as_bool) == Some(false) => v,
+                Ok(v) => {
+                    return Err(format!(
+                        "kill switch resume conflict: daemon reported engaged={:?}",
+                        v.get("engaged")
+                    ));
+                }
+                Err(e) => {
+                    let readback = client.daemon_status().await.ok();
+                    return Err(format!(
+                        "guard.set_kill_switch(false) failed ({}): {}; live_engaged={:?}",
+                        e.code,
+                        e.message,
+                        readback.and_then(|s| s.get("kill_switch_engaged").cloned())
+                    ));
+                }
+            };
+            format_cli_output(json, &val, "mmmux kill switch RESUMED".to_owned())
+        }
+        PublicV2Command::GuardList { json, socket } => {
+            let mut client = IpcClient::connect_unix(&socket).await?;
+            let val = client
+                .guard_list_pending(None)
+                .await
+                .map_err(|e| format!("guard.list_pending failed ({}): {}", e.code, e.message))?;
+            let items = val["pending"].as_array().cloned().unwrap_or_default();
+            let human = if items.is_empty() {
+                "0 pending guard approval(s)".to_owned()
+            } else {
+                let mut lines = vec![format!("{} pending guard approval(s):", items.len())];
+                for item in &items {
+                    lines.push(format!(
+                        "- {} | {} | {}",
+                        item["approval_id"].as_str().unwrap_or("?"),
+                        item["tool"].as_str().unwrap_or("?"),
+                        item["target"].as_str().unwrap_or("?"),
+                    ));
+                }
+                lines.join("\n")
+            };
+            format_cli_output(json, &val, human)
+        }
+        PublicV2Command::GuardApprove {
+            approval_id,
+            trust_folder,
+            json,
+            socket,
+        } => {
+            let mut client = IpcClient::connect_unix(&socket).await?;
+            let decision = if trust_folder.is_some() {
+                ApprovalDecision::TrustFolderSession
+            } else {
+                ApprovalDecision::AllowOnce
+            };
+            let expected_decision = serde_json::to_value(decision)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let folder_str = trust_folder
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned());
+            let val = client
+                .guard_submit_decision(&approval_id, decision, None, folder_str.as_deref())
+                .await
+                .map_err(|e| format!("guard.submit_decision failed ({}): {}", e.code, e.message))?;
+            if val.get("accepted").and_then(Value::as_bool) != Some(true)
+                || val.get("approval_id").and_then(Value::as_str) != Some(approval_id.as_str())
+                || val.get("decision").and_then(Value::as_str) != Some(expected_decision.as_str())
+            {
+                return Err(format!(
+                    "guard approve receipt mismatch for '{approval_id}': {val}"
+                ));
+            }
+            format_cli_output(json, &val, format!("approved {approval_id}"))
+        }
+        PublicV2Command::GuardDeny {
+            approval_id,
+            json,
+            socket,
+        } => {
+            let mut client = IpcClient::connect_unix(&socket).await?;
+            let val = client
+                .guard_submit_decision(&approval_id, ApprovalDecision::Deny, None, None)
+                .await
+                .map_err(|e| format!("guard.submit_decision failed ({}): {}", e.code, e.message))?;
+            if val.get("accepted").and_then(Value::as_bool) != Some(true)
+                || val.get("approval_id").and_then(Value::as_str) != Some(approval_id.as_str())
+                || val.get("decision").and_then(Value::as_str) != Some("Deny")
+            {
+                return Err(format!(
+                    "guard deny receipt mismatch for '{approval_id}': {val}"
+                ));
+            }
+            format_cli_output(json, &val, format!("denied {approval_id}"))
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn read_ndjson_line<R: tokio::io::AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("read attach stream: {e}"))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|e| format!("utf8 attach stream: {e}"));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos + 1 > MAX_FRAME_BYTES {
+                return Err(format!("attach frame exceeds {MAX_FRAME_BYTES} bytes"));
+            }
+            buf.extend_from_slice(&available[..=pos]);
+            reader.consume(pos + 1);
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|e| format!("utf8 attach stream: {e}"));
+        }
+        if buf.len() + available.len() > MAX_FRAME_BYTES {
+            return Err(format!("attach frame exceeds {MAX_FRAME_BYTES} bytes"));
+        }
+        let len = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+#[cfg(unix)]
+async fn send_pty_frame_ndjson<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    mode: ConnectMode,
+    frame: PtyAttachFrameV2,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt as _;
+    let encoded =
+        encode_frame(&ControlFrameV2::PtyAttachV2(frame), mode).map_err(|e| e.to_string())?;
+    let mut line = encoded.into_bytes();
+    line.push(b'\n');
+    writer
+        .write_all(&line)
+        .await
+        .map_err(|e| format!("write attach stream: {e}"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("flush attach stream: {e}"))?;
+    Ok(())
+}
+
+/// Interactive `mm attach` protocol consumer over any NDJSON stream (Unix
+/// `mmmuxd.sock` or test duplex), enforcing ordered `CreditWindow` flow control,
+/// `Credit(Output)` return after stdout flush, and `Ctrl-\` (`0x1c`) `Detach`.
+#[cfg(unix)]
+pub async fn run_v2_attach_over_stream<S, R, W>(
+    stream: S,
+    input_reader: R,
+    output_writer: W,
+    args: &AttachCliArgs,
+    initial_cols: u16,
+    initial_rows: u16,
+    resize_rx: Option<mpsc::Receiver<(u16, u16)>>,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    R: tokio::io::AsyncRead + Unpin + Send,
+    W: tokio::io::AsyncWrite + Unpin + Send,
+{
+    run_v2_attach_over_stream_with_quit(
+        stream,
+        input_reader,
+        output_writer,
+        args,
+        initial_cols,
+        initial_rows,
+        resize_rx,
+        None,
+    )
+    .await
+}
+
+/// Interactive `mm attach` protocol consumer with an out-of-band `quit_notify`
+/// so `Ctrl-\` (`0x1c`) detaches immediately even under 0 credit or `ReadOnly`.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_v2_attach_over_stream_with_quit<S, R, W>(
+    stream: S,
+    mut input_reader: R,
+    mut output_writer: W,
+    args: &AttachCliArgs,
+    initial_cols: u16,
+    initial_rows: u16,
+    mut resize_rx: Option<mpsc::Receiver<(u16, u16)>>,
+    quit_notify: Option<Arc<tokio::sync::Notify>>,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    R: tokio::io::AsyncRead + Unpin + Send,
+    W: tokio::io::AsyncWrite + Unpin + Send,
+{
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    static ATTACH_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = ATTACH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let attach_id = format!("att_cli_{seq}");
+    let request_id = format!("ptyreq_cli_{seq}");
+    let mode = if args.ws_url.is_some() {
+        ConnectMode::ManagedCloud
+    } else {
+        ConnectMode::DiyCloudflare
+    };
+
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut stream_reader = BufReader::new(read_half);
+
+    let rw_mode = if args.read_only {
+        PtyAttachMode::ReadOnly
+    } else {
+        PtyAttachMode::ReadWrite
+    };
+    send_pty_frame_ndjson(
+        &mut write_half,
+        mode,
+        PtyAttachFrameV2::Open {
+            protocol_version: PROTOCOL_VERSION_V2,
+            attach_id: attach_id.clone(),
+            request_id,
+            device_id: args.device_id.clone(),
+            terminal_id: args.target.clone(),
+            rw_mode,
+            cols: args
+                .cols
+                .unwrap_or(initial_cols)
+                .clamp(1, PTY_MAX_RESIZE_DIM),
+            rows: args
+                .rows
+                .unwrap_or(initial_rows)
+                .clamp(1, PTY_MAX_RESIZE_DIM),
+            output_window_bytes: PTY_OUTPUT_DEFAULT_WINDOW_BYTES,
+            input_window_bytes: PTY_INPUT_WINDOW_BYTES,
+            caller_principal: format!("local_uid:{}", unsafe { libc::geteuid() }),
+        },
+    )
+    .await?;
+
+    let mut opened = false;
+    let mut stdin_eof = false;
+    let mut output_consumed: u64 = 0;
+    let mut input_window = CreditWindow::new(PTY_INPUT_WINDOW_BYTES, PTY_INPUT_MAX_FRAME_BYTES)
+        .map_err(|e| e.to_string())?;
+    let mut in_buf = vec![0u8; PTY_INPUT_MAX_FRAME_BYTES];
+
+    loop {
+        let can_read_input =
+            opened && !stdin_eof && !args.read_only && input_window.available_bytes() > 0;
+        let max_in_chunk = (input_window.available_bytes() as usize).min(PTY_INPUT_MAX_FRAME_BYTES);
+
+        tokio::select! {
+            () = async {
+                match quit_notify.as_ref() {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let _ = send_pty_frame_ndjson(
+                    &mut write_half,
+                    mode,
+                    PtyAttachFrameV2::Detach {
+                        protocol_version: PROTOCOL_VERSION_V2,
+                        attach_id: attach_id.clone(),
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+            line_res = read_ndjson_line(&mut stream_reader) => {
+                let Some(raw_line) = line_res? else {
+                    return Err("daemon closed attach stream unexpectedly".to_owned());
+                };
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let frame = decode_frame(trimmed, mode).map_err(|e| e.to_string())?;
+                match frame {
+                    ControlFrameV2::ApprovalHoldV2(hold) => {
+                        eprintln!(
+                            "[mmmux] waiting for Tier-3 approval {} ({}s)",
+                            hold.approval_id, hold.expires_in_sec
+                        );
+                    }
+                    ControlFrameV2::PtyAttachV2(pty) if pty.attach_id() == attach_id => {
+                        match pty {
+                            PtyAttachFrameV2::Opened { input_window_bytes, .. } => {
+                                opened = true;
+                                input_window = CreditWindow::new(
+                                    input_window_bytes.clamp(1, PTY_INPUT_WINDOW_BYTES),
+                                    PTY_INPUT_MAX_FRAME_BYTES,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
+                            PtyAttachFrameV2::Data {
+                                direction: PtyStreamDirection::Output,
+                                offset,
+                                ..
+                            } => {
+                                if offset != output_consumed {
+                                    return Err(format!(
+                                        "pty output offset mismatch: expected {output_consumed}, got {offset}"
+                                    ));
+                                }
+                                let bytes = pty.decode_data_bytes().map_err(|e| e.to_string())?;
+                                output_writer
+                                    .write_all(&bytes)
+                                    .await
+                                    .map_err(|e| format!("stdout write failed: {e}"))?;
+                                output_writer
+                                    .flush()
+                                    .await
+                                    .map_err(|e| format!("stdout flush failed: {e}"))?;
+                                output_consumed = output_consumed
+                                    .checked_add(bytes.len() as u64)
+                                    .ok_or_else(|| "output credit counter overflow".to_owned())?;
+                                send_pty_frame_ndjson(
+                                    &mut write_half,
+                                    mode,
+                                    PtyAttachFrameV2::Credit {
+                                        protocol_version: PROTOCOL_VERSION_V2,
+                                        attach_id: attach_id.clone(),
+                                        direction: PtyStreamDirection::Output,
+                                        consumed_bytes: output_consumed,
+                                    },
+                                )
+                                .await?;
+                            }
+                            PtyAttachFrameV2::Credit {
+                                direction: PtyStreamDirection::Input,
+                                consumed_bytes,
+                                ..
+                            } => {
+                                input_window
+                                    .advance_credit(consumed_bytes)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            PtyAttachFrameV2::Eof {
+                                direction: PtyStreamDirection::Output,
+                                ..
+                            } => {
+                                return Ok(());
+                            }
+                            PtyAttachFrameV2::Closed { code, reason, .. } => {
+                                if code == "detached" || code == "terminal_eof" {
+                                    return Ok(());
+                                }
+                                return Err(format!("pty attach closed ({code}): {reason}"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            read_res = input_reader.read(&mut in_buf[..max_in_chunk]), if can_read_input => {
+                let n = read_res.map_err(|e| format!("stdin read failed: {e}"))?;
+                if n == 0 {
+                    stdin_eof = true;
+                    send_pty_frame_ndjson(
+                        &mut write_half,
+                        mode,
+                        PtyAttachFrameV2::Eof {
+                            protocol_version: PROTOCOL_VERSION_V2,
+                            attach_id: attach_id.clone(),
+                            direction: PtyStreamDirection::Input,
+                        },
+                    )
+                    .await?;
+                    continue;
+                }
+                let slice = &in_buf[..n];
+                if let Some(esc_pos) = slice.iter().position(|&b| b == crate::raw_tty::DETACH_KEY) {
+                    if esc_pos > 0 {
+                        let offset = input_window.sent_bytes();
+                        input_window
+                            .record_send(offset, esc_pos)
+                            .map_err(|e| e.to_string())?;
+                        send_pty_frame_ndjson(
+                            &mut write_half,
+                            mode,
+                            PtyAttachFrameV2::Data {
+                                protocol_version: PROTOCOL_VERSION_V2,
+                                attach_id: attach_id.clone(),
+                                direction: PtyStreamDirection::Input,
+                                offset,
+                                data_b64: STANDARD.encode(&slice[..esc_pos]),
+                            },
+                        )
+                        .await?;
+                    }
+                    send_pty_frame_ndjson(
+                        &mut write_half,
+                        mode,
+                        PtyAttachFrameV2::Detach {
+                            protocol_version: PROTOCOL_VERSION_V2,
+                            attach_id: attach_id.clone(),
+                        },
+                    )
+                    .await?;
+                    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                    while let Ok(Ok(Some(raw_line))) =
+                        tokio::time::timeout_at(drain_deadline, read_ndjson_line(&mut stream_reader)).await
+                    {
+                        let trimmed = raw_line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(ControlFrameV2::PtyAttachV2(PtyAttachFrameV2::Closed { .. })) =
+                            decode_frame(trimmed, mode)
+                        {
+                            break;
+                        }
+                    }
+                    return Ok(());
+                }
+                let offset = input_window.sent_bytes();
+                input_window
+                    .record_send(offset, slice.len())
+                    .map_err(|e| e.to_string())?;
+                send_pty_frame_ndjson(
+                    &mut write_half,
+                    mode,
+                    PtyAttachFrameV2::Data {
+                        protocol_version: PROTOCOL_VERSION_V2,
+                        attach_id: attach_id.clone(),
+                        direction: PtyStreamDirection::Input,
+                        offset,
+                        data_b64: STANDARD.encode(slice),
+                    },
+                )
+                .await?;
+            }
+            Some((cols, rows)) = async {
+                match resize_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if opened && !args.read_only => {
+                send_pty_frame_ndjson(
+                    &mut write_half,
+                    mode,
+                    PtyAttachFrameV2::Resize {
+                        protocol_version: PROTOCOL_VERSION_V2,
+                        attach_id: attach_id.clone(),
+                        cols: cols.clamp(1, PTY_MAX_RESIZE_DIM),
+                        rows: rows.clamp(1, PTY_MAX_RESIZE_DIM),
+                    },
+                )
+                .await?;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn query_tty_size(fd: std::os::fd::RawFd) -> (u16, u16) {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0
+    {
+        (ws.ws_col, ws.ws_row)
+    } else {
+        (80, 24)
+    }
+}
+
+/// Run `mm attach` against `mmmuxd.sock` with RAII TTY raw mode and `SIGWINCH` forwarding.
+#[cfg(unix)]
+pub async fn run_v2_attach_command(args: AttachCliArgs) -> Result<(), String> {
+    if let Some(ref ws_url) = args.ws_url {
+        validate_managed_cloud_ws_url(ws_url)?;
+        return Err(
+            "direct CLI attach over --ws-url requires mmmuxd relay session; omit --ws-url to attach via mmmuxd.sock"
+                .to_owned(),
+        );
+    }
+    if !args.device_id.is_empty() && args.device_id != "local" {
+        let mut status_client = IpcClient::connect_unix(&args.socket).await.map_err(|e| {
+            format!(
+                "remote attach target '--device {}' requires running mmmuxd: {e}",
+                args.device_id
+            )
+        })?;
+        let status = status_client
+            .daemon_status()
+            .await
+            .map_err(|e| format!("daemon.status failed ({}): {}", e.code, e.message))?;
+        let local_id = status
+            .get("device_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !local_id.is_empty() && local_id != args.device_id {
+            return Err(format!(
+                "remote attach to device '{}' is not connected on local mmmuxd (local device is '{}')",
+                args.device_id, local_id
+            ));
+        }
+    }
+    let stream = tokio::net::UnixStream::connect(&args.socket)
+        .await
+        .map_err(|e| format!("connect {}: {e}", args.socket.display()))?;
+    let (init_cols, init_rows) = query_tty_size(libc::STDIN_FILENO);
+    let mut raw_guard = crate::raw_tty::RawTtyGuard::enter(libc::STDIN_FILENO)?;
+
+    let (resize_tx, resize_rx) = mpsc::channel::<(u16, u16)>(16);
+    tokio::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut winch) = signal(SignalKind::window_change()) {
+            while winch.recv().await.is_some() {
+                let (c, r) = query_tty_size(libc::STDIN_FILENO);
+                if resize_tx.send((c, r)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let rt_handle = tokio::runtime::Handle::current();
+    let quit_notify = Arc::new(tokio::sync::Notify::new());
+    let quit_notify_in = Arc::clone(&quit_notify);
+    let (mut stdin_tx, stdin_rx) = tokio::io::duplex(8192);
+    let rt_in = rt_handle.clone();
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        use tokio::io::AsyncWriteExt as _;
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdin.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if let Some(esc_pos) = buf[..n]
+                .iter()
+                .position(|&b| b == crate::raw_tty::DETACH_KEY)
+            {
+                if esc_pos > 0 {
+                    let _ = rt_in.block_on(stdin_tx.write_all(&buf[..esc_pos]));
+                }
+                quit_notify_in.notify_one();
+                break;
+            }
+            if rt_in.block_on(stdin_tx.write_all(&buf[..n])).is_err() {
+                break;
+            }
+        }
+    });
+
+    let (stdout_tx, mut stdout_rx) = tokio::io::duplex(8192);
+    let rt_out = rt_handle;
+    let stdout_pump = tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+        use tokio::io::AsyncReadExt as _;
+        let mut stdout = std::io::stdout();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = rt_out.block_on(stdout_rx.read(&mut buf)) {
+            if n == 0 {
+                break;
+            }
+            if stdout.write_all(&buf[..n]).is_err() || stdout.flush().is_err() {
+                break;
+            }
+        }
+    });
+
+    let res = run_v2_attach_over_stream_with_quit(
+        stream,
+        stdin_rx,
+        stdout_tx,
+        &args,
+        init_cols,
+        init_rows,
+        Some(resize_rx),
+        Some(quit_notify),
+    )
+    .await;
+    if let Some(ref mut g) = raw_guard
+        && let Err(e) = g.restore_with_result()
+    {
+        eprintln!("mmmux attach: failed to restore terminal mode: {e}");
+    }
+    let _ = stdout_pump.await;
+    res
+}
+
+#[cfg(not(unix))]
+pub async fn run_v2_attach_command(_args: AttachCliArgs) -> Result<(), String> {
+    Err("mm attach is only supported on Unix targets".to_owned())
+}
+
+#[cfg(not(unix))]
+pub async fn execute_public_v2_cli_command(_cmd: PublicV2Command) -> Result<String, String> {
+    Err("mm IPC commands over Unix domain socket are only supported on Unix targets".to_owned())
+}
+
+/// Async top-level `PublicV2Command` dispatcher used by `main.rs` inside the
+/// active Tokio runtime, wiring `mmmuxd serve` and `mm attach` to real handlers.
+pub async fn run_public_v2_command(cmd: PublicV2Command) -> Result<String, String> {
+    match cmd {
+        PublicV2Command::Serve(serve_args) => {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            tokio::spawn(async move {
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            _ = sigterm.recv() => {}
+                        }
+                    } else {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+                let _ = stop_tx.send(true);
+            });
+            run_serve_command(serve_args, stop_rx).await?;
+            Ok(String::new())
+        }
+        PublicV2Command::Attach(attach_args) => {
+            run_v2_attach_command(attach_args).await?;
+            Ok(String::new())
+        }
+        other => execute_public_v2_cli_command(other).await,
+    }
+}
+
+/// Top-level `BinaryDispatch::Public` hook for `v2` `mm` / `mmmux` / `mmmuxd` commands.
+pub fn try_run_public_v2_cli(
+    argv0: Option<&OsStr>,
+    args: &[String],
+) -> Result<Option<std::process::ExitCode>, String> {
+    let Some(cmd) = parse_public_v2_cli(argv0, args)? else {
+        return Ok(None);
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to start tokio runtime: {e}"))?;
+
+    match cmd {
+        PublicV2Command::Serve(serve_args) => {
+            rt.block_on(async move {
+                let (stop_tx, stop_rx) = watch::channel(false);
+                tokio::spawn(async move {
+                    #[cfg(unix)]
+                    {
+                        use tokio::signal::unix::{SignalKind, signal};
+                        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+                            tokio::select! {
+                                _ = tokio::signal::ctrl_c() => {}
+                                _ = sigterm.recv() => {}
+                            }
+                        } else {
+                            let _ = tokio::signal::ctrl_c().await;
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                    let _ = stop_tx.send(true);
+                });
+                run_serve_command(serve_args, stop_rx).await
+            })?;
+            Ok(Some(std::process::ExitCode::SUCCESS))
+        }
+        PublicV2Command::Attach(attach_args) => {
+            rt.block_on(run_v2_attach_command(attach_args))?;
+            Ok(Some(std::process::ExitCode::SUCCESS))
+        }
+        other => {
+            let output = rt.block_on(execute_public_v2_cli_command(other))?;
+            println!("{output}");
+            Ok(Some(std::process::ExitCode::SUCCESS))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use mmmux_core::ipc::IpcClient;
+    use mmmux_proto::authz::UpgradeRequiredPayload;
+
+    #[test]
+    fn argv0_dispatch_routes_mm_mmmux_mmmuxd() {
+        let daemon_bare = resolve_binary_dispatch(Some(OsStr::new("/usr/local/bin/mmmuxd")), &[]);
+        assert_eq!(
+            daemon_bare.dispatch,
+            BinaryDispatch::Public(vec!["host".to_owned(), "run".to_owned()])
+        );
+
+        let mm_doctor = resolve_binary_dispatch(Some(OsStr::new("mm")), &["doctor".to_owned()]);
+        assert_eq!(
+            mm_doctor.dispatch,
+            BinaryDispatch::Public(vec!["doctor".to_owned()])
+        );
+
+        let mm_on = resolve_binary_dispatch(
+            Some(OsStr::new("mmmux")),
+            &["--on".to_owned(), "studio".to_owned(), "ls".to_owned()],
+        );
+        assert_eq!(
+            mm_on.dispatch,
+            BinaryDispatch::Public(vec![
+                "--on".to_owned(),
+                "studio".to_owned(),
+                "ls".to_owned()
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn host_v2_runtime_enforces_free_readonly_kill_switch_and_pool_adapter() {
+        let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let runtime = HostV2Runtime::new(Arc::clone(&slot), Some("dev_test".to_owned()));
+
+        // Empty slot yields no routes and NotDelivered without panicking.
+        assert!(runtime.pool_adapter.candidate_routes("mac-2").is_empty());
+        let outcome = runtime.pool_adapter.dispatch_on_route(
+            DirectRoute::TailnetDirect,
+            &CrossDeviceDispatchRequest {
+                target_device_or_alias: "mac-2".to_owned(),
+                client_request_id: "req_1".to_owned(),
+                is_mutating: true,
+                required_dedupe_kind: "client_request_id".to_owned(),
+                method: "tools/call".to_owned(),
+                payload: json!({}),
+            },
+        );
+        assert!(matches!(outcome, CrossDeviceOutcome::NotDelivered { .. }));
+
+        // Consumer6 catalog contains 6 tools with inputSchema & readOnlyHint.
+        let catalog = runtime.consumer_tool_catalog();
+        assert_eq!(catalog.len(), 6);
+
+        // FreeStarter blocks write_file with UpgradeRequiredPayload.
+        let blocked = runtime
+            .guard_mcp_tool_call(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": { "name": "write_file", "arguments": { "path": "/tmp/a.txt", "mode": "overwrite", "content": "x" } }
+                }),
+                Some(ToolProfile::Consumer6),
+                "claude-web",
+                "dev_test",
+            )
+            .await
+            .expect("free write must be blocked");
+        let parsed_payload: UpgradeRequiredPayload =
+            serde_json::from_value(blocked["result"]["structuredContent"].clone()).unwrap();
+        assert_eq!(
+            parsed_payload.error_code,
+            "upgrade_required_for_write_and_exec"
+        );
+
+        // Kill switch blocks even read_files.
+        runtime.guard.kill_switch.engage();
+        let killed = runtime
+            .guard_mcp_tool_call(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": { "name": "read_files", "arguments": { "paths": ["/tmp/a.txt"] } }
+                }),
+                Some(ToolProfile::Consumer6),
+                "claude-web",
+                "dev_test",
+            )
+            .await
+            .expect("kill switch must block");
+        assert_eq!(
+            killed["result"]["structuredContent"]["code"],
+            "kill_switch_engaged"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_v2_runtime_serves_mmmuxd_sock_ipc() {
+        let dir = PathBuf::from(format!("/tmp/mmx_ipc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let runtime = HostV2Runtime::new(slot, Some("dev_ipc".to_owned()));
+        let handle = runtime
+            .spawn_ipc_server(&dir)
+            .await
+            .expect("bind ok")
+            .expect("socket spawned");
+
+        let mut client = IpcClient::connect_unix(dir.join(BRAND_IPC_SOCKET_NAME))
+            .await
+            .expect("connect ok");
+        let status = client.daemon_status().await.expect("status ok");
+        assert_eq!(status["daemon_name"], BRAND_DAEMON);
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consumer_six_tools_compile_deterministically_onto_real_mcp_primitives() {
+        let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let runtime = HostV2Runtime::new(slot, Some("dev_comp".to_owned()));
+
+        // 1. list_computers -> DirectResponse
+        let list_res = compile_consumer_tool_request(
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "list_computers", "arguments": {} } }),
+            &runtime,
+        )
+        .unwrap();
+        assert!(matches!(
+            list_res,
+            ConsumerCompiledAction::DirectResponse(_)
+        ));
+
+        // 2. browse_files -> mmmux_fs_list / mmmux_fs_grep
+        let browse = compile_consumer_tool_request(
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "browse_files", "arguments": { "folder_or_path": "/tmp/ws" } } }),
+            &runtime,
+        )
+        .unwrap();
+        let ConsumerCompiledAction::DispatchMcp(browse_rpc) = browse else {
+            panic!()
+        };
+        assert_eq!(browse_rpc["params"]["name"], "mmmux_fs_list");
+
+        // 3. read_files -> mmmux_fs_read.reads[]
+        let reads = compile_consumer_tool_request(
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "read_files", "arguments": { "paths": ["/tmp/a.rs"], "line_range": [1, 20] } } }),
+            &runtime,
+        )
+        .unwrap();
+        let ConsumerCompiledAction::DispatchMcp(reads_rpc) = reads else {
+            panic!()
+        };
+        assert_eq!(reads_rpc["params"]["name"], "mmmux_fs_read");
+        assert_eq!(
+            reads_rpc["params"]["arguments"]["reads"][0]["start_line"],
+            1
+        );
+
+        // 4. write_file -> mmmux_fs_write / mmmux_fs_edit
+        let edit = compile_consumer_tool_request(
+            &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "write_file", "arguments": { "path": "/tmp/a.rs", "mode": "replace_text", "old_text": "a", "new_text": "b" } } }),
+            &runtime,
+        )
+        .unwrap();
+        let ConsumerCompiledAction::DispatchMcp(edit_rpc) = edit else {
+            panic!()
+        };
+        assert_eq!(edit_rpc["params"]["name"], "mmmux_fs_edit");
+
+        // 5. run_command -> mmmux_exec_start / mmmux_exec_read / mmmux_exec_kill
+        let run_cmd = compile_consumer_tool_request(
+            &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "run_command", "arguments": { "cwd": "/tmp", "command": "cargo test" } } }),
+            &runtime,
+        )
+        .unwrap();
+        let ConsumerCompiledAction::DispatchMcp(run_rpc) = run_cmd else {
+            panic!()
+        };
+        assert_eq!(run_rpc["params"]["name"], "mmmux_exec_start");
+
+        // 6. dispatch_agent -> mmmux_call or unsupported_action for reply/stop
+        let start_agent = compile_consumer_tool_request(
+            &json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "dispatch_agent", "arguments": { "action": "start", "instruction": "hi" } } }),
+            &runtime,
+        )
+        .unwrap();
+        let ConsumerCompiledAction::DispatchMcp(agent_rpc) = start_agent else {
+            panic!()
+        };
+        assert_eq!(agent_rpc["params"]["name"], "mmmux_call");
+        assert_eq!(
+            agent_rpc["params"]["arguments"]["method"],
+            "mmmux.agent.task.dispatch"
+        );
+
+        let unsupported = compile_consumer_tool_request(
+            &json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "dispatch_agent", "arguments": { "action": "stop" } } }),
+            &runtime,
+        );
+        assert!(unsupported.is_err());
+    }
+
+    #[tokio::test]
+    async fn managed_cloud_v2_ws_handshake_free_readonly_and_live_entitlement_hot_unlock() {
+        use mmmux_proto::entitlement::sign_ticket;
+        use mmmux_proto::frames::EntitlementPushV2;
+        use tokio_tungstenite::accept_async;
+
+        let hub_sk = SigningKey::from_bytes(&[91u8; 32]);
+        let dev_sk = SigningKey::from_bytes(&[92u8; 32]);
+        let mut keyring = EntitlementKeyring::default();
+        keyring
+            .insert("ed25519:prod_kid_2026_01", hub_sk.verifying_key())
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let ws_root = std::env::temp_dir().join(format!("mmx_ws_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws_root);
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let ws_canon = std::fs::canonicalize(&ws_root).unwrap();
+
+        let free_ticket = EntitlementTicket {
+            v: 1,
+            kid: "ed25519:prod_kid_2026_01".to_owned(),
+            jti: "ent_free_1".to_owned(),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: "ten_ws".to_owned(),
+            tier: PlanTier::FreeStarter,
+            max_devices: 1,
+            device_rank: 1,
+            capabilities: EntitlementTicket::free_starter_capabilities(),
+            iat: unix_now(),
+            exp: unix_now() + 3600,
+            offline_grace_until: unix_now() + 86400,
+        };
+        let free_env = sign_ticket(&free_ticket, &hub_sk).unwrap();
+        let personal_ticket = EntitlementTicket {
+            tier: PlanTier::Personal,
+            jti: "ent_paid_2".to_owned(),
+            max_devices: 2,
+            capabilities: EntitlementTicket::personal_capabilities(),
+            ..free_ticket.clone()
+        };
+        let personal_env = sign_ticket(&personal_ticket, &hub_sk).unwrap();
+
+        let target_file = ws_canon.join("demo.txt");
+        let target_file_srv = target_file.to_string_lossy().into_owned();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            tx.send(Message::Text(json!({"kind": "auth_challenge_v2", "nonce_b64": URL_SAFE_NO_PAD.encode([7u8; 32])}).to_string().into())).await.unwrap();
+            let hello_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let hello_v: Value = serde_json::from_str(&hello_raw).unwrap();
+            assert_eq!(hello_v["hello"]["device_id"], "dev_ws");
+
+            tx.send(Message::Text(
+                json!({"kind": "hello_ack_v2", "conn_epoch": 1, "entitlement_envelope": free_env})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 1. Free write_file must be blocked at Point-B
+            tx.send(Message::Text(
+                json!({
+                    "kind": "tool_call_v2",
+                    "request_id": "r1",
+                    "caller_principal": "user_ws",
+                    "tool_name": "write_file",
+                    "arguments": { "path": target_file_srv, "mode": "overwrite", "content": "ok" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let r1_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let r1: Value = serde_json::from_str(&r1_raw).unwrap();
+            assert_eq!(
+                r1["result"]["structuredContent"]["error_code"],
+                "upgrade_required_for_write_and_exec"
+            );
+
+            // 2. Push EntitlementPushV2 hot-unlock
+            let push = ControlFrameV2::EntitlementPushV2(EntitlementPushV2 {
+                protocol_version: PROTOCOL_VERSION_V2,
+                tenant_id: "ten_ws".to_owned(),
+                entitlement_envelope: personal_env,
+                issued_at_unix: unix_now(),
+            });
+            tx.send(Message::Text(
+                encode_frame(&push, ConnectMode::ManagedCloud)
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 3. Retry write_file on same socket using relayd's canonical `"args"` field!
+            tx.send(Message::Text(
+                json!({
+                    "kind": "tool_call_v2",
+                    "request_id": "r2",
+                    "caller_principal": "user_ws",
+                    "tool_name": "write_file",
+                    "args": { "path": target_file_srv, "mode": "overwrite", "content": "ok" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let r2_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let r2: Value = serde_json::from_str(&r2_raw).unwrap();
+            assert_eq!(r2["result"]["compiled_tool"], "mmmux_fs_write");
+
+            // 4. Pro18 native tool (`mmmux_fs_read`) over `/v2/ws` with `"args"` also succeeds
+            tx.send(Message::Text(
+                json!({
+                    "kind": "tool_call_v2",
+                    "request_id": "r3",
+                    "caller_principal": "user_ws",
+                    "tool_name": "mmmux_fs_read",
+                    "args": { "reads": [{ "path": target_file_srv }] }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let r3_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let r3: Value = serde_json::from_str(&r3_raw).unwrap();
+            assert_eq!(r3["result"]["compiled_tool"], "mmmux_fs_read");
+            let _ = tx.send(Message::Close(None)).await;
+        });
+
+        let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let runtime = Arc::new(HostV2Runtime::new(slot, Some("dev_ws".to_owned())));
+        runtime.guard.authorize_workspace(&ws_canon).unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let cfg = ManagedCloudV2ClientConfig::new(
+            format!("ws://{addr}/v2/ws"),
+            "dev_ws".to_owned(),
+            "ten_ws".to_owned(),
+            dev_sk,
+            keyring,
+            "macos-aarch64".to_owned(),
+        );
+
+        let client_fut = run_managed_cloud_v2_session(
+            &cfg,
+            Arc::clone(&runtime),
+            stop_rx,
+            |compiled| async move { json!({ "compiled_tool": compiled["params"]["name"], "ok": true }) },
+        );
+
+        tokio::select! {
+            res = client_fut => res.unwrap(),
+            _ = srv => { let _ = stop_tx.send(true); }
+        }
+        let _ = std::fs::remove_dir_all(&ws_root);
+    }
+
+    #[tokio::test]
+    async fn multi_path_read_files_and_steps_exec_cannot_bypass_sensitive_or_privileged_gates() {
+        let ws_root = std::env::temp_dir().join(format!("mmmux_mp_{}", unix_now()));
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let ws_canon = std::fs::canonicalize(&ws_root).unwrap();
+        let ok_file = ws_canon.join("ok.txt").display().to_string();
+        let env_secret = ws_canon.join(".env.production").display().to_string();
+
+        let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let runtime = HostV2Runtime::new(slot, Some("dev_mp".to_owned()));
+        runtime.guard.authorize_workspace(&ws_canon).unwrap();
+        let now = unix_now();
+        runtime.update_ticket(EntitlementTicket {
+            v: 1,
+            kid: "ed25519:test".to_owned(),
+            jti: "ent_mp".to_owned(),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: "ten_mp".to_owned(),
+            tier: PlanTier::Personal,
+            max_devices: 2,
+            device_rank: 1,
+            capabilities: EntitlementTicket::personal_capabilities(),
+            iat: now,
+            exp: now + 3600,
+            offline_grace_until: now + 7200,
+        });
+
+        // Smuggling `.env.production` in `paths[1]` behind a safe `paths[0]` MUST be blocked by Gate 2!
+        let smuggled_read = json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "read_files",
+                "arguments": {
+                    "paths": [ok_file, env_secret]
+                }
+            }
+        });
+        let blocked = runtime
+            .guard_mcp_tool_call(
+                &smuggled_read,
+                Some(ToolProfile::Consumer6),
+                "test",
+                "dev_mp",
+            )
+            .await
+            .expect("must block smuggled sensitive path in paths[1]");
+        assert_eq!(
+            blocked["result"]["structuredContent"]["code"],
+            "sensitive_path_blocked"
+        );
+
+        // Smuggling `~/.ssh/id_ed25519` inside `mmmux_fs_read` `reads[]` without top-level `path` MUST be blocked!
+        let smuggled_pro_read = json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "mmmux_fs_read",
+                "arguments": {
+                    "reads": [
+                        { "path": ok_file },
+                        { "path": "/Users/nobody/.ssh/id_ed25519" }
+                    ]
+                }
+            }
+        });
+        let blocked_pro = runtime
+            .guard_mcp_tool_call(
+                &smuggled_pro_read,
+                Some(ToolProfile::Pro18),
+                "test",
+                "dev_mp",
+            )
+            .await
+            .expect("must block smuggled .ssh path in reads[1]");
+        assert_eq!(
+            blocked_pro["result"]["structuredContent"]["code"],
+            "sensitive_path_blocked"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws_root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p2p_signal_v2_promotes_real_udp_p2p_and_1500ms_failover_preserves_fail_closed() {
+        use mmmux_core::ipc::IpcClient;
+        use mmmux_core::p2p_mesh::InFlightDeliveryPhase;
+        use mmmux_proto::entitlement::sign_ticket;
+        use tokio_tungstenite::accept_async;
+
+        let hub_sk = SigningKey::from_bytes(&[71u8; 32]);
+        let dev_a_sk = SigningKey::from_bytes(&[72u8; 32]);
+        let dev_b_sk = SigningKey::from_bytes(&[73u8; 32]);
+
+        let mut keyring = EntitlementKeyring::default();
+        keyring
+            .insert("ed25519:prod_kid_2026_01", hub_sk.verifying_key())
+            .unwrap();
+
+        let mut peers_a = PeerKeyring::default();
+        peers_a
+            .pin_peer("dev_peer_b", dev_b_sk.verifying_key())
+            .unwrap();
+        let mut peers_b = PeerKeyring::default();
+        peers_b
+            .pin_peer("dev_local_a", dev_a_sk.verifying_key())
+            .unwrap();
+
+        // Bind unprivileged peer B UDP responder
+        let peer_b_node = Arc::new(
+            UserSpaceUdpMeshNode::bind_unprivileged(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                p2p_session_id("ten_p2p", "dev_local_a", "dev_peer_b"),
+                PairEd25519Identity::new("dev_peer_b", dev_b_sk.clone()),
+                peers_b,
+            )
+            .await
+            .unwrap(),
+        );
+        let peer_b_addr = peer_b_node.local_addr().unwrap();
+        let (b_stop_tx, b_stop_rx) = watch::channel(false);
+        let b_loop = Arc::clone(&peer_b_node).serve_until_shutdown(b_stop_rx);
+
+        let pro_ticket = EntitlementTicket {
+            v: 1,
+            kid: "ed25519:prod_kid_2026_01".to_owned(),
+            jti: "ent_p2p_pro".to_owned(),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: "ten_p2p".to_owned(),
+            tier: PlanTier::Pro,
+            max_devices: 10,
+            device_rank: 1,
+            capabilities: EntitlementTicket::pro_capabilities(),
+            iat: unix_now(),
+            exp: unix_now() + 3600,
+            offline_grace_until: unix_now() + 86400,
+        };
+        let pro_env = sign_ticket(&pro_ticket, &hub_sk).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = listener.local_addr().unwrap();
+        let peer_b_endpoint = peer_b_addr.to_string();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            tx.send(Message::Text(
+                json!({"kind": "auth_challenge_v2", "nonce_b64": URL_SAFE_NO_PAD.encode([9u8; 32])})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let hello_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let hello_v: Value = serde_json::from_str(&hello_raw).unwrap();
+            assert_eq!(hello_v["hello"]["p2p_capabilities"][0], "udp_ed25519_v1");
+
+            tx.send(Message::Text(
+                json!({"kind": "hello_ack_v2", "conn_epoch": 1, "entitlement_envelope": pro_env})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            let sig_frame = ControlFrameV2::P2pSignalV2(P2pSignalV2 {
+                protocol_version: PROTOCOL_VERSION_V2,
+                tenant_id: "ten_p2p".to_owned(),
+                from_device_id: "dev_peer_b".to_owned(),
+                to_device_id: "dev_local_a".to_owned(),
+                candidate_endpoints: vec![peer_b_endpoint],
+                noise_pubkey: URL_SAFE_NO_PAD.encode(dev_b_sk.verifying_key().to_bytes()),
+                derp_region: Some("ap-1".to_owned()),
+            });
+            tx.send(Message::Text(
+                encode_frame(&sig_frame, ConnectMode::ManagedCloud)
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(_)) = rx.next().await {}
+        });
+
+        let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let runtime = Arc::new(HostV2Runtime::new(slot, Some("dev_local_a".to_owned())));
+        let sock_dir = PathBuf::from(format!("/tmp/mmx_p2p_ipc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let ipc_handle = runtime
+            .spawn_ipc_server(&sock_dir)
+            .await
+            .unwrap()
+            .expect("ipc spawned");
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut cfg = ManagedCloudV2ClientConfig::new(
+            format!("ws://{ws_addr}/v2/ws"),
+            "dev_local_a".to_owned(),
+            "ten_p2p".to_owned(),
+            dev_a_sk,
+            keyring,
+            "macos-aarch64".to_owned(),
+        );
+        cfg.p2p_peers = peers_a;
+        cfg.p2p_bind_addr = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_heartbeat_interval = None;
+
+        let rt_for_session = Arc::clone(&runtime);
+        let client_task = tokio::spawn(async move {
+            run_managed_cloud_v2_session(&cfg, rt_for_session, stop_rx, |c| async move { c }).await
+        });
+
+        // Wait briefly for P2pSignalV2 UDP probe promotion
+        for _ in 0..30 {
+            if runtime.p2p.promoted_route_for("dev_peer_b").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            runtime.p2p.promoted_route_for("dev_peer_b"),
+            Some(DirectRoute::UserSpaceEasyTier)
+        );
+        assert_eq!(
+            runtime.pool_adapter.candidate_routes("dev_peer_b"),
+            vec![DirectRoute::UserSpaceEasyTier]
+        );
+
+        let mut ipc_client = IpcClient::connect_unix(sock_dir.join(BRAND_IPC_SOCKET_NAME))
+            .await
+            .unwrap();
+        let status = ipc_client.daemon_status().await.unwrap();
+        assert_eq!(
+            status["active_p2p_state"],
+            serde_json::to_value(P2pMeshState::DirectP2PPromoted).unwrap()
+        );
+        assert_eq!(status["active_region"], "ap-1");
+
+        // Now kill peer B responder, track a SentAwaitingAck mutating frame + NotDelivered read,
+        // and drive 3 missed 500ms heartbeats (1.5s failover) -> PostSendUnknownFailClosed + WSS retry!
+        let _ = b_stop_tx.send(true);
+        let _ = b_loop.await;
+
+        runtime.p2p.track_inflight(
+            "dev_peer_b",
+            TrackedInFlightFrame {
+                request: CrossDeviceDispatchRequest {
+                    target_device_or_alias: "dev_peer_b".to_owned(),
+                    client_request_id: "req_mut_sent".to_owned(),
+                    is_mutating: true,
+                    required_dedupe_kind: "client_request_id".to_owned(),
+                    method: "tools/call".to_owned(),
+                    payload: json!({}),
+                },
+                phase: InFlightDeliveryPhase::SentAwaitingAck,
+            },
+        );
+        runtime.p2p.track_inflight(
+            "dev_peer_b",
+            TrackedInFlightFrame {
+                request: CrossDeviceDispatchRequest {
+                    target_device_or_alias: "dev_peer_b".to_owned(),
+                    client_request_id: "req_read_unsent".to_owned(),
+                    is_mutating: false,
+                    required_dedupe_kind: "none".to_owned(),
+                    method: "tools/call".to_owned(),
+                    payload: json!({ "name": "read_files" }),
+                },
+                phase: InFlightDeliveryPhase::NotDelivered,
+            },
+        );
+
+        struct MockWssFallback;
+        impl ResidentDirectPoolPort for MockWssFallback {
+            fn candidate_routes(&self, _t: &str) -> Vec<DirectRoute> {
+                vec![DirectRoute::ManagedCloudRelay]
+            }
+            fn dispatch_on_route(
+                &self,
+                route: DirectRoute,
+                req: &CrossDeviceDispatchRequest,
+            ) -> CrossDeviceOutcome {
+                assert_ne!(
+                    req.client_request_id, "req_mut_sent",
+                    "mutating sent frame must NEVER fall back to WSS"
+                );
+                CrossDeviceOutcome::Delivered {
+                    route,
+                    result: json!({ "ok": true }),
+                }
+            }
+        }
+
+        let mut failover_outcomes = None;
+        for _ in 0..3 {
+            failover_outcomes = runtime
+                .p2p
+                .heartbeat_peer_once("dev_peer_b", &runtime.ipc_state, &MockWssFallback)
+                .await
+                .unwrap();
+        }
+        let outcomes = failover_outcomes.expect("3 missed heartbeats trigger 1.5s failover");
+        assert!(matches!(
+            outcomes[0],
+            CrossDeviceOutcome::PostSendUnknownFailClosed { .. }
+        ));
+        assert!(matches!(
+            outcomes[1],
+            CrossDeviceOutcome::Delivered {
+                route: DirectRoute::ManagedCloudRelay,
+                ..
+            }
+        ));
+
+        let status_after = ipc_client.daemon_status().await.unwrap();
+        assert_eq!(status_after["active_p2p_state"], "relay_wss_active");
+
+        let _ = stop_tx.send(true);
+        let _ = srv.await;
+        let _ = client_task.await;
+        ipc_handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approval_hold_v2_heartbeat_over_ws_resolved_live_via_mmmuxd_sock_and_12s_command_promotion()
+     {
+        use mmmux_core::guard::ApprovalDecision;
+        use mmmux_core::ipc::IpcClient;
+        use mmmux_proto::entitlement::sign_ticket;
+        use tokio_tungstenite::accept_async;
+
+        let hub_sk = SigningKey::from_bytes(&[81u8; 32]);
+        let dev_sk = SigningKey::from_bytes(&[82u8; 32]);
+        let mut keyring = EntitlementKeyring::default();
+        keyring
+            .insert("ed25519:prod_kid_2026_01", hub_sk.verifying_key())
+            .unwrap();
+
+        let personal_ticket = EntitlementTicket {
+            v: 1,
+            kid: "ed25519:prod_kid_2026_01".to_owned(),
+            jti: "ent_hold_personal".to_owned(),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: "ten_hold".to_owned(),
+            tier: PlanTier::Personal,
+            max_devices: 2,
+            device_rank: 1,
+            capabilities: EntitlementTicket::personal_capabilities(),
+            iat: unix_now(),
+            exp: unix_now() + 3600,
+            offline_grace_until: unix_now() + 86400,
+        };
+        let personal_env = sign_ticket(&personal_ticket, &hub_sk).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = listener.local_addr().unwrap();
+        let outside_dir = std::env::temp_dir().join(format!("mmx_hold_out_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let target_path = outside_dir
+            .join("outside.txt")
+            .to_string_lossy()
+            .into_owned();
+
+        let sock_dir = PathBuf::from(format!("/tmp/mmx_hold_ipc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join(BRAND_IPC_SOCKET_NAME);
+
+        let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let runtime = Arc::new(HostV2Runtime::new(slot, Some("dev_hold".to_owned())));
+        let ipc_handle = runtime
+            .spawn_ipc_server(&sock_dir)
+            .await
+            .unwrap()
+            .expect("ipc spawned");
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            tx.send(Message::Text(
+                json!({"kind": "auth_challenge_v2", "nonce_b64": URL_SAFE_NO_PAD.encode([5u8; 32])})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _hello = rx.next().await.unwrap().unwrap();
+            tx.send(Message::Text(
+                json!({"kind": "hello_ack_v2", "conn_epoch": 1, "entitlement_envelope": personal_env})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Send out-of-workspace write_file -> triggers Gate 5 Tier 3 hold + ApprovalHoldV2!
+            tx.send(Message::Text(
+                json!({
+                    "kind": "tool_call_v2",
+                    "request_id": "req_hold_1",
+                    "caller_principal": "user_hold",
+                    "tool_name": "write_file",
+                    "args": { "path": target_path, "mode": "overwrite", "content": "approved!" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Expect ApprovalHoldV2 frame first
+            let hold_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let hold_frame = decode_frame(&hold_raw, ConnectMode::ManagedCloud).unwrap();
+            let approval_id = match hold_frame {
+                ControlFrameV2::ApprovalHoldV2(h) => {
+                    assert_eq!(h.request_id, "req_hold_1");
+                    h.approval_id
+                }
+                other => panic!("expected ApprovalHoldV2, got {other:?}"),
+            };
+
+            // Approve live via real mmmuxd.sock IPC client!
+            let mut ipc = IpcClient::connect_unix(&sock_path).await.unwrap();
+            let pending = ipc.guard_list_pending(None).await.unwrap();
+            assert_eq!(pending["pending"][0]["approval_id"], approval_id);
+            ipc.guard_submit_decision(&approval_id, ApprovalDecision::AllowOnce, None, None)
+                .await
+                .unwrap();
+
+            // Held write_file wakes immediately and executes compiled mmmux_fs_write!
+            let res_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let res_v: Value = serde_json::from_str(&res_raw).unwrap();
+            assert_eq!(res_v["request_id"], "req_hold_1");
+            assert_eq!(res_v["result"]["compiled_tool"], "mmmux_fs_write");
+            let _ = tx.send(Message::Close(None)).await;
+        });
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut cfg = ManagedCloudV2ClientConfig::new(
+            format!("ws://{ws_addr}/v2/ws"),
+            "dev_hold".to_owned(),
+            "ten_hold".to_owned(),
+            dev_sk,
+            keyring,
+            "macos-aarch64".to_owned(),
+        );
+        cfg.approval_hold_timeout = Duration::from_secs(5);
+        cfg.approval_heartbeat_interval = Duration::from_millis(200);
+
+        let rt_for_client = Arc::clone(&runtime);
+        let client_task = tokio::spawn(async move {
+            let cfg = cfg;
+            run_managed_cloud_v2_session(&cfg, rt_for_client, stop_rx, |compiled| async move {
+                json!({ "compiled_tool": compiled["params"]["name"], "ok": true })
+            })
+            .await
+        });
+
+        srv.await
+            .expect("server assertions must pass without panic");
+        let _ = stop_tx.send(true);
+        client_task.await.unwrap().unwrap();
+        ipc_handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+
+        // Verify 12s Consumer run_command adaptive promotion helper (fast sync vs background promotion)
+        let (fast_res, fast_bg) = execute_consumer_run_command_adaptive(
+            "run_fast".to_owned(),
+            Duration::from_millis(200),
+            async { (0, "ok".to_owned()) },
+            String::new(),
+        )
+        .await;
+        assert!(fast_bg.is_none());
+        assert_eq!(fast_res["structuredContent"]["status"], "completed");
+
+        let (slow_res, slow_bg) = execute_consumer_run_command_adaptive(
+            "run_slow".to_owned(),
+            Duration::from_millis(15),
+            async {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                (0, "done".to_owned())
+            },
+            "compiling...".to_owned(),
+        )
+        .await;
+        assert_eq!(
+            slow_res["structuredContent"]["status"],
+            "running_in_background"
+        );
+        assert_eq!(slow_res["structuredContent"]["continue_run_id"], "run_slow");
+        if let Some(h) = slow_bg {
+            let (code, _) = h.await.unwrap();
+            assert_eq!(code, 0);
+        }
+    }
+
+    #[test]
+    fn public_v2_cli_parser_and_legacy_v1_fallback() {
+        // mmmuxd serve ...
+        let serve = parse_public_v2_cli(
+            Some(OsStr::new("mmmuxd")),
+            &[
+                "serve".to_owned(),
+                "--socket-dir".to_owned(),
+                "/tmp/mmx_srv".to_owned(),
+                "--device-id".to_owned(),
+                "dev_srv".to_owned(),
+                "--tenant-id".to_owned(),
+                "ten_srv".to_owned(),
+                "--workspace".to_owned(),
+                "/tmp/ws_srv".to_owned(),
+            ],
+        )
+        .unwrap()
+        .expect("serve parsed");
+        assert!(matches!(
+            serve,
+            PublicV2Command::Serve(ServeCliArgs {
+                ref socket_dir,
+                ref device_id,
+                ref tenant_id,
+                ..
+            }) if socket_dir == Path::new("/tmp/mmx_srv") && device_id == "dev_srv" && tenant_id == "ten_srv"
+        ));
+
+        // mm status --json --socket /tmp/a.sock
+        let st = parse_public_v2_cli(
+            Some(OsStr::new("mm")),
+            &[
+                "status".to_owned(),
+                "--json".to_owned(),
+                "--socket".to_owned(),
+                "/tmp/a.sock".to_owned(),
+            ],
+        )
+        .unwrap()
+        .expect("mm status parsed");
+        assert_eq!(
+            st,
+            PublicV2Command::Status {
+                json: true,
+                socket: PathBuf::from("/tmp/a.sock"),
+            }
+        );
+
+        // mm computers / pause / resume / guard list|approve|deny
+        assert!(matches!(
+            parse_public_v2_cli(
+                Some(OsStr::new("mm")),
+                &[
+                    "computers".to_owned(),
+                    "--socket".to_owned(),
+                    "/tmp/a.sock".to_owned()
+                ]
+            )
+            .unwrap(),
+            Some(PublicV2Command::Computers { json: false, .. })
+        ));
+        assert!(matches!(
+            parse_public_v2_cli(
+                Some(OsStr::new("mm")),
+                &[
+                    "pause".to_owned(),
+                    "--socket".to_owned(),
+                    "/tmp/a.sock".to_owned()
+                ]
+            )
+            .unwrap(),
+            Some(PublicV2Command::Pause { .. })
+        ));
+        assert!(matches!(
+            parse_public_v2_cli(
+                Some(OsStr::new("mm")),
+                &[
+                    "resume".to_owned(),
+                    "--socket".to_owned(),
+                    "/tmp/a.sock".to_owned()
+                ]
+            )
+            .unwrap(),
+            Some(PublicV2Command::Resume { .. })
+        ));
+        assert!(matches!(
+            parse_public_v2_cli(
+                Some(OsStr::new("mm")),
+                &[
+                    "guard".to_owned(),
+                    "approve".to_owned(),
+                    "apr_1".to_owned(),
+                    "--trust-folder".to_owned(),
+                    "/tmp/ws".to_owned(),
+                    "--socket".to_owned(),
+                    "/tmp/a.sock".to_owned(),
+                ]
+            )
+            .unwrap(),
+            Some(PublicV2Command::GuardApprove {
+                ref approval_id,
+                trust_folder: Some(_),
+                ..
+            }) if approval_id == "apr_1"
+        ));
+        assert!(matches!(
+            parse_public_v2_cli(
+                Some(OsStr::new("mm")),
+                &[
+                    "guard".to_owned(),
+                    "deny".to_owned(),
+                    "apr_2".to_owned(),
+                    "--json".to_owned(),
+                    "--socket".to_owned(),
+                    "/tmp/a.sock".to_owned(),
+                ]
+            )
+            .unwrap(),
+            Some(PublicV2Command::GuardDeny {
+                ref approval_id,
+                json: true,
+                ..
+            }) if approval_id == "apr_2"
+        ));
+
+        // Unrecognized subcommands return Ok(None).
+        for other in [
+            vec!["service".to_owned(), "status".to_owned()],
+            vec!["link".to_owned(), "status".to_owned()],
+            vec![
+                "connector".to_owned(),
+                "approve".to_owned(),
+                "req_1".to_owned(),
+            ],
+            vec!["doctor".to_owned()],
+        ] {
+            let disp = resolve_binary_dispatch(Some(OsStr::new("mm")), &other);
+            assert!(matches!(disp.dispatch, BinaryDispatch::Public(_)));
+            assert_eq!(
+                parse_public_v2_cli(Some(OsStr::new("mm")), &other).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dual_daemon_cli_udp_p2p_dispatch_1500ms_failover_and_background_command_e2e() {
+        use mmmux_core::ipc::{ERR_KILL_SWITCH_ENGAGED, IpcClient};
+        use mmmux_core::p2p_mesh::InFlightDeliveryPhase;
+        use mmmux_proto::entitlement::sign_ticket;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_tungstenite::accept_async;
+
+        let hub_sk = SigningKey::from_bytes(&[61u8; 32]);
+        let dev_a_sk = SigningKey::from_bytes(&[62u8; 32]);
+        let dev_b_sk = SigningKey::from_bytes(&[63u8; 32]);
+
+        let mut keyring = EntitlementKeyring::default();
+        keyring
+            .insert("ed25519:prod_kid_2026_01", hub_sk.verifying_key())
+            .unwrap();
+
+        let mut peers_a = PeerKeyring::default();
+        peers_a
+            .pin_peer("dev_daemon_b", dev_b_sk.verifying_key())
+            .unwrap();
+        let mut peers_b = PeerKeyring::default();
+        peers_b
+            .pin_peer("dev_daemon_a", dev_a_sk.verifying_key())
+            .unwrap();
+
+        // 1. Start Daemon B (peer) + mmmuxd.sock + UDP P2P responder with write counter
+        let pid = std::process::id();
+        let sock_dir_a = PathBuf::from(format!("/tmp/mmx_p4w2_{pid}_a"));
+        let sock_dir_b = PathBuf::from(format!("/tmp/mmx_p4w2_{pid}_b"));
+        let _ = std::fs::remove_dir_all(&sock_dir_a);
+        let _ = std::fs::remove_dir_all(&sock_dir_b);
+        std::fs::create_dir_all(&sock_dir_a).unwrap();
+        std::fs::create_dir_all(&sock_dir_b).unwrap();
+        let sock_a = sock_dir_a.join(BRAND_IPC_SOCKET_NAME);
+
+        let slot_b: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let runtime_b = Arc::new(HostV2Runtime::new(slot_b, Some("dev_daemon_b".to_owned())));
+        let ipc_b = runtime_b
+            .spawn_ipc_server(&sock_dir_b)
+            .await
+            .unwrap()
+            .expect("ipc b spawned");
+
+        let peer_b_writes = Arc::new(AtomicUsize::new(0));
+        let peer_b_writes_cb = Arc::clone(&peer_b_writes);
+        runtime_b.p2p.set_data_handler(Some(Arc::new(
+            move |_from, req_id, is_mutating, payload| {
+                if is_mutating {
+                    peer_b_writes_cb.fetch_add(1, Ordering::SeqCst);
+                }
+                json!({
+                    "executed_on": "dev_daemon_b",
+                    "request_id": req_id,
+                    "method": payload["method"],
+                })
+            },
+        )));
+        let peer_b_addr = runtime_b
+            .p2p
+            .start_peer_listener(
+                "dev_daemon_a",
+                "ten_p4w2",
+                PairEd25519Identity::new("dev_daemon_b", dev_b_sk.clone()),
+                peers_b,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            )
+            .await
+            .unwrap();
+
+        // 2. Start Daemon A + mmmuxd.sock + WSS fallback tracker
+        let slot_a: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let runtime_a = Arc::new(HostV2Runtime::new(slot_a, Some("dev_daemon_a".to_owned())));
+        let ws_canon_a = std::fs::canonicalize(&sock_dir_a).unwrap();
+        runtime_a.guard.authorize_workspace(&ws_canon_a).unwrap();
+        runtime_a.guard.automation_rules.lock().unwrap().push(
+            mmmux_core::guard::ScopedAutomationRule {
+                rule_id: "rule_p4w2_long_job".to_owned(),
+                path_prefix: ws_canon_a.clone(),
+                allowed_tools: vec!["run_command".to_owned()],
+                command_prefixes: vec!["long_job".to_owned()],
+                expires_at_unix: unix_now() + 3600,
+                remaining_uses: 10,
+            },
+        );
+        let ipc_a = runtime_a
+            .spawn_ipc_server(&sock_dir_a)
+            .await
+            .unwrap()
+            .expect("ipc a spawned");
+
+        let wss_fallback_reads = Arc::new(AtomicUsize::new(0));
+        let wss_fallback_writes = Arc::new(AtomicUsize::new(0));
+        struct CountingWssFallback {
+            reads: Arc<AtomicUsize>,
+            writes: Arc<AtomicUsize>,
+        }
+        impl ResidentDirectPoolPort for CountingWssFallback {
+            fn candidate_routes(&self, _t: &str) -> Vec<DirectRoute> {
+                vec![DirectRoute::ManagedCloudRelay]
+            }
+            fn dispatch_on_route(
+                &self,
+                route: DirectRoute,
+                req: &CrossDeviceDispatchRequest,
+            ) -> CrossDeviceOutcome {
+                if req.is_mutating {
+                    self.writes.fetch_add(1, Ordering::SeqCst);
+                    panic!(
+                        "mutating request '{}' MUST NEVER replay onto WSS fallback",
+                        req.client_request_id
+                    );
+                } else {
+                    self.reads.fetch_add(1, Ordering::SeqCst);
+                }
+                CrossDeviceOutcome::Delivered {
+                    route,
+                    result: json!({ "fallback": "managed_cloud_relay", "id": req.client_request_id }),
+                }
+            }
+        }
+        let wss_fb = Arc::new(CountingWssFallback {
+            reads: Arc::clone(&wss_fallback_reads),
+            writes: Arc::clone(&wss_fallback_writes),
+        });
+        runtime_a.pool_adapter.set_wss_fallback(Some(
+            Arc::clone(&wss_fb) as Arc<dyn ResidentDirectPoolPort + Send + Sync>
+        ));
+
+        // 3. Spawn mock /v2/ws relay driving P2pSignalV2 + 12s run_command promotion & continue_run_id
+        let pro_ticket = EntitlementTicket {
+            v: 1,
+            kid: "ed25519:prod_kid_2026_01".to_owned(),
+            jti: "ent_p4w2".to_owned(),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: "ten_p4w2".to_owned(),
+            tier: PlanTier::Pro,
+            max_devices: 10,
+            device_rank: 1,
+            capabilities: EntitlementTicket::pro_capabilities(),
+            iat: unix_now(),
+            exp: unix_now() + 3600,
+            offline_grace_until: unix_now() + 86400,
+        };
+        let pro_env = sign_ticket(&pro_ticket, &hub_sk).unwrap();
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let peer_b_endpoint = peer_b_addr.to_string();
+
+        let (cmd_done_tx, cmd_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            tx.send(Message::Text(
+                json!({"kind": "auth_challenge_v2", "nonce_b64": URL_SAFE_NO_PAD.encode([11u8; 32])})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _hello = rx.next().await.unwrap().unwrap();
+            tx.send(Message::Text(
+                json!({"kind": "hello_ack_v2", "conn_epoch": 1, "entitlement_envelope": pro_env})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            let sig = ControlFrameV2::P2pSignalV2(P2pSignalV2 {
+                protocol_version: PROTOCOL_VERSION_V2,
+                tenant_id: "ten_p4w2".to_owned(),
+                from_device_id: "dev_daemon_b".to_owned(),
+                to_device_id: "dev_daemon_a".to_owned(),
+                candidate_endpoints: vec![peer_b_endpoint],
+                noise_pubkey: URL_SAFE_NO_PAD.encode(dev_b_sk.verifying_key().to_bytes()),
+                derp_region: Some("ap-1".to_owned()),
+            });
+            tx.send(Message::Text(
+                encode_frame(&sig, ConnectMode::ManagedCloud)
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Send a slow Consumer run_command -> promotes to background, then poll continue_run_id
+            tx.send(Message::Text(
+                json!({
+                    "kind": "tool_call_v2",
+                    "request_id": "req_cmd_bg_1",
+                    "caller_principal": "user_bg",
+                    "tool_name": "run_command",
+                    "args": { "cwd": ws_canon_a, "command": "long_job" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let bg_res_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let bg_res: Value = serde_json::from_str(&bg_res_raw).unwrap();
+            assert_eq!(
+                bg_res["result"]["structuredContent"]["status"],
+                "running_in_background"
+            );
+            let cont_id = bg_res["result"]["structuredContent"]["continue_run_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            tx.send(Message::Text(
+                json!({
+                    "kind": "tool_call_v2",
+                    "request_id": "req_cmd_bg_poll",
+                    "caller_principal": "user_bg",
+                    "tool_name": "run_command",
+                    "args": { "continue_run_id": cont_id }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let done_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let done_v: Value = serde_json::from_str(&done_raw).unwrap();
+            assert_eq!(done_v["request_id"], "req_cmd_bg_poll");
+            assert_eq!(done_v["result"]["exit_code"], 0);
+            let _ = cmd_done_tx.send(());
+
+            while let Some(Ok(_)) = rx.next().await {}
+        });
+
+        assert_eq!(DEFAULT_SYNC_COMMAND_BUDGET, Duration::from_secs(12));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut cfg = ManagedCloudV2ClientConfig::new(
+            format!("ws://{ws_addr}/v2/ws"),
+            "dev_daemon_a".to_owned(),
+            "ten_p4w2".to_owned(),
+            dev_a_sk,
+            keyring,
+            "macos-aarch64".to_owned(),
+        );
+        cfg.p2p_peers = peers_a;
+        cfg.p2p_bind_addr = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_heartbeat_interval = None;
+        cfg.sync_command_budget = Duration::from_millis(35);
+
+        let rt_a_sess = Arc::clone(&runtime_a);
+        let client_task = tokio::spawn(async move {
+            run_managed_cloud_v2_session(&cfg, rt_a_sess, stop_rx, |_compiled| async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                json!({ "exit_code": 0, "output": "background ok" })
+            })
+            .await
+        });
+
+        cmd_done_rx.await.unwrap();
+        for _ in 0..30 {
+            if runtime_a.p2p.promoted_route_for("dev_daemon_b").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            runtime_a.p2p.promoted_route_for("dev_daemon_b"),
+            Some(DirectRoute::UserSpaceEasyTier)
+        );
+
+        // 4. Verify live mm status --json, mm computers --json, mm pause, mm resume, mm guard, & NSH IPC
+        let status_json = execute_public_v2_cli_command(
+            parse_public_v2_cli(
+                Some(OsStr::new("mm")),
+                &[
+                    "status".to_owned(),
+                    "--json".to_owned(),
+                    "--socket".to_owned(),
+                    sock_a.to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let status_v: Value = serde_json::from_str(&status_json).unwrap();
+        assert_eq!(status_v["active_p2p_state"], "direct_p2_p_promoted");
+        assert_eq!(status_v["active_region"], "ap-1");
+
+        let computers_json = execute_public_v2_cli_command(
+            parse_public_v2_cli(
+                Some(OsStr::new("mm")),
+                &[
+                    "computers".to_owned(),
+                    "--json".to_owned(),
+                    "--socket".to_owned(),
+                    sock_a.to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let comp_v: Value = serde_json::from_str(&computers_json).unwrap();
+        assert_eq!(comp_v["computers"][0]["device_id"], "dev_daemon_b");
+        assert_eq!(comp_v["computers"][0]["route"], "user_space_easy_tier");
+
+        // mm pause engages kill switch & blocks pool.dispatch + MCP tool calls
+        execute_public_v2_cli_command(
+            parse_public_v2_cli(
+                Some(OsStr::new("mm")),
+                &[
+                    "pause".to_owned(),
+                    "--socket".to_owned(),
+                    sock_a.to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let mut ipc_client = IpcClient::connect_unix(&sock_a).await.unwrap();
+        let pool_blocked = ipc_client
+            .pool_dispatch(&CrossDeviceDispatchRequest {
+                target_device_or_alias: "dev_daemon_b".to_owned(),
+                client_request_id: "req_blocked_by_pause".to_owned(),
+                is_mutating: false,
+                required_dedupe_kind: "none".to_owned(),
+                method: "tools/call".to_owned(),
+                payload: json!({}),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(pool_blocked.code, ERR_KILL_SWITCH_ENGAGED);
+
+        execute_public_v2_cli_command(
+            parse_public_v2_cli(
+                Some(OsStr::new("mm")),
+                &[
+                    "resume".to_owned(),
+                    "--socket".to_owned(),
+                    sock_a.to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // mm guard list / approve / deny + handle_nsh_ipc_send_line
+        let pending_g = runtime_a
+            .guard
+            .tier3
+            .request_approval(
+                "claude-web",
+                "dev_daemon_a",
+                "write_file",
+                &json!({"path": "/tmp/outside_cli.txt"}),
+                unix_now(),
+                Duration::from_millis(5),
+            )
+            .await
+            .unwrap();
+        let GuardOutcome::ApprovalPending { approval_id, .. } = pending_g else {
+            panic!("expected pending approval");
+        };
+        let guard_list_raw = execute_public_v2_cli_command(
+            parse_public_v2_cli(
+                Some(OsStr::new("mm")),
+                &[
+                    "guard".to_owned(),
+                    "list".to_owned(),
+                    "--json".to_owned(),
+                    "--socket".to_owned(),
+                    sock_a.to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let guard_list_v: Value = serde_json::from_str(&guard_list_raw).unwrap();
+        assert_eq!(guard_list_v["pending"][0]["approval_id"], approval_id);
+
+        execute_public_v2_cli_command(
+            parse_public_v2_cli(
+                Some(OsStr::new("mm")),
+                &[
+                    "guard".to_owned(),
+                    "approve".to_owned(),
+                    approval_id.clone(),
+                    "--json".to_owned(),
+                    "--socket".to_owned(),
+                    sock_a.to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let nsh_line = handle_nsh_ipc_send_line(
+            &runtime_a.ipc_state,
+            r#"{"jsonrpc":"2.0","id":77,"method":"daemon.status","params":{}}"#,
+        )
+        .unwrap();
+        let nsh_v: Value = serde_json::from_str(nsh_line.trim()).unwrap();
+        assert_eq!(nsh_v["result"]["active_region"], "ap-1");
+
+        // 5. Real UDP P2P Data-Plane dispatch (read + mutating write) from Daemon A -> Daemon B
+        let p2p_read = runtime_a
+            .pool_adapter
+            .dispatch_async(&CrossDeviceDispatchRequest {
+                target_device_or_alias: "dev_daemon_b".to_owned(),
+                client_request_id: "req_p4w2_read".to_owned(),
+                is_mutating: false,
+                required_dedupe_kind: "none".to_owned(),
+                method: "tools/call".to_owned(),
+                payload: json!({ "name": "read_files" }),
+            })
+            .await;
+        assert!(matches!(
+            p2p_read,
+            CrossDeviceOutcome::Delivered {
+                route: DirectRoute::UserSpaceEasyTier,
+                ..
+            }
+        ));
+        assert_eq!(peer_b_writes.load(Ordering::SeqCst), 0);
+
+        let p2p_write = runtime_a
+            .pool_adapter
+            .dispatch_async(&CrossDeviceDispatchRequest {
+                target_device_or_alias: "dev_daemon_b".to_owned(),
+                client_request_id: "req_p4w2_write_1".to_owned(),
+                is_mutating: true,
+                required_dedupe_kind: "client_request_id".to_owned(),
+                method: "tools/call".to_owned(),
+                payload: json!({ "name": "write_file" }),
+            })
+            .await;
+        assert!(matches!(
+            p2p_write,
+            CrossDeviceOutcome::Delivered {
+                route: DirectRoute::UserSpaceEasyTier,
+                ..
+            }
+        ));
+        assert_eq!(peer_b_writes.load(Ordering::SeqCst), 1);
+
+        // Also exercise IPC pool.dispatch over real UDP P2P
+        let ipc_pool_res = ipc_client
+            .pool_dispatch(&CrossDeviceDispatchRequest {
+                target_device_or_alias: "dev_daemon_b".to_owned(),
+                client_request_id: "req_p4w2_write_ipc".to_owned(),
+                is_mutating: true,
+                required_dedupe_kind: "client_request_id".to_owned(),
+                method: "tools/call".to_owned(),
+                payload: json!({ "name": "write_file" }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            ipc_pool_res["outcome"]["Delivered"]["route"],
+            "user_space_easy_tier"
+        );
+        assert_eq!(peer_b_writes.load(Ordering::SeqCst), 2);
+
+        // 6. Drop Daemon B's UDP listener -> mutating write MUST fail closed (0 replays!),
+        //    and 3 missed 500ms heartbeats (1.5s) fail over in-flight read to WSS without write replay.
+        runtime_b.p2p.shutdown_all(&runtime_b.ipc_state);
+
+        let dropped_write = runtime_a
+            .pool_adapter
+            .dispatch_async(&CrossDeviceDispatchRequest {
+                target_device_or_alias: "dev_daemon_b".to_owned(),
+                client_request_id: "req_p4w2_write_drop".to_owned(),
+                is_mutating: true,
+                required_dedupe_kind: "client_request_id".to_owned(),
+                method: "tools/call".to_owned(),
+                payload: json!({ "name": "write_file" }),
+            })
+            .await;
+        assert!(matches!(
+            dropped_write,
+            CrossDeviceOutcome::PostSendUnknownFailClosed {
+                route: DirectRoute::UserSpaceEasyTier,
+                ..
+            }
+        ));
+        assert_eq!(wss_fallback_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(peer_b_writes.load(Ordering::SeqCst), 2);
+
+        runtime_a.p2p.track_inflight(
+            "dev_daemon_b",
+            TrackedInFlightFrame {
+                request: CrossDeviceDispatchRequest {
+                    target_device_or_alias: "dev_daemon_b".to_owned(),
+                    client_request_id: "req_inflight_mut".to_owned(),
+                    is_mutating: true,
+                    required_dedupe_kind: "client_request_id".to_owned(),
+                    method: "tools/call".to_owned(),
+                    payload: json!({}),
+                },
+                phase: InFlightDeliveryPhase::SentAwaitingAck,
+            },
+        );
+        runtime_a.p2p.track_inflight(
+            "dev_daemon_b",
+            TrackedInFlightFrame {
+                request: CrossDeviceDispatchRequest {
+                    target_device_or_alias: "dev_daemon_b".to_owned(),
+                    client_request_id: "req_inflight_read".to_owned(),
+                    is_mutating: false,
+                    required_dedupe_kind: "none".to_owned(),
+                    method: "tools/call".to_owned(),
+                    payload: json!({ "name": "read_files" }),
+                },
+                phase: InFlightDeliveryPhase::NotDelivered,
+            },
+        );
+
+        let mut failover_outcomes = None;
+        for _ in 0..3 {
+            failover_outcomes = runtime_a
+                .p2p
+                .heartbeat_peer_once(
+                    "dev_daemon_b",
+                    &runtime_a.ipc_state,
+                    runtime_a.pool_adapter.as_ref(),
+                )
+                .await
+                .unwrap();
+        }
+        let outcomes = failover_outcomes.expect("3 missed 500ms heartbeats trigger 1.5s failover");
+        assert!(matches!(
+            outcomes[0],
+            CrossDeviceOutcome::PostSendUnknownFailClosed { .. }
+        ));
+        assert!(matches!(
+            outcomes[1],
+            CrossDeviceOutcome::Delivered {
+                route: DirectRoute::ManagedCloudRelay,
+                ..
+            }
+        ));
+        assert_eq!(wss_fallback_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(wss_fallback_writes.load(Ordering::SeqCst), 0);
+
+        let status_after = execute_public_v2_cli_command(
+            parse_public_v2_cli(
+                Some(OsStr::new("mm")),
+                &[
+                    "status".to_owned(),
+                    "--json".to_owned(),
+                    "--socket".to_owned(),
+                    sock_a.to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let status_after_v: Value = serde_json::from_str(&status_after).unwrap();
+        assert_eq!(status_after_v["active_p2p_state"], "relay_wss_active");
+
+        let _ = stop_tx.send(true);
+        let _ = client_task.await;
+        let _ = srv.await;
+        ipc_a.shutdown().await;
+        ipc_b.shutdown().await;
+        let _ = std::fs::remove_dir_all(&sock_dir_a);
+        let _ = std::fs::remove_dir_all(&sock_dir_b);
+    }
+
+    #[test]
+    fn value_flag_precedence_and_status_brand_gate() {
+        let on_agent = resolve_binary_dispatch(
+            Some(OsStr::new("mm")),
+            &["--on".to_owned(), "agent".to_owned(), "ls".to_owned()],
+        );
+        assert_eq!(
+            on_agent.dispatch,
+            BinaryDispatch::Public(vec!["--on".to_owned(), "agent".to_owned(), "ls".to_owned()])
+        );
+
+        // Explicit loopback local_bind must NEVER be widened to 0.0.0.0.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt.block_on(async {
+            let p2p = HostP2pMeshController::new();
+            let ipc = DaemonIpcState::new(
+                Arc::new(LocalGuardPipeline::new(vec![], vec![])),
+                Arc::new(HostCrossDevicePoolAdapter::new(
+                    Arc::new(RwLock::new(None)),
+                    Arc::new(HostP2pMeshController::new()),
+                )),
+                EntitlementTicket {
+                    v: 1,
+                    kid: "k".to_owned(),
+                    jti: "j".to_owned(),
+                    iss: "https://app.mmmux.com".to_owned(),
+                    tenant_id: "t1".to_owned(),
+                    tier: PlanTier::Pro,
+                    max_devices: 10,
+                    device_rank: 1,
+                    capabilities: EntitlementTicket::pro_capabilities(),
+                    iat: 0,
+                    exp: u64::MAX,
+                    offline_grace_until: u64::MAX,
+                },
+                vec![],
+                ConnectMode::ManagedCloud,
+            );
+            p2p.process_p2p_signal(
+                &P2pSignalV2 {
+                    protocol_version: PROTOCOL_VERSION_V2,
+                    tenant_id: "t1".to_owned(),
+                    from_device_id: "dev_remote".to_owned(),
+                    to_device_id: "dev_local".to_owned(),
+                    candidate_endpoints: vec!["198.51.100.10:50000".to_owned()],
+                    noise_pubkey: "x".to_owned(),
+                    derp_region: None,
+                },
+                &EntitlementTicket {
+                    v: 1,
+                    kid: "k".to_owned(),
+                    jti: "j".to_owned(),
+                    iss: "https://app.mmmux.com".to_owned(),
+                    tenant_id: "t1".to_owned(),
+                    tier: PlanTier::Pro,
+                    max_devices: 10,
+                    device_rank: 1,
+                    capabilities: EntitlementTicket::pro_capabilities(),
+                    iat: 0,
+                    exp: u64::MAX,
+                    offline_grace_until: u64::MAX,
+                },
+                PairEd25519Identity::new("dev_local", SigningKey::from_bytes(&[1u8; 32])),
+                PeerKeyring::default(),
+                Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                Duration::from_millis(50),
+                &ipc,
+            )
+            .await
+        });
+        assert!(err.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn serve_command_real_sandboxed_executor_write_read_bg_stop_e2e() {
+        use mmmux_proto::entitlement::sign_ticket;
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio_tungstenite::accept_async;
+
+        let pid = std::process::id();
+        let root_dir = PathBuf::from(format!("/tmp/mmx_p5w2_srv_{pid}"));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let ws_dir = root_dir.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let ws_canon = std::fs::canonicalize(&ws_dir).unwrap();
+
+        let hub_sk = SigningKey::from_bytes(&[51u8; 32]);
+        let dev_sk = SigningKey::from_bytes(&[52u8; 32]);
+        let key_file = root_dir.join("dev.key");
+        std::fs::write(&key_file, URL_SAFE_NO_PAD.encode(dev_sk.to_bytes())).unwrap();
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let personal_ticket = EntitlementTicket {
+            v: 1,
+            kid: "ed25519:prod_kid_2026_01".to_owned(),
+            jti: "ent_p5w2_srv".to_owned(),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: "ten_srv".to_owned(),
+            tier: PlanTier::Personal,
+            max_devices: 2,
+            device_rank: 1,
+            capabilities: EntitlementTicket::personal_capabilities(),
+            iat: unix_now(),
+            exp: unix_now() + 3600,
+            offline_grace_until: unix_now() + 86400,
+        };
+        let personal_env = sign_ticket(&personal_ticket, &hub_sk).unwrap();
+        let hub_pub_b64 = URL_SAFE_NO_PAD.encode(hub_sk.verifying_key().to_bytes());
+
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let target_file = ws_canon.join("real_write.txt");
+        let target_file_str = target_file.to_string_lossy().into_owned();
+        let ws_canon_str = ws_canon.to_string_lossy().into_owned();
+        let sock_path = root_dir.join(BRAND_IPC_SOCKET_NAME);
+        let sock_path_srv = sock_path.clone();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            tx.send(Message::Text(
+                json!({"kind": "auth_challenge_v2", "nonce_b64": URL_SAFE_NO_PAD.encode([13u8; 32])})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _hello = rx.next().await.unwrap().unwrap();
+            tx.send(Message::Text(
+                json!({"kind": "hello_ack_v2", "conn_epoch": 1, "entitlement_envelope": personal_env})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 1. Real sandboxed write_file
+            tx.send(Message::Text(
+                json!({
+                    "kind": "tool_call_v2",
+                    "request_id": "req_real_w",
+                    "caller_principal": "user_srv",
+                    "tool_name": "write_file",
+                    "args": { "path": target_file_str, "mode": "overwrite", "content": "real-disk-bytes" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let w_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let w_v: Value = serde_json::from_str(&w_raw).unwrap();
+            assert_eq!(w_v["result"]["structuredContent"]["ok"], true);
+            assert_eq!(
+                std::fs::read_to_string(&target_file_str).unwrap(),
+                "real-disk-bytes"
+            );
+
+            // 2. Real sandboxed read_files
+            tx.send(Message::Text(
+                json!({
+                    "kind": "tool_call_v2",
+                    "request_id": "req_real_r",
+                    "caller_principal": "user_srv",
+                    "tool_name": "read_files",
+                    "args": { "paths": [target_file_str] }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let r_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let r_v: Value = serde_json::from_str(&r_raw).unwrap();
+            assert_eq!(
+                r_v["result"]["structuredContent"]["files"][0]["content"],
+                "real-disk-bytes"
+            );
+
+            // 3. Verify CLI pause / resume / status against live mmmuxd.sock
+            execute_public_v2_cli_command(
+                parse_public_v2_cli(
+                    Some(OsStr::new("mm")),
+                    &[
+                        "pause".to_owned(),
+                        "--socket".to_owned(),
+                        sock_path_srv.to_string_lossy().into_owned(),
+                    ],
+                )
+                .unwrap()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            let st_paused: Value = serde_json::from_str(
+                &execute_public_v2_cli_command(
+                    parse_public_v2_cli(
+                        Some(OsStr::new("mm")),
+                        &[
+                            "status".to_owned(),
+                            "--json".to_owned(),
+                            "--socket".to_owned(),
+                            sock_path_srv.to_string_lossy().into_owned(),
+                        ],
+                    )
+                    .unwrap()
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(st_paused["kill_switch_engaged"], true);
+            execute_public_v2_cli_command(
+                parse_public_v2_cli(
+                    Some(OsStr::new("mm")),
+                    &[
+                        "resume".to_owned(),
+                        "--socket".to_owned(),
+                        sock_path_srv.to_string_lossy().into_owned(),
+                    ],
+                )
+                .unwrap()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            // 4. Real child process run_command (triggers Tier 3 ApprovalHoldV2 -> approved via `mm guard approve`)
+            #[cfg(target_os = "macos")]
+            {
+                tx.send(Message::Text(
+                    json!({
+                        "kind": "tool_call_v2",
+                        "request_id": "req_real_exec",
+                        "caller_principal": "user_srv",
+                        "tool_name": "run_command",
+                        "args": { "cwd": ws_canon_str, "command": "echo hello_sandbox" }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let ex_raw = loop {
+                    let raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+                    let v: Value = serde_json::from_str(&raw).unwrap();
+                    if v.get("kind").and_then(Value::as_str) == Some("approval_hold_v2") {
+                        let hold_frame = decode_frame(&raw, ConnectMode::ManagedCloud).unwrap();
+                        let ControlFrameV2::ApprovalHoldV2(h) = hold_frame else {
+                            unreachable!();
+                        };
+                        let list_out = execute_public_v2_cli_command(
+                            parse_public_v2_cli(
+                                Some(OsStr::new("mm")),
+                                &[
+                                    "guard".to_owned(),
+                                    "list".to_owned(),
+                                    "--socket".to_owned(),
+                                    sock_path_srv.to_string_lossy().into_owned(),
+                                ],
+                            )
+                            .unwrap()
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(list_out.contains(&h.approval_id));
+                        execute_public_v2_cli_command(
+                            parse_public_v2_cli(
+                                Some(OsStr::new("mm")),
+                                &[
+                                    "guard".to_owned(),
+                                    "approve".to_owned(),
+                                    h.approval_id,
+                                    "--socket".to_owned(),
+                                    sock_path_srv.to_string_lossy().into_owned(),
+                                ],
+                            )
+                            .unwrap()
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                        continue;
+                    }
+                    if v.get("kind").and_then(Value::as_str) == Some("tool_result_v2") {
+                        break v;
+                    }
+                };
+                assert_eq!(ex_raw["result"]["structuredContent"]["exit_code"], 0);
+                assert!(
+                    ex_raw["result"]["structuredContent"]["output"]
+                        .as_str()
+                        .unwrap()
+                        .contains("hello_sandbox")
+                );
+            }
+
+            // 5. Unsupported TUI-only tool (`dispatch_agent`) MUST return explicit backend_unavailable (never ok: true)
+            tx.send(Message::Text(
+                json!({
+                    "kind": "tool_call_v2",
+                    "request_id": "req_tui_unavail",
+                    "caller_principal": "user_srv",
+                    "tool_name": "dispatch_agent",
+                    "args": { "action": "start", "workspace_path": ws_canon_str, "instruction": "hi" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let tui_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let tui_v: Value = serde_json::from_str(&tui_raw).unwrap();
+            assert_eq!(
+                tui_v["result"]["structuredContent"]["code"],
+                "backend_unavailable"
+            );
+            let _ = tx.send(Message::Close(None)).await;
+        });
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let serve_args = ServeCliArgs {
+            socket_dir: root_dir.clone(),
+            ws_url: Some(format!("ws://{ws_addr}/v2/ws")),
+            device_id: "dev_srv".to_owned(),
+            tenant_id: "ten_srv".to_owned(),
+            device_key_file: Some(key_file),
+            hub_pubkey_b64: Some(hub_pub_b64),
+            hub_kid: "ed25519:prod_kid_2026_01".to_owned(),
+            workspaces: vec![ws_canon.clone()],
+            p2p_bind: None,
+            os_arch: "macos-aarch64".to_owned(),
+        };
+        let serve_task = tokio::spawn(async move { run_serve_command(serve_args, stop_rx).await });
+
+        srv.await.unwrap();
+        let _ = stop_tx.send(true);
+        serve_task.await.unwrap().unwrap();
+
+        // 6. Verify real OS child process (`sleep 10`) promotion to background and immediate termination via stop_run_id
+        #[cfg(target_os = "macos")]
+        {
+            let (bg_stop_tx, bg_stop_rx) = watch::channel(false);
+            let bg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bg_addr = bg_listener.local_addr().unwrap();
+            let ws_canon_bg = ws_canon.to_string_lossy().into_owned();
+            let personal_env_bg = sign_ticket(&personal_ticket, &hub_sk).unwrap();
+            let rt_bg = Arc::new(HostV2Runtime::new(
+                Arc::new(RwLock::new(None)),
+                Some("dev_srv".to_owned()),
+            ));
+            let rt_bg_for_srv = Arc::clone(&rt_bg);
+            let bg_srv = tokio::spawn(async move {
+                let (stream, _) = bg_listener.accept().await.unwrap();
+                let ws = accept_async(stream).await.unwrap();
+                let (mut tx, mut rx) = ws.split();
+                tx.send(Message::Text(
+                json!({"kind": "auth_challenge_v2", "nonce_b64": URL_SAFE_NO_PAD.encode([14u8; 32])})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+                let _hello = rx.next().await.unwrap().unwrap();
+                tx.send(Message::Text(
+                json!({"kind": "hello_ack_v2", "conn_epoch": 1, "entitlement_envelope": personal_env_bg})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+                tx.send(Message::Text(
+                    json!({
+                        "kind": "tool_call_v2",
+                        "request_id": "req_sleep_bg",
+                        "caller_principal": "user_srv_bg",
+                        "tool_name": "run_command",
+                        "args": { "cwd": ws_canon_bg, "command": "sleep 10" }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+
+                let bg_res: Value = loop {
+                    let raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+                    let v: Value = serde_json::from_str(&raw).unwrap();
+                    if v.get("kind").and_then(Value::as_str) == Some("approval_hold_v2") {
+                        if let Ok(ControlFrameV2::ApprovalHoldV2(h)) =
+                            decode_frame(&raw, ConnectMode::ManagedCloud)
+                        {
+                            let _ = rt_bg_for_srv.guard.tier3.submit_decision(
+                                &h.approval_id,
+                                ApprovalDecision::AllowOnce,
+                                unix_now(),
+                            );
+                        }
+                        continue;
+                    }
+                    if v.get("kind").and_then(Value::as_str) == Some("tool_result_v2") {
+                        break v;
+                    }
+                };
+                assert_eq!(
+                    bg_res["result"]["structuredContent"]["status"],
+                    "running_in_background"
+                );
+                let run_id = bg_res["result"]["structuredContent"]["continue_run_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                let stop_started = std::time::Instant::now();
+                tx.send(Message::Text(
+                    json!({
+                        "kind": "tool_call_v2",
+                        "request_id": "req_sleep_stop",
+                        "caller_principal": "user_srv_bg",
+                        "tool_name": "run_command",
+                        "args": { "stop_run_id": run_id }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let stop_res: Value = loop {
+                    let raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+                    let v: Value = serde_json::from_str(&raw).unwrap();
+                    if v.get("kind").and_then(Value::as_str) == Some("approval_hold_v2") {
+                        if let Ok(ControlFrameV2::ApprovalHoldV2(h)) =
+                            decode_frame(&raw, ConnectMode::ManagedCloud)
+                        {
+                            let _ = rt_bg_for_srv.guard.tier3.submit_decision(
+                                &h.approval_id,
+                                ApprovalDecision::AllowOnce,
+                                unix_now(),
+                            );
+                        }
+                        continue;
+                    }
+                    if v.get("kind").and_then(Value::as_str) == Some("tool_result_v2") {
+                        break v;
+                    }
+                };
+                assert_eq!(stop_res["result"]["structuredContent"]["status"], "stopped");
+                assert!(stop_started.elapsed() < Duration::from_secs(2));
+                let _ = tx.send(Message::Close(None)).await;
+            });
+
+            let mut kr_bg = EntitlementKeyring::default();
+            kr_bg
+                .insert("ed25519:prod_kid_2026_01", hub_sk.verifying_key())
+                .unwrap();
+            let mut cfg_bg = ManagedCloudV2ClientConfig::new(
+                format!("ws://{bg_addr}/v2/ws"),
+                "dev_srv".to_owned(),
+                "ten_srv".to_owned(),
+                dev_sk,
+                kr_bg,
+                "macos-aarch64".to_owned(),
+            );
+            cfg_bg.sync_command_budget = Duration::from_millis(40);
+            rt_bg.guard.authorize_workspace(&ws_canon).unwrap();
+            rt_bg.guard.automation_rules.lock().unwrap().push(
+                mmmux_core::guard::ScopedAutomationRule {
+                    rule_id: "rule_sleep_bg".to_owned(),
+                    path_prefix: ws_canon.clone(),
+                    allowed_tools: vec!["run_command".to_owned()],
+                    command_prefixes: vec!["sleep".to_owned()],
+                    expires_at_unix: unix_now() + 3600,
+                    remaining_uses: 10,
+                },
+            );
+            let rt_bg_exec = Arc::clone(&rt_bg);
+            let bg_client = tokio::spawn(async move {
+                run_managed_cloud_v2_session_with_proof(
+                    &cfg_bg,
+                    Arc::clone(&rt_bg),
+                    bg_stop_rx,
+                    move |compiled, proof, cancel_rx| {
+                        let rt_i = Arc::clone(&rt_bg_exec);
+                        async move {
+                            execute_local_sandboxed_mcp_tool_with_proof(
+                                compiled, &rt_i, proof, cancel_rx,
+                            )
+                            .await
+                        }
+                    },
+                )
+                .await
+            });
+
+            bg_srv.await.unwrap();
+            let _ = bg_stop_tx.send(true);
+            bg_client.await.unwrap().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn p6_w2_fs_openat_symlink_escape_write_excl_and_edit_safety() {
+        let root = std::env::temp_dir().join(format!("p6w2_fs_{}", std::process::id()));
+        let ws = root.join("ws");
+        let outside = root.join("outside_secret.txt");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&outside, "TOP_SECRET_VALUE\n").unwrap();
+        let ws_canon = std::fs::canonicalize(&ws).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, ws_canon.join("escape.txt")).unwrap();
+        std::fs::write(ws_canon.join("notes.txt"), "dup\ndup\n").unwrap();
+
+        let rt = Arc::new(HostV2Runtime::new(
+            crate::pool_slot::CrossDevicePoolSlot::default(),
+            Some("dev_p6w2_fs".to_owned()),
+        ));
+        rt.guard.authorize_workspace(&ws_canon).unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+
+        #[cfg(unix)]
+        for (tool, args, expected_codes) in [
+            (
+                "mmmux_fs_read",
+                json!({"reads": [{"path": ws_canon.join("escape.txt").display().to_string()}]}),
+                &["symlink_not_allowed", "path_denied"][..],
+            ),
+            (
+                "mmmux_fs_write",
+                json!({"path": ws_canon.join("escape.txt").display().to_string(), "content": "pwned", "overwrite": true}),
+                &["symlink_not_allowed", "path_denied"][..],
+            ),
+            (
+                "mmmux_fs_edit",
+                json!({"path": ws_canon.join("escape.txt").display().to_string(), "old_string": "TOP_SECRET", "new_string": "PWNED"}),
+                &["symlink_not_allowed", "path_denied"][..],
+            ),
+        ] {
+            let compiled = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            });
+            let out = execute_local_sandboxed_mcp_tool(compiled, &rt, rx.clone()).await;
+            assert_eq!(
+                out["result"]["isError"], true,
+                "{tool} must reject symlink target: {out:?}"
+            );
+            let code = out["result"]["structuredContent"]["code"]
+                .as_str()
+                .unwrap_or("");
+            assert!(
+                expected_codes.contains(&code),
+                "{tool} returned unexpected code '{code}': {out:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "TOP_SECRET_VALUE\n"
+        );
+
+        // Positive control: mmmux_fs_grep succeeds on workspace with valid `root` param & ignores symlink
+        let grep_out = execute_local_sandboxed_mcp_tool(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "mmmux_fs_grep",
+                    "arguments": { "root": ws_canon.display().to_string(), "pattern": "dup" }
+                }
+            }),
+            &rt,
+            rx.clone(),
+        )
+        .await;
+        assert!(grep_out["result"]["isError"].is_null());
+        assert_eq!(
+            grep_out["structuredContent"]["matches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let grep_secret_out = execute_local_sandboxed_mcp_tool(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "mmmux_fs_grep",
+                    "arguments": { "root": ws_canon.display().to_string(), "pattern": "TOP_SECRET_VALUE" }
+                }
+            }),
+            &rt,
+            rx.clone(),
+        )
+        .await;
+        assert_eq!(
+            grep_secret_out["structuredContent"]["matches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Positive control: mmmux_fs_read with valid `reads` schema succeeds on notes.txt
+        let read_ok = execute_local_sandboxed_mcp_tool(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "mmmux_fs_read",
+                    "arguments": { "reads": [{ "path": ws_canon.join("notes.txt").display().to_string() }] }
+                }
+            }),
+            &rt,
+            rx.clone(),
+        )
+        .await;
+        assert_eq!(
+            read_ok["structuredContent"]["files"][0]["content"],
+            "dup\ndup"
+        );
+
+        // overwrite=false O_EXCL fails with already_exists on existing file
+        let compiled_excl = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mmmux_fs_write",
+                "arguments": {
+                    "path": ws_canon.join("notes.txt").display().to_string(),
+                    "content": "new",
+                    "overwrite": false
+                }
+            }
+        });
+        let excl_out = execute_local_sandboxed_mcp_tool(compiled_excl, &rt, rx.clone()).await;
+        assert_eq!(excl_out["result"]["isError"], true);
+        assert_eq!(
+            excl_out["result"]["structuredContent"]["code"],
+            "already_exists"
+        );
+
+        // ambiguous multiple matches fail with edit_ambiguous_multiple_matches without modifying file
+        let compiled_edit = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "mmmux_fs_edit",
+                "arguments": {
+                    "path": ws_canon.join("notes.txt").display().to_string(),
+                    "old_string": "dup",
+                    "new_string": "one"
+                }
+            }
+        });
+        let edit_out = execute_local_sandboxed_mcp_tool(compiled_edit, &rt, rx.clone()).await;
+        assert_eq!(edit_out["result"]["isError"], true);
+        assert_eq!(
+            edit_out["result"]["structuredContent"]["code"],
+            "edit_ambiguous_multiple_matches"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws_canon.join("notes.txt")).unwrap(),
+            "dup\ndup\n"
+        );
+
+        // P1.4: mmmux_fs_edit preserves 0o600 and 0o755 permissions on replaced files
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for mode in [0o600u32, 0o755u32] {
+                let p = ws_canon.join(format!("mode_{mode:o}.txt"));
+                std::fs::write(&p, "alpha\nbeta\n").unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+                let ok_edit = execute_local_sandboxed_mcp_tool(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 104,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "mmmux_fs_edit",
+                            "arguments": {
+                                "path": p.display().to_string(),
+                                "old_string": "alpha",
+                                "new_string": "omega"
+                            }
+                        }
+                    }),
+                    &rt,
+                    rx.clone(),
+                )
+                .await;
+                assert!(ok_edit["result"]["isError"].is_null());
+                let after_mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(after_mode, mode, "edit must preserve mode {mode:o}");
+            }
+        }
+
+        // P0.1: replacing authorized workspace root with symlink after pinning CANNOT escape to evil dir
+        #[cfg(unix)]
+        {
+            let ws_old = root.join("ws_moved");
+            let ws_evil = root.join("ws_evil");
+            std::fs::create_dir_all(&ws_evil).unwrap();
+            std::fs::write(ws_evil.join("evil.txt"), "EVIL_DATA\n").unwrap();
+            std::fs::rename(&ws_canon, &ws_old).unwrap();
+            std::os::unix::fs::symlink(&ws_evil, &ws_canon).unwrap();
+
+            let evil_read = execute_local_sandboxed_mcp_tool(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 105,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mmmux_fs_read",
+                        "arguments": { "reads": [{ "path": ws_canon.join("evil.txt").display().to_string() }] }
+                    }
+                }),
+                &rt,
+                rx,
+            )
+            .await;
+            assert_eq!(
+                evil_read["result"]["isError"], true,
+                "swapped workspace symlink must never read ws_evil/evil.txt: {evil_read:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p6_w2_exec_authorization_sandbox_env_clear_and_guards() {
+        let root = std::env::temp_dir().join(format!("p6w2_exec_{}", std::process::id()));
+        let ws = root.join("ws");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_canon = std::fs::canonicalize(&ws).unwrap();
+
+        let rt = Arc::new(HostV2Runtime::new(
+            crate::pool_slot::CrossDevicePoolSlot::default(),
+            Some("dev_p6w2_exec".to_owned()),
+        ));
+        rt.guard.authorize_workspace(&ws_canon).unwrap();
+        *rt.entitlement.write().unwrap() = EntitlementTicket {
+            v: 1,
+            kid: "ed25519:prod_kid_2026_01".to_owned(),
+            jti: "ent_p6w2".to_owned(),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: "ten_p6w2".to_owned(),
+            tier: PlanTier::Pro,
+            max_devices: 2,
+            device_rank: 1,
+            capabilities: EntitlementTicket::pro_capabilities(),
+            iat: unix_now().saturating_sub(60),
+            exp: unix_now().saturating_add(3600),
+            offline_grace_until: unix_now().saturating_add(86400),
+        };
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+
+        // 1. mmmux_exec_start without Gate 4/5 ExecAuthorizationProof MUST fail closed
+        let unauth = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "mmmux_exec_start",
+                "arguments": {"command": "echo nope", "root": ws_canon.display().to_string()}
+            }
+        });
+        let unauth_out = execute_local_sandboxed_mcp_tool(unauth, &rt, rx.clone()).await;
+        assert_eq!(unauth_out["result"]["isError"], true);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            unauth_out["result"]["structuredContent"]["code"],
+            "exec_approval_required"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            unauth_out["result"]["structuredContent"]["code"],
+            "exec_isolation_unavailable"
+        );
+
+        // 2. Mint ExecAuthorizationProof via Gate 4 rule & verify env_clear + sandbox-exec
+        rt.guard
+            .automation_rules
+            .lock()
+            .unwrap()
+            .push(mmmux_core::guard::ScopedAutomationRule {
+                rule_id: "rule_p6w2_exec".to_owned(),
+                path_prefix: ws_canon.clone(),
+                allowed_tools: vec!["mmmux_exec_start".to_owned()],
+                command_prefixes: vec![
+                    "echo".to_owned(),
+                    "printenv".to_owned(),
+                    "touch".to_owned(),
+                    "cat".to_owned(),
+                    "sh".to_owned(),
+                ],
+                expires_at_unix: unix_now() + 3600,
+                remaining_uses: 10,
+            });
+        let auth_req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "mmmux_exec_start",
+                "arguments": {"command": "echo hello_p6w2", "root": ws_canon.display().to_string()}
+            }
+        });
+        let (blocked, proof) = rt
+            .guard_mcp_tool_call_with_hold_hook_and_exec_proof(
+                &auth_req,
+                Some(ToolProfile::Pro18),
+                "claude-web",
+                "dev_p6w2_exec",
+                None,
+                Duration::from_millis(50),
+                |_, _| {},
+            )
+            .await;
+        assert!(blocked.is_none(), "expected Gate 4 to allow: {blocked:?}");
+        assert!(proof.is_some());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let non_macos_out = execute_local_sandboxed_mcp_tool_with_proof(
+                auth_req,
+                &rt,
+                proof.clone(),
+                rx.clone(),
+            )
+            .await;
+            assert_eq!(
+                non_macos_out["result"]["structuredContent"]["code"],
+                "exec_isolation_unavailable"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let echo_out = execute_local_sandboxed_mcp_tool_with_proof(
+                auth_req,
+                &rt,
+                proof.clone(),
+                rx.clone(),
+            )
+            .await;
+            assert_eq!(
+                echo_out["structuredContent"]["status"], "completed",
+                "unexpected echo_out: {echo_out:?}"
+            );
+            assert!(
+                echo_out["structuredContent"]["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("hello_p6w2")
+            );
+
+            // Verify env_clear() strips parent environment variables
+            let env_req = json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "mmmux_exec_start",
+                    "arguments": {"command": "printenv", "root": ws_canon.display().to_string()}
+                }
+            });
+            let (_b2, env_proof) = rt
+                .guard_mcp_tool_call_with_hold_hook_and_exec_proof(
+                    &env_req,
+                    Some(ToolProfile::Pro18),
+                    "claude-web",
+                    "dev_p6w2_exec",
+                    None,
+                    Duration::from_millis(50),
+                    |_, _| {},
+                )
+                .await;
+            let env_out =
+                execute_local_sandboxed_mcp_tool_with_proof(env_req, &rt, env_proof, rx.clone())
+                    .await;
+            let env_stdout = env_out["structuredContent"]["output"]
+                .as_str()
+                .unwrap_or("");
+            assert!(!env_stdout.contains("SSH_AUTH_SOCK"));
+            assert!(!env_stdout.contains("HOME=/Users"));
+
+            // On macOS, /usr/bin/sandbox-exec blocks writing outside workspace AND blocks reading .env
+            let outside_blocked = root.join("outside_sandbox_blocked.txt");
+            let touch_req = json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "mmmux_exec_start",
+                    "arguments": {
+                        "command": format!("touch {}", outside_blocked.display()),
+                        "root": ws_canon.display().to_string()
+                    }
+                }
+            });
+            let (_b3, touch_proof) = rt
+                .guard_mcp_tool_call_with_hold_hook_and_exec_proof(
+                    &touch_req,
+                    Some(ToolProfile::Pro18),
+                    "claude-web",
+                    "dev_p6w2_exec",
+                    None,
+                    Duration::from_millis(50),
+                    |_, _| {},
+                )
+                .await;
+            let _touch_out = execute_local_sandboxed_mcp_tool_with_proof(
+                touch_req,
+                &rt,
+                touch_proof,
+                rx.clone(),
+            )
+            .await;
+            assert!(
+                !outside_blocked.exists(),
+                "macOS sandbox-exec must prevent writes outside workspace"
+            );
+
+            // SBPL regex denies reading .env inside authorized workspace
+            std::fs::write(ws_canon.join(".env"), "API_KEY=super_secret_p8\n").unwrap();
+            let dotenv_req = json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "mmmux_exec_start",
+                    "arguments": {
+                        "command": "cat .env",
+                        "root": ws_canon.display().to_string()
+                    }
+                }
+            });
+            let (_b4, dotenv_proof) = rt
+                .guard_mcp_tool_call_with_hold_hook_and_exec_proof(
+                    &dotenv_req,
+                    Some(ToolProfile::Pro18),
+                    "claude-web",
+                    "dev_p6w2_exec",
+                    None,
+                    Duration::from_millis(50),
+                    |_, _| {},
+                )
+                .await;
+            let dotenv_out = execute_local_sandboxed_mcp_tool_with_proof(
+                dotenv_req,
+                &rt,
+                dotenv_proof,
+                rx.clone(),
+            )
+            .await;
+            assert_ne!(dotenv_out["structuredContent"]["exit_code"], 0);
+            assert!(
+                !dotenv_out["structuredContent"]["output"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("super_secret_p8")
+            );
+
+            // P1.5: grandchild holding stdout pipe open while leader exits drains within ~250ms
+            let pipe_started = std::time::Instant::now();
+            let pipe_req = json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {
+                    "name": "mmmux_exec_start",
+                    "arguments": {
+                        "command": "sh -c '(sleep 5) & echo leader_done'",
+                        "root": ws_canon.display().to_string()
+                    }
+                }
+            });
+            let (_b5, pipe_proof) = rt
+                .guard_mcp_tool_call_with_hold_hook_and_exec_proof(
+                    &pipe_req,
+                    Some(ToolProfile::Pro18),
+                    "claude-web",
+                    "dev_p6w2_exec",
+                    None,
+                    Duration::from_millis(50),
+                    |_, _| {},
+                )
+                .await;
+            let pipe_out =
+                execute_local_sandboxed_mcp_tool_with_proof(pipe_req, &rt, pipe_proof, rx.clone())
+                    .await;
+            assert_eq!(pipe_out["structuredContent"]["status"], "completed");
+            assert!(
+                pipe_started.elapsed() < Duration::from_secs(2),
+                "non-blocking pipe drain must not block waiting on grandchild"
+            );
+
+            // P0.2: workspace root replaced with symlink before spawn -> workspace_root_replaced
+            let ws_moved = root.join("ws_moved_exec");
+            let ws_evil = root.join("ws_evil_exec");
+            std::fs::create_dir_all(&ws_evil).unwrap();
+            std::fs::rename(&ws_canon, &ws_moved).unwrap();
+            std::os::unix::fs::symlink(&ws_evil, &ws_canon).unwrap();
+            let swapped_out = execute_local_sandboxed_mcp_tool_with_proof(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 16,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mmmux_exec_start",
+                        "arguments": {"command": "echo hello_p6w2", "root": ws_canon.display().to_string()}
+                    }
+                }),
+                &rt,
+                proof,
+                rx,
+            )
+            .await;
+            assert_eq!(
+                swapped_out["result"]["structuredContent"]["code"],
+                "workspace_root_replaced"
+            );
+        }
+
+        // 3. WSS URL check & key file permissions
+        assert!(validate_managed_cloud_ws_url("wss://relay.example.com/v2/ws").is_ok());
+        assert!(validate_managed_cloud_ws_url("ws://relay.example.com/v2/ws").is_err());
+        assert!(validate_managed_cloud_ws_url("ws://127.0.0.1:8080/v2/ws").is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_path = root.join("dev.key");
+            std::fs::write(&key_path, URL_SAFE_NO_PAD.encode([0u8; 32])).unwrap();
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_device_signing_key_file(&key_path).is_err());
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(load_device_signing_key_file(&key_path).is_ok());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p10_w1_host_closure_eager_pin_revoke_sbpl_isolation_and_caller_principal() {
+        use tokio_tungstenite::accept_async;
+
+        // 1. `mm mcp` / `mmmux mcp` / `mm mcp-stdio` route cleanly to standard stdio MCP.
+        for bin in ["mm", "mmmux"] {
+            let disp = resolve_binary_dispatch(Some(OsStr::new(bin)), &["mcp".to_owned()]);
+            assert_eq!(
+                disp.dispatch,
+                BinaryDispatch::Public(vec!["mcp".to_owned()])
+            );
+        }
+
+        // 2. `宿 1`: run_serve_command rejects symlink workspace BEFORE binding mmmuxd.sock.
+        #[cfg(unix)]
+        {
+            let root = std::env::temp_dir().join(format!("p10_srv_sym_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let real_dir = root.join("real");
+            let sym_dir = root.join("sym");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            let err = run_serve_command(
+                ServeCliArgs {
+                    socket_dir: root.join("sock"),
+                    ws_url: None,
+                    device_id: "dev_sym".to_owned(),
+                    tenant_id: "ten_sym".to_owned(),
+                    device_key_file: None,
+                    hub_pubkey_b64: None,
+                    hub_kid: "k".to_owned(),
+                    workspaces: vec![sym_dir],
+                    p2p_bind: None,
+                    os_arch: "macos-aarch64".to_owned(),
+                },
+                stop_rx,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("symlink"),
+                "expected symlink error, got: {err}"
+            );
+            assert!(!root.join("sock").join(BRAND_IPC_SOCKET_NAME).exists());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // 3. `宿 1` + `宿 2` (macOS): Workspace A command reads A, gets EPERM reading/listing
+        //    sibling Workspace B, gets EPERM on .ENV/id_ed25519/*.keychain-db/mmmuxd.sock,
+        //    runs `git config --list`, and `revoke_workspace` denies subsequent operations.
+        #[cfg(target_os = "macos")]
+        {
+            let root = std::env::temp_dir().join(format!("p10_sbpl_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let ws_a = root.join("ws_a");
+            let ws_b = root.join("ws_b");
+            std::fs::create_dir_all(&ws_a).unwrap();
+            std::fs::create_dir_all(&ws_b).unwrap();
+            let ws_a_canon = std::fs::canonicalize(&ws_a).unwrap();
+            let ws_b_canon = std::fs::canonicalize(&ws_b).unwrap();
+            std::fs::write(ws_a_canon.join("ok.txt"), "WS_A_CONTENT\n").unwrap();
+            std::fs::write(ws_a_canon.join(".ENV"), "SECRET_UPPER_ENV\n").unwrap();
+            std::fs::write(ws_a_canon.join("id_ed25519"), "SECRET_SSH_KEY\n").unwrap();
+            std::fs::write(ws_a_canon.join("login.keychain-db"), "SECRET_KC\n").unwrap();
+            std::fs::write(ws_a_canon.join("mmmuxd.sock"), "SECRET_SOCK\n").unwrap();
+            std::fs::write(ws_b_canon.join("sibling.txt"), "WS_B_SECRET\n").unwrap();
+
+            let rt = Arc::new(HostV2Runtime::new(
+                crate::pool_slot::CrossDevicePoolSlot::default(),
+                Some("dev_p10_sbpl".to_owned()),
+            ));
+            rt.authorize_workspace(&ws_a_canon).unwrap();
+            rt.guard.automation_rules.lock().unwrap().push(
+                mmmux_core::guard::ScopedAutomationRule {
+                    rule_id: "rule_p10_sbpl".to_owned(),
+                    path_prefix: ws_a_canon.clone(),
+                    allowed_tools: vec!["mmmux_exec_start".to_owned()],
+                    command_prefixes: vec!["cat".to_owned(), "ls".to_owned(), "git".to_owned()],
+                    expires_at_unix: unix_now() + 3600,
+                    remaining_uses: 20,
+                },
+            );
+            let (_tx, rx) = watch::channel(false);
+
+            let run_in_a = |id: u64, cmd: String| {
+                let rt_c = Arc::clone(&rt);
+                let ws_str = ws_a_canon.display().to_string();
+                let rx_c = rx.clone();
+                async move {
+                    let req = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "mmmux_exec_start",
+                            "arguments": { "command": cmd, "root": ws_str }
+                        }
+                    });
+                    let (blocked, proof) = rt_c
+                        .guard_mcp_tool_call_with_ingress_and_hold_hook_and_exec_proof(
+                            &IngressAuthority::LocalLoopbackOrIpc,
+                            &req,
+                            Some(ToolProfile::Pro18),
+                            "local_user",
+                            "dev_p10_sbpl",
+                            None,
+                            Duration::from_millis(50),
+                            |_, _| {},
+                        )
+                        .await;
+                    assert!(
+                        blocked.is_none(),
+                        "standalone local exec must be free: {blocked:?}"
+                    );
+                    execute_local_sandboxed_mcp_tool_with_proof(req, &rt_c, proof, rx_c).await
+                }
+            };
+
+            let ok_a = run_in_a(1, format!("cat {}", ws_a_canon.join("ok.txt").display())).await;
+            assert_eq!(ok_a["structuredContent"]["exit_code"], 0);
+            assert!(
+                ok_a["structuredContent"]["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("WS_A_CONTENT")
+            );
+
+            let sibling_cat = run_in_a(
+                2,
+                format!("cat {}", ws_b_canon.join("sibling.txt").display()),
+            )
+            .await;
+            assert_ne!(sibling_cat["structuredContent"]["exit_code"], 0);
+            assert!(
+                !sibling_cat["structuredContent"]["output"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("WS_B_SECRET")
+            );
+
+            let sibling_ls = run_in_a(3, format!("ls {}", ws_b_canon.display())).await;
+            assert_ne!(sibling_ls["structuredContent"]["exit_code"], 0);
+
+            for (idx, sens_name) in [".ENV", "id_ed25519", "login.keychain-db", "mmmuxd.sock"]
+                .into_iter()
+                .enumerate()
+            {
+                let res = run_in_a(
+                    10 + idx as u64,
+                    format!("cat {}", ws_a_canon.join(sens_name).display()),
+                )
+                .await;
+                assert_ne!(
+                    res["structuredContent"]["exit_code"], 0,
+                    "{sens_name} must be denied in sandbox"
+                );
+            }
+
+            let git_cfg = run_in_a(20, "git config --list".to_owned()).await;
+            assert_eq!(git_cfg["structuredContent"]["exit_code"], 0);
+
+            // Revoke workspace A -> subsequent read is denied
+            assert!(rt.revoke_workspace(&ws_a_canon).unwrap());
+            let after_revoke = execute_local_sandboxed_mcp_tool(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mmmux_fs_read",
+                        "arguments": { "reads": [{ "path": ws_a_canon.join("ok.txt").display().to_string() }] }
+                    }
+                }),
+                &rt,
+                rx,
+            )
+            .await;
+            assert_eq!(after_revoke["result"]["isError"], true);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // 4. `宿 7`: WSS tool_call_v2 without caller_principal fails closed with missing_caller_principal.
+        let dev_sk = generate_ephemeral_signing_key().unwrap();
+        let hub_sk = SigningKey::from_bytes(&[77u8; 32]);
+        let mut kr = EntitlementKeyring::default();
+        kr.insert("ed25519:prod_kid_2026_01", hub_sk.verifying_key())
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let free_ticket = EntitlementTicket {
+            v: 1,
+            kid: "ed25519:prod_kid_2026_01".to_owned(),
+            jti: "ent_p10_missing_caller".to_owned(),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: "ten_p10".to_owned(),
+            tier: PlanTier::FreeStarter,
+            max_devices: 1,
+            device_rank: 1,
+            capabilities: EntitlementTicket::free_starter_capabilities(),
+            iat: unix_now(),
+            exp: unix_now() + 3600,
+            offline_grace_until: unix_now() + 86400,
+        };
+        let env = mmmux_proto::entitlement::sign_ticket(&free_ticket, &hub_sk).unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            tx.send(Message::Text(
+                json!({"kind": "auth_challenge_v2", "nonce_b64": URL_SAFE_NO_PAD.encode([9u8; 32])})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = rx.next().await.unwrap().unwrap();
+            tx.send(Message::Text(
+                json!({"kind": "hello_ack_v2", "conn_epoch": 1, "entitlement_envelope": env})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            tx.send(Message::Text(
+                json!({
+                    "kind": "tool_call_v2",
+                    "request_id": "req_no_caller",
+                    "tool_name": "list_computers",
+                    "args": {}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let reply_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let reply: Value = serde_json::from_str(&reply_raw).unwrap();
+            assert_eq!(
+                reply["result"]["structuredContent"]["code"],
+                "missing_caller_principal"
+            );
+            let _ = tx.send(Message::Close(None)).await;
+        });
+        let rt_ws = Arc::new(HostV2Runtime::new(
+            crate::pool_slot::CrossDevicePoolSlot::default(),
+            Some("dev_p10_ws".to_owned()),
+        ));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let cfg = ManagedCloudV2ClientConfig::new(
+            format!("ws://{addr}/v2/ws"),
+            "dev_p10_ws".to_owned(),
+            "ten_p10".to_owned(),
+            dev_sk,
+            kr,
+            "macos-aarch64".to_owned(),
+        );
+        let client_fut =
+            run_managed_cloud_v2_session(
+                &cfg,
+                rt_ws,
+                stop_rx,
+                |_| async move { json!({"ok": true}) },
+            );
+        tokio::select! {
+            res = client_fut => res.unwrap(),
+            _ = srv => { let _ = stop_tx.send(true); }
+        }
+    }
+
+    #[tokio::test]
+    async fn p11_w1_mm_attach_cli_ipc_and_non_blocking_ws_pty_attach_v2() {
+        use tokio_tungstenite::accept_async;
+
+        // 1. `mm attach` routes to PublicV2Command::Attach without hijacking legacy `hm attach`.
+        let mm_disp = resolve_binary_dispatch(
+            Some(OsStr::new("mm")),
+            &[
+                "attach".to_owned(),
+                "term_1".to_owned(),
+                "--read-only".to_owned(),
+                "--socket".to_owned(),
+                "/tmp/test_mm.sock".to_owned(),
+            ],
+        );
+        assert!(matches!(mm_disp.dispatch, BinaryDispatch::Public(_)));
+        let parsed = parse_public_v2_cli(
+            Some(OsStr::new("mm")),
+            &[
+                "attach".to_owned(),
+                "term_1".to_owned(),
+                "--read-only".to_owned(),
+                "--cols".to_owned(),
+                "100".to_owned(),
+                "--rows".to_owned(),
+                "30".to_owned(),
+                "--socket".to_owned(),
+                "/tmp/test_mm.sock".to_owned(),
+            ],
+        )
+        .unwrap()
+        .expect("mm attach parsed");
+        assert!(matches!(
+            parsed,
+            PublicV2Command::Attach(AttachCliArgs {
+                ref target,
+                read_only: true,
+                cols: Some(100),
+                rows: Some(30),
+                ..
+            }) if target == "term_1"
+        ));
+
+        let on_disp = resolve_binary_dispatch(
+            Some(OsStr::new("mm")),
+            &[
+                "--on".to_owned(),
+                "studio".to_owned(),
+                "attach".to_owned(),
+                "pane1".to_owned(),
+            ],
+        );
+        assert!(matches!(on_disp.dispatch, BinaryDispatch::Public(_)));
+
+        // 2. End-to-end `mm attach` consumer over Unix `mmmuxd.sock` IPC with Tier-3 approval,
+        //    output credit return, input write, and Ctrl-\ (0x1c) non-destructive detach.
+        #[cfg(unix)]
+        {
+            let root = std::env::temp_dir().join(format!("p11_ipc_att_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let sock_path = root.join("mmmuxd.sock");
+
+            let rt = Arc::new(HostV2Runtime::new(
+                crate::pool_slot::CrossDevicePoolSlot::default(),
+                Some("dev_p11_ipc".to_owned()),
+            ));
+            let sess = rt.pty_backend.register_session("term_ipc");
+            let server = IpcServer::bind_unix(&sock_path, Arc::clone(&rt.ipc_state))
+                .await
+                .unwrap();
+            let ipc_handle = server.spawn();
+
+            let stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+            let (mut in_writer, in_reader) = tokio::io::duplex(4096);
+            let (out_writer, mut out_reader) = tokio::io::duplex(4096);
+
+            let args = AttachCliArgs {
+                target: "term_ipc".to_owned(),
+                device_id: "dev_p11_ipc".to_owned(),
+                read_only: false,
+                socket: sock_path.clone(),
+                ws_url: None,
+                cols: Some(90),
+                rows: Some(28),
+            };
+            let cli_task = tokio::spawn(async move {
+                run_v2_attach_over_stream(stream, in_reader, out_writer, &args, 80, 24, None).await
+            });
+
+            // Wait for Tier-3 pending approval on the daemon, then approve via IpcClient.
+            let mut admin = IpcClient::connect_unix(&sock_path).await.unwrap();
+            let approval_id = loop {
+                let pending = admin.guard_list_pending(Some(unix_now())).await.unwrap();
+                if let Some(id) = pending["pending"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|item| item["approval_id"].as_str())
+                {
+                    break id.to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            admin
+                .guard_submit_decision(&approval_id, ApprovalDecision::AllowOnce, None, None)
+                .await
+                .unwrap();
+
+            // Push output from terminal and verify client receives it.
+            sess.push_output(b"PROMPT> ");
+            let mut got_out = vec![0u8; 8];
+            tokio::io::AsyncReadExt::read_exact(&mut out_reader, &mut got_out)
+                .await
+                .unwrap();
+            assert_eq!(&got_out, b"PROMPT> ");
+
+            // Write input followed by Ctrl-\ (0x1c) detach.
+            use tokio::io::AsyncWriteExt as _;
+            in_writer.write_all(b"pwd\n").await.unwrap();
+            in_writer
+                .write_all(&[crate::raw_tty::DETACH_KEY])
+                .await
+                .unwrap();
+            in_writer.flush().await.unwrap();
+
+            cli_task.await.unwrap().unwrap();
+            assert_eq!(sess.take_written_input(), b"pwd\n");
+            assert!(sess.is_alive());
+            assert!(!rt.pty_attach.has_writer_lease("term_ipc"));
+            ipc_handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // 3. Managed Cloud WSS `PtyAttachV2` does not block `tool_call_v2` during approval hold,
+        //    and `EntitlementPushV2` downgrade immediately evicts the active stream.
+        let dev_sk = generate_ephemeral_signing_key().unwrap();
+        let hub_sk = SigningKey::from_bytes(&[88u8; 32]);
+        let mut kr = EntitlementKeyring::default();
+        kr.insert("ed25519:prod_kid_2026_01", hub_sk.verifying_key())
+            .unwrap();
+
+        let pro_ticket = EntitlementTicket {
+            v: 1,
+            kid: "ed25519:prod_kid_2026_01".to_owned(),
+            jti: "ent_p11_pro".to_owned(),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: "ten_p11_ws".to_owned(),
+            tier: PlanTier::Pro,
+            max_devices: 5,
+            device_rank: 1,
+            capabilities: EntitlementTicket::pro_capabilities(),
+            iat: unix_now(),
+            exp: unix_now() + 3600,
+            offline_grace_until: unix_now() + 86400,
+        };
+        let free_ticket = EntitlementTicket {
+            jti: "ent_p11_free".to_owned(),
+            tier: PlanTier::FreeStarter,
+            max_devices: 1,
+            capabilities: EntitlementTicket::free_starter_capabilities(),
+            ..pro_ticket.clone()
+        };
+        let pro_env = mmmux_proto::entitlement::sign_ticket(&pro_ticket, &hub_sk).unwrap();
+        let free_env = mmmux_proto::entitlement::sign_ticket(&free_ticket, &hub_sk).unwrap();
+
+        let rt_ws = Arc::new(HostV2Runtime::new(
+            crate::pool_slot::CrossDevicePoolSlot::default(),
+            Some("dev_p11_ws".to_owned()),
+        ));
+        let _ws_sess = rt_ws.pty_backend.register_session("term_ws");
+        let rt_ws_srv = Arc::clone(&rt_ws);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            tx.send(Message::Text(
+                json!({"kind": "auth_challenge_v2", "nonce_b64": URL_SAFE_NO_PAD.encode([5u8; 32])})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = rx.next().await.unwrap().unwrap();
+            tx.send(Message::Text(
+                json!({"kind": "hello_ack_v2", "conn_epoch": 1, "entitlement_envelope": pro_env})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Send PtyAttachV2::Open (enters PendingApproval hold), then immediately send list_computers!
+            let open_msg = encode_frame(
+                &ControlFrameV2::PtyAttachV2(PtyAttachFrameV2::Open {
+                    protocol_version: PROTOCOL_VERSION_V2,
+                    attach_id: "att_ws_1".to_owned(),
+                    request_id: "req_ws_att_1".to_owned(),
+                    device_id: "dev_p11_ws".to_owned(),
+                    terminal_id: "term_ws".to_owned(),
+                    rw_mode: PtyAttachMode::ReadWrite,
+                    cols: 80,
+                    rows: 24,
+                    output_window_bytes: PTY_OUTPUT_DEFAULT_WINDOW_BYTES,
+                    input_window_bytes: PTY_INPUT_WINDOW_BYTES,
+                    caller_principal: "user:alice".to_owned(),
+                }),
+                ConnectMode::ManagedCloud,
+            )
+            .unwrap();
+            tx.send(Message::Text(open_msg.into())).await.unwrap();
+            tx.send(Message::Text(
+                json!({
+                    "kind": "tool_call_v2",
+                    "request_id": "req_nonblock_tool",
+                    "caller_principal": "user:alice",
+                    "tool_name": "list_computers",
+                    "args": {}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let mut saw_hold = None;
+            let mut saw_tool_result = false;
+            while saw_hold.is_none() || !saw_tool_result {
+                let raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                match v.get("kind").and_then(Value::as_str) {
+                    Some("approval_hold_v2") => {
+                        saw_hold = v
+                            .get("approval_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                    }
+                    Some("tool_result_v2") if v["request_id"] == "req_nonblock_tool" => {
+                        saw_tool_result = true;
+                    }
+                    _ => {}
+                }
+            }
+            let apr_id = saw_hold.unwrap();
+            rt_ws_srv
+                .guard
+                .tier3
+                .submit_decision(&apr_id, ApprovalDecision::AllowOnce, unix_now())
+                .unwrap();
+
+            // Wait for Opened.
+            let opened_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(matches!(
+                decode_frame(&opened_raw, ConnectMode::ManagedCloud).unwrap(),
+                ControlFrameV2::PtyAttachV2(PtyAttachFrameV2::Opened { .. })
+            ));
+
+            // Push EntitlementPushV2 FreeStarter downgrade -> immediate eviction with tier_downgraded.
+            let push = encode_frame(
+                &ControlFrameV2::EntitlementPushV2(mmmux_proto::frames::EntitlementPushV2 {
+                    protocol_version: PROTOCOL_VERSION_V2,
+                    tenant_id: "ten_p11_ws".to_owned(),
+                    entitlement_envelope: free_env,
+                    issued_at_unix: unix_now(),
+                }),
+                ConnectMode::ManagedCloud,
+            )
+            .unwrap();
+            tx.send(Message::Text(push.into())).await.unwrap();
+
+            let closed_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            match decode_frame(&closed_raw, ConnectMode::ManagedCloud).unwrap() {
+                ControlFrameV2::PtyAttachV2(PtyAttachFrameV2::Closed { code, .. }) => {
+                    assert_eq!(code, "tier_downgraded");
+                }
+                other => panic!("expected Closed(tier_downgraded), got {other:?}"),
+            }
+            let _ = tx.send(Message::Close(None)).await;
+        });
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let cfg = ManagedCloudV2ClientConfig::new(
+            format!("ws://{addr}/v2/ws"),
+            "dev_p11_ws".to_owned(),
+            "ten_p11_ws".to_owned(),
+            dev_sk,
+            kr,
+            "macos-aarch64".to_owned(),
+        );
+        let client_fut =
+            run_managed_cloud_v2_session(
+                &cfg,
+                rt_ws,
+                stop_rx,
+                |_| async move { json!({"ok": true}) },
+            );
+        tokio::select! {
+            res = client_fut => res.unwrap(),
+            _ = srv => { let _ = stop_tx.send(true); }
+        }
+    }
+}

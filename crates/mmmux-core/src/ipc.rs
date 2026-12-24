@@ -1,0 +1,1809 @@
+//! Local Daemon JSON-RPC 2.0 IPC Bus (`~/.config/mmmux/mmmuxd.sock` + strict
+//! no-`Origin` loopback TCP fallback).
+
+use crate::brand::{BRAND_CONFIG_DIR_NAME, BRAND_DAEMON, BRAND_IPC_SOCKET_NAME};
+use crate::direct_pool_port::{
+    CrossDeviceDispatchRequest, CrossDeviceOutcome, DirectRoute, OwnedInFlightDedupeGuard,
+    ResidentDirectPoolPort, SharedDedupeKey, SharedDedupeLookup, SharedMutationDedupeRegistry,
+    canonicalize_dispatch_safety, dispatch_request_digest_b64, dispatch_with_authority,
+};
+use crate::event_ledger::SqliteEventLedger;
+use crate::guard::{ApprovalDecision, LocalGuardPipeline};
+use crate::p2p_mesh::P2pMeshState;
+use crate::pty_attach_host::PtyAttachHostManager;
+use mmmux_proto::authz::IngressAuthority;
+use mmmux_proto::entitlement::EntitlementTicket;
+use mmmux_proto::frames::{
+    ConnectMode, ControlFrameV2, MAX_FRAME_BYTES, PROTOCOL_VERSION_V2, decode_frame, encode_frame,
+};
+use mmmux_proto::orchestration::{TaskStatusEvent, WakeEvent};
+use mmmux_proto::pty_attach::PtyAttachFrameV2;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, VecDeque};
+use std::fs;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+/// Maximum single newline-delimited JSON-RPC frame size (`1 MiB`).
+pub const MAX_IPC_LINE_BYTES: usize = MAX_FRAME_BYTES;
+
+pub const ERR_PARSE: i32 = -32700;
+pub const ERR_INVALID_REQUEST: i32 = -32600;
+pub const ERR_METHOD_NOT_FOUND: i32 = -32601;
+pub const ERR_INVALID_PARAMS: i32 = -32602;
+pub const ERR_INTERNAL: i32 = -32603;
+pub const ERR_ORIGIN_FORBIDDEN: i32 = -32003;
+pub const ERR_KILL_SWITCH_ENGAGED: i32 = -32010;
+pub const ERR_REVOCATION_INCOMPLETE: i32 = -32011;
+
+/// Compute `~/.config/mmmux/mmmuxd.sock` from the user's home directory.
+pub fn default_ipc_socket_path(home: &Path) -> PathBuf {
+    home.join(".config")
+        .join(BRAND_CONFIG_DIR_NAME)
+        .join(BRAND_IPC_SOCKET_NAME)
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Authenticated peer context derived from the local IPC transport.
+#[derive(Debug, Clone)]
+pub struct IpcPeerContext {
+    pub authority: IngressAuthority,
+    pub caller_principal: String,
+    pub tenant_id: String,
+}
+
+impl IpcPeerContext {
+    pub fn local_unix(uid: u32) -> Self {
+        Self {
+            authority: IngressAuthority::LocalLoopbackOrIpc,
+            caller_principal: format!("local_uid:{uid}"),
+            tenant_id: "local".to_owned(),
+        }
+    }
+
+    pub fn local_loopback() -> Self {
+        Self {
+            authority: IngressAuthority::LocalLoopbackOrIpc,
+            caller_principal: "local_loopback".to_owned(),
+            tenant_id: "local".to_owned(),
+        }
+    }
+
+    pub fn local_in_process() -> Self {
+        #[cfg(unix)]
+        let caller_principal = format!("local_uid:{}", unsafe { libc::geteuid() });
+        #[cfg(not(unix))]
+        let caller_principal = "local_user".to_owned();
+        Self {
+            authority: IngressAuthority::LocalLoopbackOrIpc,
+            caller_principal,
+            tenant_id: "local".to_owned(),
+        }
+    }
+}
+
+/// JSON-RPC 2.0 request frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: String,
+    #[serde(default)]
+    pub id: Value,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+/// JSON-RPC 2.0 error object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonRpcError {
+    pub code: i32,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl JsonRpcError {
+    pub fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+}
+
+/// JSON-RPC 2.0 response frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: String,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<JsonRpcError>,
+}
+
+impl JsonRpcResponse {
+    pub fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_owned(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(id: Value, error: JsonRpcError) -> Self {
+        Self {
+            jsonrpc: "2.0".to_owned(),
+            id,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Fleet computer status entry surfaced by `computers.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerStatus {
+    pub device_id: String,
+    pub name: String,
+    pub os: String,
+    pub online: bool,
+    pub route: DirectRoute,
+    pub rtt_ms: Option<u32>,
+    pub authorized_folders: Vec<String>,
+}
+
+/// Async callback invoked by `workspaces.revoke` so the host runtime can
+/// drain both filesystem leases and active sandboxed child processes.
+pub type WorkspaceRevocationHandler = Arc<
+    dyn Fn(&Path) -> Pin<Box<dyn Future<Output = Result<Option<PathBuf>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Shared daemon state backing the local `mmmuxd.sock` IPC bus.
+pub struct DaemonIpcState {
+    pub daemon_instance_id: String,
+    pub guard: Arc<LocalGuardPipeline>,
+    pub pool: Arc<dyn ResidentDirectPoolPort + Send + Sync>,
+    pub mutation_dedupe: Arc<SharedMutationDedupeRegistry>,
+    pub entitlement: RwLock<EntitlementTicket>,
+    pub computers: RwLock<Vec<ComputerStatus>>,
+    pub p2p_state: RwLock<(P2pMeshState, Option<f64>)>,
+    pub active_region: RwLock<Option<String>>,
+    pub pty_attach: RwLock<Option<Arc<PtyAttachHostManager>>>,
+    pub workspace_revocation_handler: RwLock<Option<WorkspaceRevocationHandler>>,
+    pub wake_events: RwLock<VecDeque<WakeEvent>>,
+    pub seen_wake_event_ids: RwLock<BTreeSet<String>>,
+    pub seen_wake_event_order: RwLock<VecDeque<String>>,
+    pub acked_wake_event_ids: RwLock<BTreeSet<String>>,
+    pub task_events: RwLock<VecDeque<TaskStatusEvent>>,
+    pub acked_task_event_ids: RwLock<BTreeSet<String>>,
+    pub event_ledger: std::sync::Mutex<Option<SqliteEventLedger>>,
+    pub event_ledger_path: std::sync::Mutex<Option<std::path::PathBuf>>,
+    pub task_event_notify: tokio::sync::Notify,
+    pub connect_mode: ConnectMode,
+    pub started_at: Instant,
+}
+
+fn generate_daemon_instance_id() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::getrandom(&mut bytes);
+    let mut out = String::with_capacity(6 + 32);
+    out.push_str("dinst_");
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+impl DaemonIpcState {
+    pub fn new(
+        guard: Arc<LocalGuardPipeline>,
+        pool: Arc<dyn ResidentDirectPoolPort + Send + Sync>,
+        entitlement: EntitlementTicket,
+        computers: Vec<ComputerStatus>,
+        connect_mode: ConnectMode,
+    ) -> Self {
+        Self::with_shared_dedupe(
+            guard,
+            pool,
+            Arc::new(SharedMutationDedupeRegistry::default()),
+            entitlement,
+            computers,
+            connect_mode,
+        )
+    }
+
+    pub fn with_shared_dedupe(
+        guard: Arc<LocalGuardPipeline>,
+        pool: Arc<dyn ResidentDirectPoolPort + Send + Sync>,
+        mutation_dedupe: Arc<SharedMutationDedupeRegistry>,
+        entitlement: EntitlementTicket,
+        computers: Vec<ComputerStatus>,
+        connect_mode: ConnectMode,
+    ) -> Self {
+        Self {
+            daemon_instance_id: generate_daemon_instance_id(),
+            guard,
+            pool,
+            mutation_dedupe,
+            entitlement: RwLock::new(entitlement),
+            computers: RwLock::new(computers),
+            p2p_state: RwLock::new((P2pMeshState::RelayWssActive, None)),
+            active_region: RwLock::new(None),
+            pty_attach: RwLock::new(None),
+            workspace_revocation_handler: RwLock::new(None),
+            wake_events: RwLock::new(VecDeque::new()),
+            seen_wake_event_ids: RwLock::new(BTreeSet::new()),
+            seen_wake_event_order: RwLock::new(VecDeque::new()),
+            acked_wake_event_ids: RwLock::new(BTreeSet::new()),
+            task_events: RwLock::new(VecDeque::new()),
+            acked_task_event_ids: RwLock::new(BTreeSet::new()),
+            event_ledger: std::sync::Mutex::new(None),
+            event_ledger_path: std::sync::Mutex::new(None),
+            task_event_notify: tokio::sync::Notify::new(),
+            connect_mode,
+            started_at: Instant::now(),
+        }
+    }
+
+    pub fn set_workspace_revocation_handler(&self, handler: Option<WorkspaceRevocationHandler>) {
+        if let Ok(mut g) = self.workspace_revocation_handler.write() {
+            *g = handler;
+        }
+    }
+
+    pub fn set_pty_attach(&self, mgr: Option<Arc<PtyAttachHostManager>>) {
+        if let Ok(mut g) = self.pty_attach.write() {
+            *g = mgr;
+        }
+    }
+
+    pub fn set_event_ledger_path(&self, path: &Path) -> Result<(), String> {
+        let mut ledger = SqliteEventLedger::open(path)?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if let Err(err) = ledger.run_storage_maintenance(now_ms) {
+            eprintln!("warn: startup event ledger maintenance failed: {err}");
+        }
+        {
+            let mut p = self
+                .event_ledger_path
+                .lock()
+                .map_err(|_| "event_ledger_path lock poisoned".to_owned())?;
+            *p = if path.as_os_str() == ":memory:" {
+                None
+            } else {
+                Some(path.to_path_buf())
+            };
+        }
+        let mut g = self
+            .event_ledger
+            .lock()
+            .map_err(|_| "event_ledger lock poisoned".to_owned())?;
+        *g = Some(ledger);
+        Ok(())
+    }
+
+    pub fn run_event_ledger_maintenance(&self, now_ms: u64) -> Result<bool, String> {
+        let path_opt = self
+            .event_ledger_path
+            .lock()
+            .map_err(|_| "event_ledger_path lock poisoned".to_owned())?
+            .clone();
+        if let Some(path) = path_opt {
+            // Open a separate connection so VACUUM/checkpoint never blocks live IPC callers.
+            let mut ledger = SqliteEventLedger::open(&path)?;
+            return ledger.run_storage_maintenance(now_ms);
+        }
+        let mut g = self
+            .event_ledger
+            .lock()
+            .map_err(|_| "event_ledger lock poisoned".to_owned())?;
+        let Some(ref mut ledger) = *g else {
+            return Ok(false);
+        };
+        ledger.run_storage_maintenance(now_ms)
+    }
+
+    pub fn query_local_task_events(
+        &self,
+        since_seq: u64,
+        include_acked: bool,
+        task_ids: Option<&[String]>,
+        limit: usize,
+    ) -> (u64, bool, Vec<TaskStatusEvent>) {
+        let clamped_limit = limit.clamp(1, 200);
+        let mut events: Vec<TaskStatusEvent> = if let Ok(g) = self.event_ledger.lock()
+            && let Some(ref ledger) = *g
+        {
+            if include_acked {
+                ledger.query_since(since_seq, 500).unwrap_or_default()
+            } else {
+                ledger
+                    .unacked_events(500)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| e.local_seq > since_seq)
+                    .collect()
+            }
+        } else {
+            let acked = self
+                .acked_task_event_ids
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            self.task_events
+                .read()
+                .map(|q| {
+                    q.iter()
+                        .filter(|ev| {
+                            ev.local_seq > since_seq
+                                && (include_acked || !acked.contains(&ev.event_id))
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if let Some(ids) = task_ids
+            && !ids.is_empty()
+        {
+            events.retain(|ev| ids.iter().any(|id| id == &ev.task_id));
+        }
+        let has_more = events.len() > clamped_limit;
+        if has_more {
+            events.truncate(clamped_limit);
+        }
+        let latest_seq = events.last().map(|e| e.local_seq).unwrap_or(since_seq);
+        (latest_seq, has_more, events)
+    }
+
+    pub fn set_p2p_status(&self, state: P2pMeshState, rtt_ms: Option<f64>) {
+        if let Ok(mut g) = self.p2p_state.write() {
+            *g = (state, rtt_ms);
+        }
+    }
+
+    pub fn set_active_region(&self, region: Option<String>) {
+        if let Ok(mut g) = self.active_region.write() {
+            *g = region;
+        }
+    }
+
+    pub fn set_computers(&self, next: Vec<ComputerStatus>) {
+        if let Ok(mut g) = self.computers.write() {
+            *g = next;
+        }
+    }
+
+    /// Dispatch a single JSON-RPC 2.0 request against daemon state using an
+    /// in-process local peer context.
+    pub fn handle_request(&self, req: JsonRpcRequest) -> JsonRpcResponse {
+        self.handle_request_with_context(req, &IpcPeerContext::local_in_process())
+    }
+
+    /// Dispatch a single JSON-RPC 2.0 request against daemon state with an
+    /// explicit transport-authenticated [`IpcPeerContext`], supporting async
+    /// workspace revocation drain.
+    pub async fn handle_request_with_context_async(
+        &self,
+        req: JsonRpcRequest,
+        peer_ctx: &IpcPeerContext,
+    ) -> JsonRpcResponse {
+        let id = req.id.clone();
+        if req.jsonrpc != "2.0" {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_REQUEST, "jsonrpc must be '2.0'"),
+            );
+        }
+        if req.origin.is_some() {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_ORIGIN_FORBIDDEN,
+                    "browser Origin header/field is forbidden on local IPC",
+                ),
+            );
+        }
+        if req.method == "workspaces.revoke" {
+            return self.handle_workspaces_revoke_async(id, req.params).await;
+        }
+        self.handle_request_with_context(req, peer_ctx)
+    }
+
+    /// Dispatch a single JSON-RPC 2.0 request against daemon state with an
+    /// explicit transport-authenticated [`IpcPeerContext`].
+    pub fn handle_request_with_context(
+        &self,
+        req: JsonRpcRequest,
+        peer_ctx: &IpcPeerContext,
+    ) -> JsonRpcResponse {
+        let id = req.id.clone();
+        if req.jsonrpc != "2.0" {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_REQUEST, "jsonrpc must be '2.0'"),
+            );
+        }
+        if req.origin.is_some() {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_ORIGIN_FORBIDDEN,
+                    "browser Origin header/field is forbidden on local IPC",
+                ),
+            );
+        }
+
+        match req.method.as_str() {
+            "daemon.status" => self.handle_daemon_status(id),
+            "computers.list" => self.handle_computers_list(id),
+            "workspaces.add" => self.handle_workspaces_add(id, req.params),
+            "workspaces.revoke" => self.handle_workspaces_revoke(id, req.params),
+            "guard.list_pending" => self.handle_guard_list_pending(id, req.params),
+            "guard.submit_decision" => self.handle_guard_submit_decision(id, req.params),
+            "guard.set_kill_switch" => self.handle_guard_set_kill_switch(id, req.params),
+            "entitlement.status" => self.handle_entitlement_status(id),
+            "pool.dispatch" => self.handle_pool_dispatch(id, req.params, peer_ctx),
+            "wake.publish" => self.handle_wake_publish(id, req.params),
+            "wake.list" => self.handle_wake_list(id),
+            "wake.ack" => self.handle_wake_ack(id, req.params),
+            "events.publish" => self.handle_events_publish(id, req.params),
+            "events.list" => self.handle_events_list(id, req.params),
+            "events.ack" => self.handle_events_ack(id, req.params),
+            other => JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_METHOD_NOT_FOUND, format!("unknown method '{other}'")),
+            ),
+        }
+    }
+
+    fn handle_daemon_status(&self, id: Value) -> JsonRpcResponse {
+        let (p2p_state, p2p_rtt_ms) = self
+            .p2p_state
+            .read()
+            .map(|g| *g)
+            .unwrap_or((P2pMeshState::RelayWssActive, None));
+        let active_region = self.active_region.read().ok().and_then(|g| g.clone());
+        let pending_count = self
+            .guard
+            .tier3
+            .list_pending(current_unix_secs())
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let workspaces_count = self
+            .guard
+            .authorized_workspaces
+            .lock()
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let (kill_switch_engaged, kill_switch_epoch) = self.guard.kill_switch.snapshot();
+
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "daemon_name": BRAND_DAEMON,
+                "daemon_instance_id": self.daemon_instance_id,
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol_version": PROTOCOL_VERSION_V2,
+                "kill_switch_engaged": kill_switch_engaged,
+                "kill_switch_epoch": kill_switch_epoch.to_string(),
+                "connect_mode": self.connect_mode,
+                "active_p2p_state": p2p_state,
+                "p2p_rtt_ms": p2p_rtt_ms,
+                "active_region": active_region,
+                "pending_approvals_count": pending_count,
+                "authorized_workspaces_count": workspaces_count,
+                "uptime_ms": self.started_at.elapsed().as_millis() as u64,
+            }),
+        )
+    }
+
+    fn handle_computers_list(&self, id: Value) -> JsonRpcResponse {
+        let computers = self.computers.read().map(|g| g.clone()).unwrap_or_default();
+        JsonRpcResponse::ok(id, json!({ "computers": computers }))
+    }
+
+    fn handle_workspaces_add(&self, id: Value, params: Value) -> JsonRpcResponse {
+        #[derive(Deserialize)]
+        struct Params {
+            path: String,
+        }
+        let Ok(parsed) = serde_json::from_value::<Params>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "expected { path: string }"),
+            );
+        };
+        let existed = self
+            .guard
+            .authorized_workspaces
+            .lock()
+            .map(|w| w.iter().any(|p| p == Path::new(&parsed.path)))
+            .unwrap_or(false);
+        let canonical = match self.guard.authorize_workspace(Path::new(&parsed.path)) {
+            Ok(p) => p,
+            Err(reason) => {
+                return JsonRpcResponse::err(id, JsonRpcError::new(ERR_INVALID_PARAMS, reason));
+            }
+        };
+        let Ok(workspaces) = self.guard.authorized_workspaces.lock() else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INTERNAL, "poisoned workspaces lock"),
+            );
+        };
+        let list: Vec<String> = workspaces
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "added": !existed,
+                "canonical_path": canonical.to_string_lossy(),
+                "authorized_workspaces": list,
+            }),
+        )
+    }
+
+    async fn handle_workspaces_revoke_async(&self, id: Value, params: Value) -> JsonRpcResponse {
+        #[derive(Deserialize)]
+        struct Params {
+            path: String,
+        }
+        let Ok(parsed) = serde_json::from_value::<Params>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "expected { path: string }"),
+            );
+        };
+        let custom_handler = self
+            .workspace_revocation_handler
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let revoke_res = if let Some(handler) = custom_handler {
+            handler(Path::new(&parsed.path)).await
+        } else {
+            self.guard
+                .begin_revoke_workspace_and_drain(
+                    Path::new(&parsed.path),
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+        };
+        match revoke_res {
+            Ok(removed) => JsonRpcResponse::ok(
+                id,
+                json!({
+                    "revoked": removed.is_some(),
+                    "revoked_path": removed.map(|p| p.to_string_lossy().into_owned()),
+                }),
+            ),
+            Err(reason) => {
+                JsonRpcResponse::err(id, JsonRpcError::new(ERR_REVOCATION_INCOMPLETE, reason))
+            }
+        }
+    }
+
+    fn handle_workspaces_revoke(&self, id: Value, params: Value) -> JsonRpcResponse {
+        #[derive(Deserialize)]
+        struct Params {
+            path: String,
+        }
+        let Ok(parsed) = serde_json::from_value::<Params>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "expected { path: string }"),
+            );
+        };
+        if self
+            .workspace_revocation_handler
+            .read()
+            .ok()
+            .is_some_and(|g| g.is_some())
+        {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_REVOCATION_INCOMPLETE,
+                    "synchronous workspaces.revoke cannot drain active async processes; use async IPC",
+                ),
+            );
+        }
+        match self.guard.revoke_workspace(Path::new(&parsed.path)) {
+            Ok(removed) => JsonRpcResponse::ok(
+                id,
+                json!({
+                    "revoked": removed.is_some(),
+                    "revoked_path": removed.map(|p| p.to_string_lossy().into_owned()),
+                }),
+            ),
+            Err(reason) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, reason)),
+        }
+    }
+
+    fn handle_guard_list_pending(&self, id: Value, params: Value) -> JsonRpcResponse {
+        let now_unix = params
+            .get("now_unix")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(current_unix_secs);
+        match self.guard.tier3.list_pending(now_unix) {
+            Ok(pending) => JsonRpcResponse::ok(id, json!({ "pending": pending })),
+            Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
+        }
+    }
+
+    fn handle_guard_submit_decision(&self, id: Value, params: Value) -> JsonRpcResponse {
+        #[derive(Deserialize)]
+        struct Params {
+            approval_id: String,
+            decision: ApprovalDecision,
+            now_unix: Option<u64>,
+            trust_folder_path: Option<String>,
+        }
+        let Ok(parsed) = serde_json::from_value::<Params>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "expected { approval_id, decision: AllowOnce | TrustFolderSession | Deny }",
+                ),
+            );
+        };
+        let now_unix = parsed.now_unix.unwrap_or_else(current_unix_secs);
+        let trusted_folder = match self.guard.submit_decision_with_trust_folder(
+            &parsed.approval_id,
+            parsed.decision,
+            parsed.trust_folder_path.as_deref(),
+            now_unix,
+        ) {
+            Ok(folder) => folder.map(|p| p.to_string_lossy().into_owned()),
+            Err(err) => {
+                return JsonRpcResponse::err(id, JsonRpcError::new(ERR_INVALID_PARAMS, err));
+            }
+        };
+
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "approval_id": parsed.approval_id,
+                "decision": parsed.decision,
+                "accepted": true,
+                "trusted_folder": trusted_folder,
+            }),
+        )
+    }
+
+    fn handle_guard_set_kill_switch(&self, id: Value, params: Value) -> JsonRpcResponse {
+        #[derive(Deserialize)]
+        struct Params {
+            engaged: bool,
+            #[serde(default)]
+            mutation_id: Option<String>,
+        }
+        let Ok(parsed) = serde_json::from_value::<Params>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "expected { engaged: bool }"),
+            );
+        };
+        let (engaged, epoch) = self.guard.kill_switch.set(parsed.engaged);
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "engaged": engaged,
+                "kill_switch_engaged": engaged,
+                "daemon_instance_id": self.daemon_instance_id,
+                "kill_switch_epoch": epoch.to_string(),
+                "mutation_id": parsed.mutation_id,
+            }),
+        )
+    }
+
+    fn handle_entitlement_status(&self, id: Value) -> JsonRpcResponse {
+        let Ok(ticket) = self.entitlement.read() else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INTERNAL, "poisoned entitlement lock"),
+            );
+        };
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "jti": ticket.jti,
+                "tenant_id": ticket.tenant_id,
+                "tier": ticket.tier,
+                "max_devices": ticket.max_devices,
+                "device_rank": ticket.device_rank,
+                "capabilities": ticket.capabilities,
+                "exp": ticket.exp,
+                "offline_grace_until": ticket.offline_grace_until,
+            }),
+        )
+    }
+
+    fn handle_pool_dispatch(
+        &self,
+        id: Value,
+        params: Value,
+        peer_ctx: &IpcPeerContext,
+    ) -> JsonRpcResponse {
+        if self.guard.kill_switch.is_engaged() {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_KILL_SWITCH_ENGAGED,
+                    "kill switch engaged: cross-device pool dispatch blocked",
+                ),
+            );
+        }
+        if !peer_ctx.authority.allows_secondary_cross_device_hop() {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_ORIGIN_FORBIDDEN,
+                    "hosted_secondary_hop_forbidden: hosted sessions cannot forward across devices",
+                ),
+            );
+        }
+        let Ok(mut req) = serde_json::from_value::<CrossDeviceDispatchRequest>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "expected CrossDeviceDispatchRequest"),
+            );
+        };
+        let safety = match canonicalize_dispatch_safety(&req) {
+            Ok(s) => s,
+            Err(reason) => {
+                return JsonRpcResponse::err(id, JsonRpcError::new(ERR_INVALID_PARAMS, reason));
+            }
+        };
+        req.is_mutating = safety.is_mutating;
+        req.required_dedupe_kind = safety.required_dedupe_kind.to_owned();
+        if let Some(canon_cid) = safety.business_id.clone() {
+            req.client_request_id = canon_cid;
+        }
+        let canonical_device_id = self
+            .computers
+            .read()
+            .ok()
+            .and_then(|list| {
+                list.iter()
+                    .find(|c| {
+                        c.device_id == req.target_device_or_alias
+                            || c.name == req.target_device_or_alias
+                    })
+                    .map(|c| c.device_id.clone())
+            })
+            .unwrap_or_else(|| req.target_device_or_alias.clone());
+
+        let started = Instant::now();
+        let now = current_unix_secs();
+        let digest = dispatch_request_digest_b64(&req.method, &req.payload);
+        let mut inflight_guard = if req.is_mutating {
+            let dedupe_key = match SharedDedupeKey::try_new(
+                &peer_ctx.tenant_id,
+                &peer_ctx.caller_principal,
+                &canonical_device_id,
+                &safety.canonical_tool_name,
+                &req.client_request_id,
+            ) {
+                Ok(k) => k,
+                Err(msg) => {
+                    return JsonRpcResponse::err(id, JsonRpcError::new(ERR_INVALID_PARAMS, msg));
+                }
+            };
+            match self
+                .mutation_dedupe
+                .begin_or_lookup_key(&dedupe_key, &digest, now)
+            {
+                SharedDedupeLookup::Proceed => Some(OwnedInFlightDedupeGuard::new(
+                    Arc::clone(&self.mutation_dedupe),
+                    dedupe_key,
+                )),
+                SharedDedupeLookup::ReplayCached(cached) => {
+                    let outcome_val = if cached.get("Delivered").is_some() {
+                        cached
+                    } else {
+                        serde_json::to_value(CrossDeviceOutcome::Delivered {
+                            route: DirectRoute::ManagedCloudRelay,
+                            result: cached,
+                        })
+                        .unwrap_or(Value::Null)
+                    };
+                    return JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "outcome": outcome_val,
+                            "dedupe_replayed": true,
+                            "elapsed_us": started.elapsed().as_micros() as u64,
+                        }),
+                    );
+                }
+                SharedDedupeLookup::InFlightDuplicate => {
+                    return JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "outcome": CrossDeviceOutcome::InFlightDuplicate {
+                                route: DirectRoute::ManagedCloudRelay,
+                                reason: format!("request '{}' already in-flight", req.client_request_id),
+                            },
+                            "elapsed_us": started.elapsed().as_micros() as u64,
+                        }),
+                    );
+                }
+                SharedDedupeLookup::UnknownPostSend(reason) => {
+                    return JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "outcome": CrossDeviceOutcome::PostSendUnknownFailClosed {
+                                route: DirectRoute::ManagedCloudRelay,
+                                reason,
+                            },
+                            "elapsed_us": started.elapsed().as_micros() as u64,
+                        }),
+                    );
+                }
+                SharedDedupeLookup::Conflict(msg) => {
+                    return JsonRpcResponse::err(id, JsonRpcError::new(ERR_INVALID_PARAMS, msg));
+                }
+                SharedDedupeLookup::CapacityExhausted => {
+                    return JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "outcome": CrossDeviceOutcome::DedupeCapacityExhausted {
+                                route: DirectRoute::ManagedCloudRelay,
+                                reason: "shared mutation dedupe registry full of unexpired entries".to_owned(),
+                            },
+                            "elapsed_us": started.elapsed().as_micros() as u64,
+                        }),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(g) = inflight_guard.as_mut() {
+            g.mark_side_effect_started();
+        }
+        let outcome = dispatch_with_authority(self.pool.as_ref(), &req, &peer_ctx.authority);
+        if let Some(guard) = inflight_guard {
+            let done_now = current_unix_secs();
+            match &outcome {
+                CrossDeviceOutcome::Delivered { .. } => {
+                    guard.complete(
+                        serde_json::to_value(&outcome).unwrap_or(Value::Null),
+                        done_now,
+                    );
+                }
+                CrossDeviceOutcome::PostSendUnknownFailClosed { reason, .. } => {
+                    guard.mark_post_send_unknown(reason.clone(), done_now);
+                }
+                CrossDeviceOutcome::NotDelivered { .. }
+                | CrossDeviceOutcome::InFlightDuplicate { .. }
+                | CrossDeviceOutcome::DedupeCapacityExhausted { .. } => {
+                    guard.abort_pre_send();
+                }
+            }
+        }
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "outcome": outcome,
+                "elapsed_us": elapsed_us,
+            }),
+        )
+    }
+
+    fn handle_wake_publish(&self, id: Value, params: Value) -> JsonRpcResponse {
+        if self.guard.kill_switch.is_engaged() {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_KILL_SWITCH_ENGAGED,
+                    "kill switch engaged: wake publish blocked",
+                ),
+            );
+        }
+        let Ok(ev) = serde_json::from_value::<WakeEvent>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "expected WakeEvent payload"),
+            );
+        };
+        if let Err(err) = ev.validate() {
+            return JsonRpcResponse::err(id, JsonRpcError::new(ERR_INVALID_PARAMS, err));
+        }
+        let Ok(mut seen) = self.seen_wake_event_ids.write() else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INTERNAL, "wake seen lock poisoned"),
+            );
+        };
+        if seen.contains(&ev.event_id) {
+            return JsonRpcResponse::ok(
+                id,
+                json!({
+                    "accepted": true,
+                    "deduped": true,
+                    "event_id": ev.event_id,
+                    "compact_receipt": ev.format_compact_receipt(),
+                }),
+            );
+        }
+        if let Ok(mut order) = self.seen_wake_event_order.write() {
+            while seen.len() >= 512 {
+                if let Some(oldest) = order.pop_front() {
+                    seen.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            order.push_back(ev.event_id.clone());
+        }
+        seen.insert(ev.event_id.clone());
+        drop(seen);
+
+        let compact_receipt = ev.format_compact_receipt();
+        let event_id = ev.event_id.clone();
+        if let Ok(mut queue) = self.wake_events.write() {
+            while queue.len() >= 64 {
+                queue.pop_front();
+            }
+            queue.push_back(ev);
+        }
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "accepted": true,
+                "deduped": false,
+                "event_id": event_id,
+                "compact_receipt": compact_receipt,
+            }),
+        )
+    }
+
+    fn handle_wake_list(&self, id: Value) -> JsonRpcResponse {
+        let acked = self
+            .acked_wake_event_ids
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let events: Vec<Value> = self
+            .wake_events
+            .read()
+            .map(|q| {
+                q.iter()
+                    .filter(|ev| !acked.contains(&ev.event_id))
+                    .map(|ev| {
+                        json!({
+                            "event_id": ev.event_id,
+                            "run_id": ev.run_id,
+                            "task_id": ev.task_id,
+                            "dispatch_id": ev.dispatch_id,
+                            "pane_id": ev.pane_id,
+                            "device_id": ev.device_id,
+                            "outcome": ev.outcome,
+                            "artifact_head_sha": ev.artifact_head_sha,
+                            "compact_summary": ev.compact_summary,
+                            "decision_gate": ev.decision_gate,
+                            "created_at_ms": ev.created_at_ms,
+                            "compact_receipt": ev.format_compact_receipt(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        JsonRpcResponse::ok(id, json!({ "events": events }))
+    }
+
+    fn handle_wake_ack(&self, id: Value, params: Value) -> JsonRpcResponse {
+        let event_id = params
+            .get("event_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if event_id.is_empty() || event_id.len() > 128 {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "event_id must be 1..=128 chars"),
+            );
+        }
+        let Ok(mut acked) = self.acked_wake_event_ids.write() else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INTERNAL, "wake ack lock poisoned"),
+            );
+        };
+        let first_ack = acked.insert(event_id.to_owned());
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "ok": true,
+                "event_id": event_id,
+                "action_id": format!("tray_ack_{}", event_id),
+                "deduped": !first_ack,
+            }),
+        )
+    }
+
+    fn handle_events_publish(&self, id: Value, params: Value) -> JsonRpcResponse {
+        if self.guard.kill_switch.is_engaged() {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_KILL_SWITCH_ENGAGED,
+                    "kill switch engaged: refusing events.publish",
+                ),
+            );
+        }
+        let Ok(mut ev) = serde_json::from_value::<TaskStatusEvent>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "invalid TaskStatusEvent payload"),
+            );
+        };
+        if ev.payload_mode
+            == mmmux_proto::orchestration::TaskEventPayloadMode::CompactSummaryRedacted
+            && let Some(raw) = ev.summary.as_deref()
+            && !raw.trim().is_empty()
+        {
+            let (redacted, sha256) = crate::secret_redactor::redact_and_truncate_summary(raw);
+            ev.summary = Some(redacted);
+            ev.summary_sha256 = Some(sha256);
+        } else {
+            ev.summary_sha256 = None;
+        }
+        if let Err(reason) = ev.validate() {
+            return JsonRpcResponse::err(id, JsonRpcError::new(ERR_INVALID_PARAMS, reason));
+        }
+        if let Ok(mut ledger_guard) = self.event_ledger.lock()
+            && let Some(ref mut ledger) = *ledger_guard
+        {
+            match ledger.append_event(&ev) {
+                Ok(inserted) => {
+                    if inserted {
+                        self.task_event_notify.notify_waiters();
+                    }
+                    return JsonRpcResponse::ok(
+                        id,
+                        json!({ "accepted": true, "deduped": !inserted, "event_id": ev.event_id, "local_seq": ev.local_seq }),
+                    );
+                }
+                Err(err) => {
+                    return JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err));
+                }
+            }
+        }
+        let Ok(mut queue) = self.task_events.write() else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INTERNAL, "task_events poisoned"),
+            );
+        };
+        if queue
+            .iter()
+            .any(|existing| existing.event_id == ev.event_id)
+        {
+            return JsonRpcResponse::ok(
+                id,
+                json!({ "accepted": true, "deduped": true, "event_id": ev.event_id, "local_seq": ev.local_seq }),
+            );
+        }
+        while queue.len() >= 256 {
+            queue.pop_front();
+        }
+        let event_id = ev.event_id.clone();
+        let local_seq = ev.local_seq;
+        queue.push_back(ev);
+        self.task_event_notify.notify_waiters();
+        JsonRpcResponse::ok(
+            id,
+            json!({ "accepted": true, "deduped": false, "event_id": event_id, "local_seq": local_seq }),
+        )
+    }
+
+    fn handle_events_list(&self, id: Value, params: Value) -> JsonRpcResponse {
+        let since_seq = params.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
+        let include_acked = params
+            .get("include_acked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (latest_seq, has_more, events) =
+            self.query_local_task_events(since_seq, include_acked, None, 200);
+        JsonRpcResponse::ok(
+            id,
+            json!({ "latest_seq": latest_seq, "has_more": has_more, "events": events }),
+        )
+    }
+
+    fn handle_events_ack(&self, id: Value, params: Value) -> JsonRpcResponse {
+        let event_id = params
+            .get("event_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if event_id.is_empty() {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "event_id is required"),
+            );
+        }
+        if let Ok(mut ledger_guard) = self.event_ledger.lock()
+            && let Some(ref mut ledger) = *ledger_guard
+        {
+            return match ledger.ack_event(event_id) {
+                Ok(acked) => {
+                    JsonRpcResponse::ok(id, json!({ "acked": acked, "event_id": event_id }))
+                }
+                Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
+            };
+        }
+        let ok = if let Ok(mut acked) = self.acked_task_event_ids.write() {
+            acked.insert(event_id.to_owned());
+            true
+        } else {
+            false
+        };
+        JsonRpcResponse::ok(id, json!({ "acked": ok, "event_id": event_id }))
+    }
+}
+
+fn has_case_insensitive_origin_key(raw: &Value) -> bool {
+    raw.as_object()
+        .is_some_and(|obj| obj.keys().any(|k| k.eq_ignore_ascii_case("origin")))
+}
+
+async fn parse_and_dispatch_raw_jsonrpc_async(
+    state: &DaemonIpcState,
+    trimmed: &str,
+    peer_ctx: &IpcPeerContext,
+) -> JsonRpcResponse {
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(raw_val) => {
+            if has_case_insensitive_origin_key(&raw_val) {
+                let id = raw_val.get("id").cloned().unwrap_or(Value::Null);
+                return JsonRpcResponse::err(
+                    id,
+                    JsonRpcError::new(
+                        ERR_ORIGIN_FORBIDDEN,
+                        "browser Origin header/field is forbidden on local IPC",
+                    ),
+                );
+            }
+            match serde_json::from_value::<JsonRpcRequest>(raw_val) {
+                Ok(req) => state.handle_request_with_context_async(req, peer_ctx).await,
+                Err(err) => JsonRpcResponse::err(
+                    Value::Null,
+                    JsonRpcError::new(ERR_PARSE, format!("invalid json-rpc request: {err}")),
+                ),
+            }
+        }
+        Err(err) => JsonRpcResponse::err(
+            Value::Null,
+            JsonRpcError::new(ERR_PARSE, format!("invalid json-rpc request: {err}")),
+        ),
+    }
+}
+
+fn parse_and_dispatch_raw_jsonrpc(
+    state: &DaemonIpcState,
+    trimmed: &str,
+    peer_ctx: &IpcPeerContext,
+) -> JsonRpcResponse {
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(raw_val) => {
+            if has_case_insensitive_origin_key(&raw_val) {
+                let id = raw_val.get("id").cloned().unwrap_or(Value::Null);
+                return JsonRpcResponse::err(
+                    id,
+                    JsonRpcError::new(
+                        ERR_ORIGIN_FORBIDDEN,
+                        "browser Origin header/field is forbidden on local IPC",
+                    ),
+                );
+            }
+            match serde_json::from_value::<JsonRpcRequest>(raw_val) {
+                Ok(req) => state.handle_request_with_context(req, peer_ctx),
+                Err(err) => JsonRpcResponse::err(
+                    Value::Null,
+                    JsonRpcError::new(ERR_PARSE, format!("invalid json-rpc request: {err}")),
+                ),
+            }
+        }
+        Err(err) => JsonRpcResponse::err(
+            Value::Null,
+            JsonRpcError::new(ERR_PARSE, format!("invalid json-rpc request: {err}")),
+        ),
+    }
+}
+
+/// Synchronous NDJSON IPC entrypoint matching `desktop/mmmux-tray`'s
+/// `host.call("mmmux_ipc_send_line", ndjsonLine)` contract.
+pub fn handle_nsh_ipc_send_line(state: &DaemonIpcState, line: &str) -> Result<String, String> {
+    if line.len() > MAX_IPC_LINE_BYTES {
+        return Err("frame exceeds MAX_IPC_LINE_BYTES".to_owned());
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err("empty ipc line".to_owned());
+    }
+    let response =
+        parse_and_dispatch_raw_jsonrpc(state, trimmed, &IpcPeerContext::local_in_process());
+    let resp_id = response.id.clone();
+    let mut out = serde_json::to_string(&response).map_err(|e| format!("encode response: {e}"))?;
+    out.push('\n');
+    if out.len() > MAX_IPC_LINE_BYTES {
+        let cap_err = JsonRpcResponse::err(
+            resp_id,
+            JsonRpcError::new(ERR_INTERNAL, "ipc response exceeds MAX_IPC_LINE_BYTES"),
+        );
+        out = serde_json::to_string(&cap_err).map_err(|e| format!("encode response: {e}"))?;
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Active IPC listener bound to either a Unix domain socket or loopback TCP.
+pub enum IpcListener {
+    #[cfg(unix)]
+    Unix {
+        path: PathBuf,
+        listener: UnixListener,
+    },
+    LoopbackTcp {
+        addr: SocketAddr,
+        listener: TcpListener,
+    },
+}
+
+/// Local IPC server serving newline-delimited JSON-RPC 2.0 requests.
+pub struct IpcServer {
+    listener: IpcListener,
+    state: Arc<DaemonIpcState>,
+}
+
+/// Handle for shutting down a running [`IpcServer`].
+pub struct IpcServerHandle {
+    shutdown_tx: watch::Sender<bool>,
+    join_handle: JoinHandle<()>,
+    unix_path: Option<PathBuf>,
+    tcp_addr: Option<SocketAddr>,
+}
+
+impl IpcServerHandle {
+    pub fn tcp_addr(&self) -> Option<SocketAddr> {
+        self.tcp_addr
+    }
+
+    pub fn unix_path(&self) -> Option<&Path> {
+        self.unix_path.as_deref()
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.join_handle.await;
+        if let Some(path) = self.unix_path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl IpcServer {
+    /// Bind a Unix domain socket listener with `0o600` permissions.
+    /// Probes any existing path before unlinking so non-sockets and live
+    /// daemons are never clobbered.
+    #[cfg(unix)]
+    pub async fn bind_unix(
+        path: impl AsRef<Path>,
+        state: Arc<DaemonIpcState>,
+    ) -> Result<Self, String> {
+        use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create socket parent {}: {e}", parent.display()))?;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    return Err(format!(
+                        "refusing to unlink non-socket path {}",
+                        path.display()
+                    ));
+                }
+                if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+                    return Err(format!("ipc socket already active at {}", path.display()));
+                }
+                fs::remove_file(&path)
+                    .map_err(|e| format!("remove stale socket {}: {e}", path.display()))?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("stat socket {}: {err}", path.display())),
+        }
+        let listener =
+            UnixListener::bind(&path).map_err(|e| format!("bind {}: {e}", path.display()))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 {}: {e}", path.display()))?;
+
+        Ok(Self {
+            listener: IpcListener::Unix { path, listener },
+            state,
+        })
+    }
+
+    /// Bind a loopback-only TCP listener (strictly rejects non-loopback addresses
+    /// and enforces no-`Origin` header checking against browser CSRF).
+    pub async fn bind_loopback_tcp(
+        addr: SocketAddr,
+        state: Arc<DaemonIpcState>,
+    ) -> Result<Self, String> {
+        if !addr.ip().is_loopback() {
+            return Err(format!(
+                "refusing non-loopback TCP IPC bind address {}; only loopback is allowed",
+                addr.ip()
+            ));
+        }
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("bind loopback {addr}: {e}"))?;
+        let bound = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?;
+        Ok(Self {
+            listener: IpcListener::LoopbackTcp {
+                addr: bound,
+                listener,
+            },
+            state,
+        })
+    }
+
+    /// Spawn the accept loop on the Tokio runtime.
+    pub fn spawn(self) -> IpcServerHandle {
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let state = self.state;
+        let (join_handle, unix_path, tcp_addr) = match self.listener {
+            #[cfg(unix)]
+            IpcListener::Unix { path, listener } => {
+                let handle = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            accepted = listener.accept() => {
+                                if let Ok((stream, _)) = accepted {
+                                    let Ok(cred) = stream.peer_cred() else {
+                                        continue;
+                                    };
+                                    let expected_uid = unsafe { libc::geteuid() };
+                                    if cred.uid() != expected_uid {
+                                        continue;
+                                    }
+                                    let peer_ctx = IpcPeerContext::local_unix(cred.uid());
+                                    let st = Arc::clone(&state);
+                                    tokio::spawn(async move {
+                                        let _ = serve_ndjson_stream(stream, st, false, peer_ctx).await;
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
+                (handle, Some(path), None)
+            }
+            IpcListener::LoopbackTcp { addr, listener } => {
+                let handle = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            accepted = listener.accept() => {
+                                if let Ok((stream, _)) = accepted {
+                                    let st = Arc::clone(&state);
+                                    tokio::spawn(async move {
+                                        let _ = serve_ndjson_stream(
+                                            stream,
+                                            st,
+                                            true,
+                                            IpcPeerContext::local_loopback(),
+                                        )
+                                        .await;
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
+                (handle, None, Some(addr))
+            }
+        };
+
+        IpcServerHandle {
+            shutdown_tx,
+            join_handle,
+            unix_path,
+            tcp_addr,
+        }
+    }
+}
+
+fn looks_like_http_request_line(line: &str) -> bool {
+    let prefixes = [
+        "GET ", "POST ", "PUT ", "DELETE ", "OPTIONS ", "HEAD ", "PATCH ",
+    ];
+    prefixes.iter().any(|p| line.starts_with(p)) && line.contains("HTTP/")
+}
+
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("read line: {e}"))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|e| format!("utf8: {e}"));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos + 1 > max_bytes {
+                return Err("frame exceeds MAX_IPC_LINE_BYTES".to_owned());
+            }
+            buf.extend_from_slice(&available[..=pos]);
+            reader.consume(pos + 1);
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|e| format!("utf8: {e}"));
+        }
+        if buf.len() + available.len() > max_bytes {
+            return Err("frame exceeds MAX_IPC_LINE_BYTES".to_owned());
+        }
+        let len = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+async fn serve_ndjson_stream<S>(
+    stream: S,
+    state: Arc<DaemonIpcState>,
+    enforce_no_origin: bool,
+    peer_ctx: IpcPeerContext,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+    let mut is_first_line = true;
+
+    let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(128);
+    let writer_task = tokio::spawn(async move {
+        while let Some(bytes) = write_rx.recv().await {
+            if write_half.write_all(&bytes).await.is_err() {
+                break;
+            }
+            if write_half.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (session_alive_tx, session_alive_rx) = watch::channel(true);
+    let mut conn_bytes = [0u8; 16];
+    let _ = getrandom::getrandom(&mut conn_bytes);
+    let mut origin_conn_id = String::with_capacity(4 + 32);
+    origin_conn_id.push_str("ipc_");
+    for b in conn_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut origin_conn_id, "{b:02x}");
+    }
+    let (pty_out_tx, mut pty_out_rx) = mpsc::channel::<ControlFrameV2>(128);
+    let write_tx_pty = write_tx.clone();
+    let connect_mode = state.connect_mode;
+    let pty_fwd_task = tokio::spawn(async move {
+        while let Some(frame) = pty_out_rx.recv().await {
+            if let Ok(encoded) = encode_frame(&frame, connect_mode) {
+                let mut line = encoded.into_bytes();
+                line.push(b'\n');
+                if write_tx_pty.send(line).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut read_res: Result<(), String> = Ok(());
+    loop {
+        let raw_line = match read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(err) => {
+                read_res = Err(err);
+                break;
+            }
+        };
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if is_first_line && enforce_no_origin && looks_like_http_request_line(trimmed) {
+            let mut has_origin = false;
+            for _ in 0..64 {
+                let Ok(Some(hdr)) = read_bounded_line(&mut reader, 16 * 1024).await else {
+                    break;
+                };
+                let hdr_trimmed = hdr.trim();
+                if hdr_trimmed.is_empty() {
+                    break;
+                }
+                if hdr_trimmed.to_ascii_lowercase().starts_with("origin:") {
+                    has_origin = true;
+                }
+            }
+            let http_resp = if has_origin {
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":-32003,\"message\":\"browser Origin header forbidden on loopback IPC\"}}\n"
+            } else {
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":-32600,\"message\":\"use newline-delimited JSON-RPC over loopback IPC\"}}\n"
+            };
+            let _ = write_tx.send(http_resp.as_bytes().to_vec()).await;
+            break;
+        }
+        is_first_line = false;
+
+        let is_pty_attach_kind = serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| {
+                v.get("kind")
+                    .and_then(Value::as_str)
+                    .map(|k| k == "pty_attach_v2")
+            })
+            .unwrap_or(false);
+
+        if is_pty_attach_kind {
+            match decode_frame(trimmed, state.connect_mode) {
+                Ok(ControlFrameV2::PtyAttachV2(pty_frame)) => {
+                    let mgr = state.pty_attach.read().ok().and_then(|g| g.clone());
+                    if let Some(mgr) = mgr {
+                        mgr.handle_inbound_frame_with_origin(
+                            pty_frame,
+                            peer_ctx.authority.clone(),
+                            peer_ctx.caller_principal.clone(),
+                            origin_conn_id.clone(),
+                            pty_out_tx.clone(),
+                            session_alive_rx.clone(),
+                        );
+                    } else {
+                        let _ = pty_out_tx.try_send(ControlFrameV2::PtyAttachV2(
+                            PtyAttachFrameV2::Closed {
+                                protocol_version: PROTOCOL_VERSION_V2,
+                                attach_id: pty_frame.attach_id().to_owned(),
+                                code: "pty_attach_unavailable".to_owned(),
+                                reason: "pty attach host manager is not configured".to_owned(),
+                            },
+                        ));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let attach_id = serde_json::from_str::<Value>(trimmed)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("attach_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    let _ = pty_out_tx.try_send(ControlFrameV2::PtyAttachV2(
+                        PtyAttachFrameV2::Closed {
+                            protocol_version: PROTOCOL_VERSION_V2,
+                            attach_id,
+                            code: err.code.as_str().to_owned(),
+                            reason: err.message,
+                        },
+                    ));
+                }
+            }
+            continue;
+        }
+
+        let response = parse_and_dispatch_raw_jsonrpc_async(&state, trimmed, &peer_ctx).await;
+        let mut out = serde_json::to_vec(&response).map_err(|e| format!("encode response: {e}"))?;
+        out.push(b'\n');
+        if write_tx.send(out).await.is_err() {
+            break;
+        }
+    }
+
+    let _ = session_alive_tx.send(false);
+    drop(pty_out_tx);
+    drop(write_tx);
+    let _ = pty_fwd_task.await;
+    let _ = writer_task.await;
+    read_res
+}
+
+/// Async NDJSON JSON-RPC 2.0 client over Unix domain socket or loopback TCP.
+pub struct IpcClient {
+    reader: BufReader<Box<dyn AsyncRead + Unpin + Send>>,
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
+    next_id: u64,
+}
+
+impl IpcClient {
+    #[cfg(unix)]
+    pub async fn connect_unix(path: impl AsRef<Path>) -> Result<Self, String> {
+        let stream = UnixStream::connect(path.as_ref())
+            .await
+            .map_err(|e| format!("connect {}: {e}", path.as_ref().display()))?;
+        let (r, w) = tokio::io::split(stream);
+        Ok(Self {
+            reader: BufReader::new(Box::new(r)),
+            writer: Box::new(w),
+            next_id: 0,
+        })
+    }
+
+    pub async fn connect_tcp(addr: SocketAddr) -> Result<Self, String> {
+        let stream = TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("connect {addr}: {e}"))?;
+        let (r, w) = tokio::io::split(stream);
+        Ok(Self {
+            reader: BufReader::new(Box::new(r)),
+            writer: Box::new(w),
+            next_id: 0,
+        })
+    }
+
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, JsonRpcError> {
+        self.next_id += 1;
+        let id = Value::from(self.next_id);
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_owned(),
+            id: id.clone(),
+            method: method.to_owned(),
+            params,
+            origin: None,
+        };
+        let mut line =
+            serde_json::to_vec(&req).map_err(|e| JsonRpcError::new(ERR_INTERNAL, e.to_string()))?;
+        line.push(b'\n');
+        self.writer
+            .write_all(&line)
+            .await
+            .map_err(|e| JsonRpcError::new(ERR_INTERNAL, e.to_string()))?;
+        self.writer
+            .flush()
+            .await
+            .map_err(|e| JsonRpcError::new(ERR_INTERNAL, e.to_string()))?;
+
+        let raw = read_bounded_line(&mut self.reader, MAX_IPC_LINE_BYTES)
+            .await
+            .map_err(|e| JsonRpcError::new(ERR_INTERNAL, e))?
+            .ok_or_else(|| JsonRpcError::new(ERR_INTERNAL, "ipc server closed connection"))?;
+        let resp: JsonRpcResponse = serde_json::from_str(raw.trim())
+            .map_err(|e| JsonRpcError::new(ERR_PARSE, e.to_string()))?;
+        if resp.id != id {
+            return Err(JsonRpcError::new(
+                ERR_INTERNAL,
+                format!("mismatched response id: expected {id}, got {}", resp.id),
+            ));
+        }
+        if let Some(err) = resp.error {
+            return Err(err);
+        }
+        resp.result.ok_or_else(|| {
+            JsonRpcError::new(ERR_INTERNAL, "malformed json-rpc response: missing result")
+        })
+    }
+
+    pub async fn daemon_status(&mut self) -> Result<Value, JsonRpcError> {
+        self.call("daemon.status", json!({})).await
+    }
+
+    pub async fn computers_list(&mut self) -> Result<Value, JsonRpcError> {
+        self.call("computers.list", json!({})).await
+    }
+
+    pub async fn workspaces_add(&mut self, path: &str) -> Result<Value, JsonRpcError> {
+        self.call("workspaces.add", json!({ "path": path })).await
+    }
+
+    pub async fn workspaces_revoke(&mut self, path: &str) -> Result<Value, JsonRpcError> {
+        self.call("workspaces.revoke", json!({ "path": path }))
+            .await
+    }
+
+    pub async fn guard_list_pending(
+        &mut self,
+        now_unix: Option<u64>,
+    ) -> Result<Value, JsonRpcError> {
+        self.call("guard.list_pending", json!({ "now_unix": now_unix }))
+            .await
+    }
+
+    pub async fn guard_submit_decision(
+        &mut self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        now_unix: Option<u64>,
+        trust_folder_path: Option<&str>,
+    ) -> Result<Value, JsonRpcError> {
+        self.call(
+            "guard.submit_decision",
+            json!({
+                "approval_id": approval_id,
+                "decision": decision,
+                "now_unix": now_unix,
+                "trust_folder_path": trust_folder_path,
+            }),
+        )
+        .await
+    }
+
+    pub async fn guard_set_kill_switch(&mut self, engaged: bool) -> Result<Value, JsonRpcError> {
+        self.call("guard.set_kill_switch", json!({ "engaged": engaged }))
+            .await
+    }
+
+    pub async fn entitlement_status(&mut self) -> Result<Value, JsonRpcError> {
+        self.call("entitlement.status", json!({})).await
+    }
+
+    pub async fn pool_dispatch(
+        &mut self,
+        req: &CrossDeviceDispatchRequest,
+    ) -> Result<Value, JsonRpcError> {
+        let params = serde_json::to_value(req)
+            .map_err(|e| JsonRpcError::new(ERR_INTERNAL, e.to_string()))?;
+        self.call("pool.dispatch", params).await
+    }
+}

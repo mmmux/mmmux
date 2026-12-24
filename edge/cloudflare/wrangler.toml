@@ -1,0 +1,52 @@
+# mmmux-edge-dev — LOCAL/DEV ONLY wrangler config.
+#
+# This is a development scaffold. It deliberately:
+#   - uses a NON-PRODUCTION worker name (mmmux-edge-dev);
+#   - runs only on workers_dev (workers.dev preview subdomain), NO routes;
+#   - binds no production DNS, custom domain, or tunnel.
+# Do NOT add `routes`, change `name`, or deploy to production here.
+#
+# Production hostname/edge.example.com and DNS are owned by the
+# deployment pipeline and MUST NOT be configured in this file.
+
+name = "mmmux-edge-dev"
+main = "src/index.ts"
+compatibility_date = "2024-09-23"
+workers_dev = true
+# Explicitly empty: no production routes, no custom domains.
+routes = []
+
+[vars]
+EDGE_ENV = "dev"
+EDGE_PROJECT = "mmmux-edge-dev"
+EDGE_VERSION = "0.1.0-dev"
+DEFAULT_WORKSTATION_ID = "dev-real-runtime"
+OAUTH_ISSUER = "https://your-worker.workers.dev"
+DEVICE_AUTH_MODE = "enforce"
+
+[durable_objects]
+bindings = [
+  { name = "WORKSTATION_DO", class_name = "WorkstationDO" },
+  { name = "OAUTH_STORE_DO", class_name = "OAuthStoreDO" },
+  { name = "DEVICE_REGISTRY_DO", class_name = "DeviceRegistryDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WorkstationDO"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["OAuthStoreDO"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["DeviceRegistryDO"]
+
+# Private Worker-only R2 relay. Do not attach a public r2.dev domain.
+[[r2_buckets]]
+binding = "ARTIFACT_BUCKET"
+bucket_name = "mmmux-edge-dev-artifacts"
+
+[triggers]
+crons = ["*/10 * * * *"]

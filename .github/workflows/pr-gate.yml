@@ -1,0 +1,99 @@
+name: PR Gate
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review]
+
+concurrency:
+  group: pr-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  check-contributor:
+    if: github.repository == 'mmmux/mmmux'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Check pull request intake policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_STATE: ${{ github.event.pull_request.state }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+          EVENT_ACTION: ${{ github.event.action }}
+          ACTOR: ${{ github.actor }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$PR_STATE" == "closed" ]]; then
+            exit 0
+          fi
+          if [[ "$PR_AUTHOR_ID" == "49699333" || "$PR_AUTHOR_ID" == "41898282" ]]; then
+            exit 0
+          fi
+
+          load_list() {
+            local file_path="$1"
+            gh api "repos/${GH_REPO}/contents/${file_path}?ref=${DEFAULT_BRANCH}" --jq '.content' \
+              | tr -d '\n' \
+              | base64 -d \
+              | sed 's/#.*$//' \
+              | tr -d '\r' \
+              | awk '{ gsub(/^[ \t]+|[ \t]+$/, ""); if (length($0) > 0) print tolower($0) }'
+          }
+
+          maintainers="$(load_list '.github/MAINTAINERS')"
+          approved="$(load_list '.github/APPROVED_CONTRIBUTORS')"
+
+          author_lc="$(printf '%s' "$PR_AUTHOR" | tr '[:upper:]' '[:lower:]')"
+          actor_lc="$(printf '%s' "$ACTOR" | tr '[:upper:]' '[:lower:]')"
+          owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+
+          is_repo_maintainer() {
+            local login="$1"
+            local login_lc
+            login_lc="$(printf '%s' "$login" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$login_lc" == "$owner_lc" ]] || printf '%s\n' "$maintainers" | grep -Fxq "$login_lc"; then
+              return 0
+            fi
+            local perm
+            perm="$(gh api "repos/${GH_REPO}/collaborators/${login}/permission" --jq '.permission' 2>/dev/null || true)"
+            [[ "$perm" == "admin" || "$perm" == "maintain" || "$perm" == "write" ]]
+          }
+
+          if is_repo_maintainer "$PR_AUTHOR"; then
+            exit 0
+          fi
+          if printf '%s\n' "$approved" | grep -Fxq "$author_lc"; then
+            exit 0
+          fi
+          if [[ "$EVENT_ACTION" == "reopened" ]] && is_repo_maintainer "$ACTOR"; then
+            gh api -X POST "repos/${GH_REPO}/labels" \
+              -f name="maintainer-reopened" \
+              -f color="0e8a16" \
+              -f description="PR reopened by a repository maintainer" >/dev/null 2>&1 || true
+            gh pr edit "$PR_NUMBER" --add-label "maintainer-reopened"
+            exit 0
+          fi
+          if [[ "$EVENT_ACTION" == "ready_for_review" ]]; then
+            if is_repo_maintainer "$ACTOR"; then
+              exit 0
+            fi
+            if gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --jq '.[].name' 2>/dev/null | grep -Fxq 'maintainer-reopened'; then
+              exit 0
+            fi
+          fi
+
+          comment_body="$(printf '%s\n\n%s\n%s' \
+            "Hi @${PR_AUTHOR}, thanks for your interest in \`mmmux\`." \
+            "This repository accepts implementation PRs from listed maintainers and \`.github/APPROVED_CONTRIBUTORS\`." \
+            "Please open a GitHub Discussion or Bug Report issue first so we can align before code is submitted.")"
+          gh pr comment "$PR_NUMBER" --body "$comment_body"
+          gh pr close "$PR_NUMBER"

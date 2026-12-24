@@ -1,0 +1,20 @@
+{
+  "name": "mmmux",
+  "version": "2.0.0-rc.2",
+  "description": "mmmux (MM MUX) — Multi-Model x Multi-Machine Multiplexer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:site": "node scripts/build-site.mjs",
+    "test": "npm run test:built",
+    "test:built": "node --test \"tests/*.test.mjs\" && node tests/manual/background_bind_test.mjs",
+    "test:edge": "npm run test:edge:built",
+    "test:edge:built": "tsc -p edge/cloudflare/tsconfig.json && node --test \"edge/cloudflare/tests/*.test.mjs\"",
+    "relay:manifest:sign": "node scripts/sign-relay-manifest.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20260823.1",
+    "marked": "^18.0.10",
+    "typescript": "^5.7.0"
+  }
+}

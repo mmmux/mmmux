@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # GitHub-hosted Linux. Rust, Node, and the compiler cache are
+  # installed in-job; the Node gate downloads the pinned Herdr binary.
+  # Windows Candidate stays on its own GitHub-hosted workflow.
+  # `rust` is pinned to the same image as `rust-release.yml` `verify` so a
+  # distro-provided tmux mismatch (Ubuntu 24.04 ships tmux 3.4) cannot escape
+  # PR CI and only surface in the release gate.
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      # Only trusted main pushes may seed the shared compiler cache.
+      SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          # `rust-toolchain.toml` is the single source of truth for the channel.
+          # A literal copy here silently drifts from the toolchain contributors
+          # and the other workflows use.
+          toolchain="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          if [ -z "$toolchain" ]; then
+            echo 'rust-toolchain.toml does not declare a channel' >&2
+            exit 1
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --component clippy,rustfmt
+      # sccache caches compilation, and `.cargo/config.toml` keeps intermediates
+      # outside `target/`, so this only caches the Cargo registry/git database.
+      # Saving mirrors the sccache policy: trusted main pushes only.
+      - name: Cache Cargo registry and git db
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: "false"
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Configure Rust compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Rust release gate
+        run: scripts/release-gate.sh rust
+      # Issue #613: the Edge→runtime integration harness drives the real Edge MCP
+      # handler against the real runtime binary. The Rust lane owns that binary
+      # (pinned toolchain + sccache), so it builds and runs the harness here;
+      # MMMUX_EDGE_RUNTIME_REQUIRED=1 turns a missing binary into a failure
+      # instead of a skip. The Node/Edge lane runs the same file and skips it
+      # when no runtime binary has been built in that job.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Edge-to-runtime integration harness
+        run: |
+          npm ci
+          cargo build --locked -p mmmux --bin mmmux
+          bin="target/debug/mmmux"
+          test -x "$bin"
+          "$bin" --version | grep -F "mmmux "
+          "$bin" mcp --print-config | jq -e '.mcpServers.mmmux.command'
+          npx tsc -p edge/cloudflare/tsconfig.json
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Parent commit is enough for test-policy and selective-test fallbacks.
+          # Historical App-identity regressions use committed fixtures instead.
+          fetch-depth: 2
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: New test policy
+        env:
+          TEST_POLICY_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: node scripts/lint-test-policy.mjs "$TEST_POLICY_BASE_SHA"
+      # Issue #833: extension/manifest.json version is what the Runtime and
+      # `doctor` compare, so two different extension builds must not share one.
+      - name: Extension version guard
+        run: node scripts/check-extension-version.mjs
+      - name: Findings/rule promotion gate
+        run: |
+          node scripts/lint-findings.mjs
+          node scripts/lint-findings.mjs --candidates
+      - name: Select Node test scope
+        id: node_scope
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_TEST_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: node scripts/select-ci-tests.mjs "$CI_TEST_BASE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Node/docs/Edge release gate
+        run: scripts/ci-node-gate.sh "${{ steps.node_scope.outputs.mode }}"
+      - name: Package and diff hygiene
+        run: scripts/release-gate.sh hygiene

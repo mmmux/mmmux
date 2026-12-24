@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# Authoritative maintainer release/test gate.
+#
+# Usage:
+#   scripts/release-gate.sh           # full local/CI gate
+#   scripts/release-gate.sh rust      # Rust fmt/lint/tests
+#   scripts/release-gate.sh node      # Node/docs/Edge/extension tests
+#   scripts/release-gate.sh hygiene   # shell/package/diff checks
+#
+# Every phase starts from the same isolated test environment profile. Runtime
+# semantics are unchanged; only this test process has production-scoped Herdr
+# overrides removed.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PHASE="${1:-full}"
+GATE_TMP=""
+RUNTIME_STARTED=0
+
+log() { printf '[release-gate] %s\n' "$*" >&2; }
+fail() { printf '[release-gate] ERROR: %s\n' "$*" >&2; exit 2; }
+
+scrub_test_environment() {
+  # These values can point ordinary commands at a developer/production runtime,
+  # config directory, Native Host origin, or alternate contract surface. Tests
+  # must opt into their fixtures explicitly instead of inheriting them.
+  unset \
+    MMMUX_PORT \
+    MMMUX_CONFIG_DIR \
+    MMMUX_INSTANCE \
+    MMMUX_ROOT \
+    MMMUX_STATE_DIR \
+    MMMUX_DEV_STATE_DIR \
+    MMMUX_BASE_URL \
+    MMMUX_CONTRACT_PROFILE \
+    MMMUX_ALL_TOOLS \
+    MMMUX_TOKEN \
+    MMMUX_EXTENSION_PATH \
+    MMMUX_EXTENSION_ORIGIN \
+    MMMUX_EXTENSION_IPC_SOCKET \
+    HERDR_CONFIG_PATH \
+    HERDR_BIN \
+    HERDR_CLIENT_SOCKET_PATH \
+    HERDR_SOCKET_PATH \
+    HERDR_SOCKET \
+    HERDR_STATE_DIR \
+    HERDR_INSTALL_DIR \
+    XDG_CONFIG_HOME
+}
+
+cleanup() {
+  local status=$?
+  set +e
+  if [ "${RUNTIME_STARTED}" -eq 1 ]; then
+    scripts/ci-herdr-runtime.sh stop
+    RUNTIME_STARTED=0
+  fi
+  if [ -n "${GATE_TMP}" ] && [ -d "${GATE_TMP}" ]; then
+    rm -rf "${GATE_TMP}"
+  fi
+  return "${status}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+setup_isolated_herdr() {
+  # Keep the Unix-domain socket short enough for macOS sockaddr_un and isolate
+  # Herdr's real persisted state through XDG_CONFIG_HOME, not just its socket.
+  GATE_TMP="$(mktemp -d /tmp/mmmux-gate.XXXXXX)"
+  export XDG_CONFIG_HOME="${GATE_TMP}/xdg"
+  export HERDR_STATE_DIR="${XDG_CONFIG_HOME}/herdr"
+  export HERDR_SOCKET="${HERDR_STATE_DIR}/herdr.sock"
+  export HERDR_SOCKET_PATH="${HERDR_SOCKET}"
+  export HERDR_INSTALL_DIR="${GATE_TMP}/bin"
+  export HERDR_BIN="${HERDR_INSTALL_DIR}/herdr"
+  # Local qualification should not depend on a fresh GitHub download when the
+  # exact pinned Herdr is already installed. Copy it into the isolated bin so
+  # state/socket/process ownership remains fully isolated. CI still downloads
+  # from the immutable release URL on an empty runner.
+  if [ "${GITHUB_ACTIONS:-}" != "true" ]; then
+    local host_herdr host_version
+    host_herdr="$(command -v herdr 2>/dev/null || true)"
+    if [ -n "${host_herdr}" ] && [ -x "${host_herdr}" ]; then
+      host_version="$("${host_herdr}" --version 2>/dev/null | awk '{print $2}')"
+      if [ "${host_version}" = "${HERDR_VERSION:-0.9.5}" ]; then
+        mkdir -p "${HERDR_INSTALL_DIR}"
+        cp "${host_herdr}" "${HERDR_BIN}"
+        chmod +x "${HERDR_BIN}"
+        log "seeded isolated Herdr ${host_version} from local pinned binary"
+      fi
+    fi
+  fi
+  # ci-herdr-runtime.sh runs in a child shell, so its PATH export cannot update
+  # this release-gate process. Export the isolated install dir here so the Node
+  # transport tests resolve the exact pinned Herdr binary in the same step.
+  export PATH="${HERDR_INSTALL_DIR}:${PATH}"
+  export GITHUB_WORKSPACE="${GITHUB_WORKSPACE:-${ROOT}}"
+  export HERDR_CI_WORKSPACE="${GATE_TMP}/workspace"
+  # Mark cleanup ownership before start so a partial spawn/readiness failure is
+  # still handled by the isolated exact-PID stop path.
+  RUNTIME_STARTED=1
+  scripts/ci-herdr-runtime.sh start
+}
+
+run_rust() {
+  log 'Rust format'
+  cargo fmt --check
+  log 'Rust lint'
+  cargo clippy --workspace --all-targets --all-features -- -D warnings
+  log 'Rust tests'
+  cargo test --workspace
+}
+
+run_node() {
+  log 'Install Node dependencies'
+  npm ci
+  log 'Build documentation site'
+  npm run build:site
+
+  log 'Start isolated pinned Herdr runtime'
+  setup_isolated_herdr
+  log 'Node tests'
+  npm run test:built
+  log 'Edge tests'
+  npm run test:edge:built
+  log 'Browser extension smoke'
+  node tests/manual/extension_smoke.mjs
+
+  log 'Stop isolated pinned Herdr runtime'
+  scripts/ci-herdr-runtime.sh stop
+  RUNTIME_STARTED=0
+}
+
+# Whitespace/conflict-marker hygiene over the commit range this tree actually
+# has. `ci.yml` checks out with `fetch-depth: 2`, so the previous commit is the
+# only guaranteed ancestor; a release verification with full history may export
+# BASE instead. Each branch keeps the check bounded and non-interactive by
+# disabling the pager and any configured external diff driver.
+run_git_diff_check() {
+  local base="${BASE:-}" range=""
+  if [ -n "${base}" ] && git rev-parse --verify --quiet "${base}^{commit}" >/dev/null; then
+    range="${base}...HEAD"
+  elif git rev-parse --verify --quiet 'HEAD~1^{commit}' >/dev/null; then
+    range='HEAD~1...HEAD'
+  fi
+  local args=(--no-ext-diff --check)
+  if [ -n "${range}" ]; then
+    args+=("${range}")
+  fi
+  GIT_PAGER=cat PAGER=cat git -c diff.external= diff "${args[@]}"
+}
+
+run_hygiene() {
+  log 'Shell syntax'
+  bash -n \
+    scripts/ci-herdr-runtime.sh \
+    scripts/ci-node-gate.sh \
+    scripts/release-gate.sh \
+    scripts/sign-macos-release.sh
+  log 'Diff hygiene'
+  run_git_diff_check
+}
+
+cd "${ROOT}"
+scrub_test_environment
+
+case "${PHASE}" in
+  rust)
+    run_rust
+    ;;
+  node)
+    run_node
+    ;;
+  hygiene)
+    run_hygiene
+    ;;
+  full)
+    run_rust
+    run_node
+    run_hygiene
+    ;;
+  *)
+    fail 'usage: scripts/release-gate.sh [full|rust|node|hygiene]'
+    ;;
+esac
+
+log "PASS phase=${PHASE}"

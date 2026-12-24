@@ -1,0 +1,33 @@
+# /brand.toml — Single Source of Truth for mmmux identity
+[brand]
+slug = "mmmux"
+version = "2.0.0-rc.2"
+display_name = "mmmux"
+tagline_title = "MM MUX"
+tagline_en = "Not a terminal. Beyond terminal, beyond multiplexer."
+github_org = "mmmux"
+public_repo = "mmmux/mmmux"
+
+[binaries]
+cli_primary = "mm"
+cli_alias = "mmmux"
+daemon = "mmmuxd"
+
+[identifiers]
+macos_app_bundle_id = "com.mmmux.app"
+service_identifier = "dev.mmmux.mmmuxd"
+systemd_unit = "mmmuxd.service"
+windows_run_key = "mmmuxd"
+keychain_service = "dev.mmmux.mmmuxd"
+config_dir_name = "mmmux"
+ipc_socket_name = "mmmuxd.sock"
+env_prefix = "MMMUX_"
+
+[endpoints]
+portal_origin = "https://mmmux.com"
+console_origin = "https://app.mmmux.com"
+mcp_endpoint = "https://app.mmmux.com/mcp"
+oauth_issuer = "https://app.mmmux.com"
+entitlement_pubkeys_v1 = [
+  "ed25519:prod_kid_2026_01:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+]

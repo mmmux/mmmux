@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="mmmux (MM MUX) — Multi-Model × Multi-Machine Multiplexer. Free, self-hostable local execution &amp; P2P MCP service.">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" type="image/png" href="./favicon.png">
+  <title>mmmux · MM MUX — Multi-Model × Multi-Machine Multiplexer</title>
+  <link rel="canonical" href="https://mmmux.com/">
+  <link rel="alternate" hreflang="en" href="https://mmmux.com/">
+  <link rel="alternate" hreflang="zh-CN" href="https://mmmux.com/zh-CN/index.html">
+  <link rel="alternate" hreflang="x-default" href="https://mmmux.com/">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-cell"><a class="brand" href="./" aria-label="mmmux home">mmmux</a><!--MMMUX_VERSION_BADGE--></div>
+    <nav class="topnav" aria-label="Primary"><a href="./docs/en/">Docs</a><a href="./docs/en/self-hosting.html">Self-Hosting</a><a href="https://github.com/mmmux/mmmux">GitHub</a></nav>
+    <div class="topbar-actions">
+      <nav class="lang-switcher" data-lang-switch aria-label="Language"><a href="./" hreflang="en" data-locale="en" aria-current="true">English</a><a href="./zh-CN/index.html" hreflang="zh-CN" data-locale="zh-CN">简体中文</a></nav>
+      <!--MMMUX_SEARCH_TRIGGER-->
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Toggle color theme"><span data-theme-icon aria-hidden="true">☾</span></button>
+    </div>
+  </header>
+
+  <main class="landing-shell">
+    <section class="landing-hero-split">
+      <header class="hero landing-hero">
+        <div class="eyebrow">MM MUX · v2.0 Open-Core</div>
+        <h1>Not a terminal. Beyond terminal, beyond multiplexer.</h1>
+        <p class="lead">The Golden Paradigm: pair your <strong>Cloud Primary Agent</strong> (Gemini Agent, Claude / Claude Duet, ChatGPT Dots, Grokbot, Muse) with <code>mmmux</code> secure middleware and <strong>Local Coding Agents</strong> — free over local loopback or your own Cloudflare Worker.</p>
+        <div class="actions">
+          <a class="primary" href="./docs/en/quick-start.html">Quick Start</a>
+          <a href="./docs/en/">Explore Docs</a>
+          <a href="./docs/en/self-hosting.html">Self-Hosting</a>
+        </div>
+      </header>
+
+      <aside class="terminal-card" aria-label="Quick Start CLI">
+        <div class="terminal-card-bar">
+          <span class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="terminal-card-title">Single Rust Binary · Multi-Call Entrypoints</span>
+        </div>
+        <div class="terminal-card-body">
+          <p>Build or install once, then run <code>mm</code>, <code>mmmux</code>, <code>mmmuxd</code>, or native macOS <code>mmmux.app</code>:</p>
+          <pre class="agent-prompt" tabindex="0"><!--MMMUX_COPY_BUTTON--><code>cargo build --release
+mm status
+mmmuxd serve</code></pre>
+          <div class="terminal-card-foot">
+            <a href="./docs/en/quick-start.html">Quick Start →</a>
+            <a href="./docs/en/architecture.html">Architecture →</a>
+            <a href="./docs/en/cli-reference.html">CLI Reference →</a>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <section aria-labelledby="bento-heading">
+      <div class="landing-section-header">
+        <span class="eyebrow">Golden Paradigm · 3-Tier Entry Ladder</span>
+        <h2 id="bento-heading">Maximize cloud subscriptions &amp; local compute</h2>
+      </div>
+      <div class="grid landing-bento-grid">
+        <article><span class="eyebrow">Tier 1 · Recommended Primary</span><h3>Autonomous Cloud Agents &amp; Bots</h3><p><strong>Gemini Agent, Claude / Claude Duet, ChatGPT Dots, Grokbot, Muse</strong> connect via Engine 1 OAuth 2.1 MCP + HMAC Webhook Wake + Desktop Supervisor for mobile/web multi-machine orchestration.</p></article>
+        <article><span class="eyebrow">Tier 2 · Turn-Based Web Chat</span><h3>Engine 2 Extension (No Wrapper Browser)</h3><p>Keep using native ChatGPT, Claude, Gemini, DeepSeek, or Grok tabs. Our Chrome MV3 0.2.11 extension injects compact <code>[mmmux wake]</code> receipts (<code>SemiAutoDraft</code> default / idle-guarded <code>AutoSendWhenIdle</code>).</p></article>
+        <article><span class="eyebrow">Tier 3 · Local IDE / CLI</span><h3>Pro 18-Tool Cross-Machine Mesh</h3><p>Drive remote macOS, Linux, and Windows hosts from Cursor, Claude Code, Codex, Antigravity, Trae, Qoder, Orca, T3 Code, or BB over tun-less UDP P2P and outbound WSS.</p></article>
+        <article><span class="eyebrow">Token Value &amp; Safety</span><h3>Zero Polling · 3-Tier Guardrails</h3><p>Compact inbox + <code>[mmmux wake]</code> + in-tray/supervisor blocker resolution cut primary context burn, backed by <code>openat</code> workspace confinement and an instant Kill Switch.</p></article>
+      </div>
+    </section>
+
+    <section class="grid landing-links-grid">
+      <article><h2>Clients &amp; ADEs</h2><p>Compare Tier 1 Cloud Agents (Gemini Agent, Claude Duet, ChatGPT Dots, Grokbot, Muse), Tier 2 Web Chats, and Tier 3 Pro 18-tool IDEs.</p><p><a href="./docs/en/clients.html">Client guide →</a></p></article>
+      <article><h2>Security &amp; Privacy</h2><p>Inspect workspace confinement, scoped execution, and local credential boundaries.</p><p><a href="./docs/en/security-and-privacy.html">Security model →</a></p></article>
+      <article><h2>Diagnostics &amp; Recovery</h2><p>Run <code>mm doctor</code>, inspect <code>~/.config/mmmux/</code>, and manage local daemon services.</p><p><a href="./docs/en/migration-and-troubleshooting.html">Troubleshooting guide →</a></p></article>
+    </section>
+  </main>
+
+  <!--MMMUX_SEARCH_UI-->
+</body>
+</html>

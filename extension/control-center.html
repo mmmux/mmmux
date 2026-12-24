@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en" class="i18n-pending">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mmmux — Control Center</title>
+  <link rel="stylesheet" href="control-center.css">
+</head>
+<body>
+  <main class="control-center">
+    <header class="topbar">
+      <div class="topbar-row">
+        <strong id="pageTitle" class="brand" data-i18n="cc_brand">mmmux</strong>
+        <span id="runtimeDot" class="dot offline runtime-dot" role="status" tabindex="0" aria-label="Runtime connecting…"></span>
+        <span id="runtimeText" class="sr-only" data-i18n="cc_runtime_connecting">Runtime connecting…</span>
+        <span id="runtimeStats" class="stats runtime-stats" hidden></span>
+        <span class="topbar-spacer"></span>
+        <div class="toolbar">
+          <button id="refreshButton" type="button" class="ghost compact-action icon-action" data-i18n-aria="cc_refresh" data-i18n-title="cc_refresh">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6v5h-5M19 11a7 7 0 1 0 1 4"/></svg>
+          </button>
+          <button id="collapseButton" type="button" class="ghost compact-action icon-action" data-i18n-aria="cc_collapse_all" data-i18n-title="cc_collapse_all">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 11 5-5 5 5M7 18l5-5 5 5"/></svg>
+          </button>
+          <button id="settingsButton" type="button" class="ghost compact-action icon-action" data-i18n-aria="cc_settings" data-i18n-title="cc_settings">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M14 4v6M6 14v6"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="brand-meta-row">
+        <div id="brandTagline" class="brand-tagline" data-i18n="cc_brand_tagline">MM MUX — Dual-Engine AI Connector</div>
+        <span id="entitlementTierBadge" class="entitlement-tier-badge" hidden></span>
+      </div>
+    </header>
+
+    <section id="readOnlyUpgradeBanner" class="upgrade-shield-banner" role="status" aria-live="polite" hidden>
+      <div class="upgrade-shield-header">
+        <span id="upgradeBannerBadge" class="upgrade-shield-badge" data-i18n="cc_readonly_shield_badge">Read-Only Shield</span>
+        <button id="dismissUpgradeBannerButton" type="button" class="ghost compact-action upgrade-shield-dismiss" data-i18n-aria="cc_upgrade_dismiss" data-i18n-title="cc_upgrade_dismiss">×</button>
+      </div>
+      <p id="upgradeBannerMessage" class="upgrade-shield-message"></p>
+      <p id="upgradeBannerRetryHint" class="upgrade-shield-hint" hidden></p>
+      <div id="upgradeBannerActions" class="upgrade-shield-actions">
+        <a id="upgradeUnlockLink" class="upgrade-unlock-cta" href="https://app.mmmux.com/billing?intent=unlock_write" target="_blank" rel="noopener noreferrer" data-i18n="cc_unlock_write_exec_cta">Unlock Write &amp; Exec</a>
+      </div>
+    </section>
+
+    <section id="hubWakePanel" class="device-panel" aria-live="polite">
+      <div class="device-panel-heading">
+        <strong>Hub SSE Wake Router</strong>
+        <span id="hubWakeBadge" class="device-summary"></span>
+      </div>
+      <div id="hubWakeStatusText" class="device-empty">Checking Hub SSE…</div>
+      <div class="read-actions">
+        <select id="hubWakeModeSelect" aria-label="Wake delivery mode">
+          <option value="semi_auto_draft">SemiAutoDraft</option>
+          <option value="auto_send_when_idle">AutoSendWhenIdle</option>
+          <option value="notify_only">NotifyOnly</option>
+        </select>
+        <button id="bindCurrentTabWakeButton" type="button" class="primary">Bind current tab</button>
+        <button id="unbindWakeButton" type="button" class="ghost">Unbind</button>
+      </div>
+    </section>
+
+    <section id="devicePanel" class="device-panel" aria-live="polite">
+      <div class="device-panel-heading">
+        <button id="deviceToggleButton" type="button" class="device-panel-toggle" aria-expanded="true">
+          <span id="deviceChevron" class="device-chevron" aria-hidden="true">⌄</span>
+          <strong data-i18n="cc_devices_heading">Worker devices</strong>
+        </button>
+        <span id="deviceSummary" class="device-summary"></span>
+      </div>
+      <div id="devicePanelBody">
+        <div id="deviceList" class="device-list">
+          <div class="device-empty" data-i18n="cc_devices_loading">Loading devices…</div>
+        </div>
+        <div id="deviceHelp" class="device-help" hidden></div>
+      </div>
+    </section>
+
+    <section id="pageContextCard" class="page-context-strip" aria-live="polite" hidden>
+      <strong id="pageContextTitle"></strong>
+      <span class="context-separator">·</span>
+      <span id="pageContextMeta"></span>
+      <span id="pageContextHelp" class="context-error" hidden></span>
+      <span class="page-context-spacer"></span>
+      <button id="syncProjectInstructionsButton" type="button" class="ghost compact-action" hidden></button>
+    </section>
+
+    <section class="workspace-panel" aria-label="mmmux workspaces" data-i18n-aria="cc_workspace_aria">
+      <div id="workspaceList" class="workspace-list">
+        <div class="empty" data-i18n="cc_loading">Loading local mmmux state…</div>
+      </div>
+    </section>
+
+    <section id="controlDock" class="control-dock" aria-label="Pane actions" data-i18n-aria="cc_target_aria" hidden>
+      <div id="targetCard" class="target-card">
+        <div class="target-heading">
+          <strong id="targetTitle">Pane actions</strong>
+          <span id="targetKindBadge" class="target-kind-badge" hidden></span>
+          <span class="spacer"></span>
+          <button id="unpinButton" type="button" class="ghost" data-i18n="cc_unpin">Collapse</button>
+        </div>
+        <div id="targetDetails" class="target-details"></div>
+        <div class="read-actions">
+          <button id="inspectButton" type="button" disabled data-i18n="cc_inspect_state">Details</button>
+          <button id="readTailButton" type="button" disabled data-i18n="cc_read_tail">Recent output</button>
+        </div>
+
+        <div id="actionHeading" hidden></div>
+        <span id="actionModeBadge" hidden></span>
+        <span id="riskBadge" hidden></span>
+        <div id="agentQuickActions" class="agent-quick-actions" hidden>
+          <button id="interruptButton" type="button" class="danger" disabled data-i18n="cc_interrupt_agent">Stop task</button>
+          <span data-i18n="cc_interrupt_agent_help">Same as Ctrl+C.</span>
+        </div>
+        <div id="modeTabs" class="mode-tabs" role="tablist" aria-label="Action" data-i18n-aria="cc_mode_aria" hidden></div>
+        <div id="modeHelp" class="mode-help"></div>
+
+        <textarea id="composer" hidden></textarea>
+        <div id="composerFooter" class="composer-footer" hidden>
+          <span id="blockedReason" class="blocked-reason"></span>
+          <button id="sendButton" type="button" class="primary" data-i18n="cc_preview_action">Preview</button>
+        </div>
+        <pre id="result" class="result" aria-live="polite"></pre>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="control-center.js"></script>
+</body>
+</html>

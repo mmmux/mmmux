@@ -1,0 +1,275 @@
+{
+  "schema_version": 1,
+  "description": "Shared acceptance-text digest parity fixture for the browser extension and the Rust runtime. Both languages must accept-trim and whitespace-canonicalize the same text the same way: Rust str::trim()/split_whitespace() Unicode White_Space semantics, with NBSP and BOM folded to a space before the split. JS String.prototype.trim()/\\s must not be used for these digests because they differ on U+FEFF and U+0085. The app_mention_cases section is the second half of the contract: the extension strips only the requested App mention token from the observed user turn, and the runtime accepts exactly that '<App pill><message>' rendering as an explicit expectation instead of trusting a content-script strip. A tolerated case means the observed text is an accepted rendering of the message; an untolerated case must still fail the runtime's expectation set.",
+  "cases": [
+    {
+      "name": "plain ascii",
+      "text": "hello world",
+      "trimmed_sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+      "canonical_sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+    },
+    {
+      "name": "outer whitespace",
+      "text": "   hello world   ",
+      "trimmed_sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+      "canonical_sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+    },
+    {
+      "name": "blank line between paragraphs",
+      "text": "Line one\n\nLine two",
+      "trimmed_sha256": "29557cc1660e65689ac478c28b709cfc0d296d035ea9848ac382fbf8c43a6568",
+      "canonical_sha256": "c2f82367a1f05db83bc69b1f63e1a4aea26e4a509bfcc6c70fe4c7e5ec44c58e"
+    },
+    {
+      "name": "double spaces",
+      "text": "alpha  beta   gamma",
+      "trimmed_sha256": "4988caa40f9f80af2ac45db4bd4abe8b8fca09e2e736e413775f907a60b5d151",
+      "canonical_sha256": "64989ccbf3efa9c84e2afe7cee9bc5828bf0fcb91e44f8c1e591638a2c2e90e3"
+    },
+    {
+      "name": "leading tab and trailing newline",
+      "text": "\talpha beta\n",
+      "trimmed_sha256": "1a989ea86150171c687b0727f218eedbb94c4665a7da9b0add1bf5de607f2bf1",
+      "canonical_sha256": "1a989ea86150171c687b0727f218eedbb94c4665a7da9b0add1bf5de607f2bf1"
+    },
+    {
+      "name": "crlf line endings",
+      "text": "one\r\ntwo",
+      "trimmed_sha256": "29a776bb35efe730dabb1b1d3ad74dbf80cc3e9009e168241798ea73adca3dcf",
+      "canonical_sha256": "8ab63e29a4ba14e4e1688f9c15e5af90895421358c945b0431f85d66977bd3d2"
+    },
+    {
+      "name": "nbsp as separator",
+      "text": "one two",
+      "trimmed_sha256": "d153e07702e5e90c726d3829656efc492593cbbeaa61ca3aac4b74ad77cd964a",
+      "canonical_sha256": "8ab63e29a4ba14e4e1688f9c15e5af90895421358c945b0431f85d66977bd3d2"
+    },
+    {
+      "name": "leading nbsp",
+      "text": " one two",
+      "trimmed_sha256": "8ab63e29a4ba14e4e1688f9c15e5af90895421358c945b0431f85d66977bd3d2",
+      "canonical_sha256": "8ab63e29a4ba14e4e1688f9c15e5af90895421358c945b0431f85d66977bd3d2"
+    },
+    {
+      "name": "leading bom",
+      "text": "﻿one two",
+      "trimmed_sha256": "638628dab6689985cf68963d9e0c30f44cab07a5a8ee6ce1b3ca4701b59e961c",
+      "canonical_sha256": "8ab63e29a4ba14e4e1688f9c15e5af90895421358c945b0431f85d66977bd3d2"
+    },
+    {
+      "name": "bom inside text",
+      "text": "one﻿two",
+      "trimmed_sha256": "7cd011936b43725158004c413f6f5a63672a6e275c2d263aa50d43d3c30f585b",
+      "canonical_sha256": "8ab63e29a4ba14e4e1688f9c15e5af90895421358c945b0431f85d66977bd3d2"
+    },
+    {
+      "name": "nel separator",
+      "text": "onetwo",
+      "trimmed_sha256": "e8d53a4188661ee4c90f34d9469bfe23728cc4eb9cf2fd3e9309ade11ec68a66",
+      "canonical_sha256": "8ab63e29a4ba14e4e1688f9c15e5af90895421358c945b0431f85d66977bd3d2"
+    },
+    {
+      "name": "leading nel",
+      "text": "one two",
+      "trimmed_sha256": "8ab63e29a4ba14e4e1688f9c15e5af90895421358c945b0431f85d66977bd3d2",
+      "canonical_sha256": "8ab63e29a4ba14e4e1688f9c15e5af90895421358c945b0431f85d66977bd3d2"
+    },
+    {
+      "name": "ideographic space",
+      "text": "one　two",
+      "trimmed_sha256": "c5f8c911a068d4767ab3990c817c8ca966fbf81fb55825f4da1cab184c065395",
+      "canonical_sha256": "8ab63e29a4ba14e4e1688f9c15e5af90895421358c945b0431f85d66977bd3d2"
+    },
+    {
+      "name": "mixed separator run",
+      "text": "one  \t two",
+      "trimmed_sha256": "b91b65ba74d385a75afca83c0c26192b7c2de17d652c40bf87a433b4d2888ccb",
+      "canonical_sha256": "8ab63e29a4ba14e4e1688f9c15e5af90895421358c945b0431f85d66977bd3d2"
+    },
+    {
+      "name": "single line with app mention token",
+      "text": "@herdr hello there",
+      "trimmed_sha256": "167e9c244f373fbb73c3202f6285a0c9bbecc5024569aecb73f1cfdc0edf9f8b",
+      "canonical_sha256": "167e9c244f373fbb73c3202f6285a0c9bbecc5024569aecb73f1cfdc0edf9f8b"
+    },
+    {
+      "name": "multiline list",
+      "text": "Line one\n  - item\n\nLine two",
+      "trimmed_sha256": "f43bbc818a7384f41ef3439b19dc1e394b63ab1e5b1fe69fb6e8c5820249efda",
+      "canonical_sha256": "39727d9b141b4d737920fb00bd44b55dbc1901d7157fca38cf77c004429bdfef"
+    },
+    {
+      "name": "emoji and spaces",
+      "text": "hi  😀  there",
+      "trimmed_sha256": "a004b41c52cdbb9b216e094a5f802df833c0e670a1aec805c43f1bc5875d01e9",
+      "canonical_sha256": "1f6eefbcaeddf8c3665fa3645af00c38a7e7fc689372829cc2fac8742852faf1"
+    }
+  ],
+  "app_mention_cases": [
+    {
+      "name": "at-sign pill",
+      "app": "mmmux",
+      "message": "hello world",
+      "observed_text": "@mmmux hello world",
+      "stripped_body": "hello world",
+      "tolerated": true,
+      "runtime_expectation": true,
+      "observed_text_trimmed_sha256": "cac25472138bbbf62ce2e3bf0d9775fc4fea35426f7e1b4c28dc6dcdd44dc724",
+      "observed_text_canonical_sha256": "cac25472138bbbf62ce2e3bf0d9775fc4fea35426f7e1b4c28dc6dcdd44dc724"
+    },
+    {
+      "name": "bare name pill",
+      "app": "mmmux",
+      "message": "hello world",
+      "observed_text": "mmmux hello world",
+      "stripped_body": "hello world",
+      "tolerated": true,
+      "runtime_expectation": true,
+      "observed_text_trimmed_sha256": "52bd6815f11f3b50c45c0ef38ff46698738df51588782ad4a819c5da0a4d83d9",
+      "observed_text_canonical_sha256": "52bd6815f11f3b50c45c0ef38ff46698738df51588782ad4a819c5da0a4d83d9"
+    },
+    {
+      "name": "prompt-link label pill",
+      "app": "mmmux",
+      "message": "hello world",
+      "observed_text": "$mmmux hello world",
+      "stripped_body": "hello world",
+      "tolerated": true,
+      "runtime_expectation": true,
+      "observed_text_trimmed_sha256": "e221f7b3a09fc22fc1ce420c2691003f7054ae761a1a1e17859ef309e19c1edd",
+      "observed_text_canonical_sha256": "e221f7b3a09fc22fc1ce420c2691003f7054ae761a1a1e17859ef309e19c1edd"
+    },
+    {
+      "name": "chip label with spaces",
+      "app": "mmmux",
+      "message": "hello world",
+      "observed_text": "mmmux hello world",
+      "stripped_body": "hello world",
+      "tolerated": true,
+      "runtime_expectation": false,
+      "observed_text_trimmed_sha256": "52bd6815f11f3b50c45c0ef38ff46698738df51588782ad4a819c5da0a4d83d9",
+      "observed_text_canonical_sha256": "52bd6815f11f3b50c45c0ef38ff46698738df51588782ad4a819c5da0a4d83d9"
+    },
+    {
+      "name": "chip label with underscore",
+      "app": "mmmux",
+      "message": "hello world",
+      "observed_text": "mmmux hello world",
+      "stripped_body": "hello world",
+      "tolerated": true,
+      "runtime_expectation": false,
+      "observed_text_trimmed_sha256": "52bd6815f11f3b50c45c0ef38ff46698738df51588782ad4a819c5da0a4d83d9",
+      "observed_text_canonical_sha256": "52bd6815f11f3b50c45c0ef38ff46698738df51588782ad4a819c5da0a4d83d9"
+    },
+    {
+      "name": "zero-width separator",
+      "app": "mmmux",
+      "message": "hello world",
+      "observed_text": "@mmmux​ hello world",
+      "stripped_body": "hello world",
+      "tolerated": true,
+      "runtime_expectation": false,
+      "observed_text_trimmed_sha256": "b3588310aa9cce9ebfb4f2b298ba9c79c7fe23851fffe5363b91272d349f6c50",
+      "observed_text_canonical_sha256": "b3588310aa9cce9ebfb4f2b298ba9c79c7fe23851fffe5363b91272d349f6c50"
+    },
+    {
+      "name": "multiline body",
+      "app": "mmmux",
+      "message": "Line one\n\nLine two",
+      "observed_text": "@mmmux\n\nLine one\n\nLine two",
+      "stripped_body": "Line one\n\nLine two",
+      "tolerated": true,
+      "runtime_expectation": true,
+      "observed_text_trimmed_sha256": "b6ebc22fa691523d8bcf8021a39c23b325d6d52eedab767bf0d654c6f9564f69",
+      "observed_text_canonical_sha256": "045cf1e2f7003a300ae6cf6f1c7a76d649d2ad1cd7f5cbe0faae6a64b22463f7"
+    },
+    {
+      "name": "dash body is not swallowed",
+      "app": "mmmux",
+      "message": "- bullet item",
+      "observed_text": "@mmmux - bullet item",
+      "stripped_body": "- bullet item",
+      "tolerated": true,
+      "runtime_expectation": true,
+      "observed_text_trimmed_sha256": "228ae9497536efd317c2ed01601792f3c571435b118f00cef3beadb7dbb56c96",
+      "observed_text_canonical_sha256": "228ae9497536efd317c2ed01601792f3c571435b118f00cef3beadb7dbb56c96"
+    },
+    {
+      "name": "pill glued to the body is not a mention",
+      "app": "mmmux",
+      "message": "hello world",
+      "observed_text": "@mmmuxhello world",
+      "stripped_body": "@mmmuxhello world",
+      "tolerated": false,
+      "runtime_expectation": false,
+      "observed_text_trimmed_sha256": "94023cf64fbc703b8fc434f7997ef16de476cb83f93a2e28cfee6c276ed622f7",
+      "observed_text_canonical_sha256": "94023cf64fbc703b8fc434f7997ef16de476cb83f93a2e28cfee6c276ed622f7"
+    },
+    {
+      "name": "a shorter pill cannot absorb the message",
+      "app": "herdr",
+      "message": "mcp hello",
+      "observed_text": "@herdrmcp hello",
+      "stripped_body": "@herdrmcp hello",
+      "tolerated": false,
+      "runtime_expectation": false,
+      "observed_text_trimmed_sha256": "31fc7d0accf784277ebd050facd6e3b7ff33ad43361467d3a615d2257d4cdb7e",
+      "observed_text_canonical_sha256": "31fc7d0accf784277ebd050facd6e3b7ff33ad43361467d3a615d2257d4cdb7e"
+    },
+    {
+      "name": "the rendered app id is a different app",
+      "app": "mmmux",
+      "message": "hello world",
+      "observed_text": "herdrmcp hello world",
+      "stripped_body": "herdrmcp hello world",
+      "tolerated": false,
+      "runtime_expectation": false,
+      "observed_text_trimmed_sha256": "a57ed1321cf61eed02ccc9b742b0854b06171c56084e4b0665594af8a3a1ec2a",
+      "observed_text_canonical_sha256": "a57ed1321cf61eed02ccc9b742b0854b06171c56084e4b0665594af8a3a1ec2a"
+    },
+    {
+      "name": "app name that prefixes the pill",
+      "app": "herdr",
+      "message": "hello world",
+      "observed_text": "@mmmux hello world",
+      "stripped_body": "@mmmux hello world",
+      "tolerated": false,
+      "runtime_expectation": false,
+      "observed_text_trimmed_sha256": "cac25472138bbbf62ce2e3bf0d9775fc4fea35426f7e1b4c28dc6dcdd44dc724",
+      "observed_text_canonical_sha256": "cac25472138bbbf62ce2e3bf0d9775fc4fea35426f7e1b4c28dc6dcdd44dc724"
+    },
+    {
+      "name": "unrequested app pill",
+      "app": "mmmux",
+      "message": "hello world",
+      "observed_text": "@otherapp hello world",
+      "stripped_body": "@otherapp hello world",
+      "tolerated": false,
+      "runtime_expectation": false,
+      "observed_text_trimmed_sha256": "7c1dfea7e08a74f39ada664444eec5827755ad955bbcbeccd1a211d1719e8ba9",
+      "observed_text_canonical_sha256": "7c1dfea7e08a74f39ada664444eec5827755ad955bbcbeccd1a211d1719e8ba9"
+    },
+    {
+      "name": "different body",
+      "app": "mmmux",
+      "message": "hello world",
+      "observed_text": "@mmmux something else",
+      "stripped_body": "something else",
+      "tolerated": false,
+      "runtime_expectation": false,
+      "observed_text_trimmed_sha256": "133455ca73f03b5503d793e452df5528539d459c603b6d3fd95ea644889ee816",
+      "observed_text_canonical_sha256": "133455ca73f03b5503d793e452df5528539d459c603b6d3fd95ea644889ee816"
+    },
+    {
+      "name": "longer body",
+      "app": "mmmux",
+      "message": "hello world",
+      "observed_text": "@mmmux hello world extra",
+      "stripped_body": "hello world extra",
+      "tolerated": false,
+      "runtime_expectation": false,
+      "observed_text_trimmed_sha256": "1d5683cecf2c9c52fba0e923b7a1d190ca41961070671e06f7f28281714c698c",
+      "observed_text_canonical_sha256": "1d5683cecf2c9c52fba0e923b7a1d190ca41961070671e06f7f28281714c698c"
+    }
+  ]
+}

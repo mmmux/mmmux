@@ -1,0 +1,58 @@
+# --- Node.js build / cache ---
+node_modules/
+dist/
+site-dist/
+*.tsbuildinfo
+
+# --- Rust build / cache ---
+target/
+
+# --- Test / coverage / tooling artifacts ---
+coverage/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.tox/
+.mypy_cache/
+.ruff_cache/
+
+# --- Logs / temp ---
+*.log
+*.tmp
+tmp/
+*.swp
+*~
+.DS_Store
+
+# --- Secrets / local auth / maintainer-local overrides ---
+.env
+.env.*
+.env.local
+!.env.example
+AGENTS.local.md
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+*.p8
+
+# --- OAuth / session / local runtime state ---
+.pi/
+
+# --- Editor / OS ---
+.vscode/
+.idea/
+*.sublime-*
+Thumbs.db
+Desktop.ini
+
+# --- Local tool artifacts ---
+.herdr/
+.herdr-uat/
+.omp/
+.hermes/
+edge/cloudflare/.wrangler/
+TODO.md
+OPTIMIZATION.md

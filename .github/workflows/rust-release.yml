@@ -1,0 +1,362 @@
+name: Rust Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The authoritative release gate includes history regressions that
+          # pin older ancestor commits. Release verification therefore needs
+          # the complete history; artifact build jobs stay shallow.
+          fetch-depth: 0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Validate authored release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(awk -F'\"' '/^version = / { print $2; exit }' crates/mmmux/Cargo.toml)"
+          release_tag="v$version"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "$release_tag" ]]; then
+            echo "release tag does not match Cargo version" >&2
+            exit 1
+          fi
+          node scripts/validate-release-notes.mjs "$release_tag"
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          if [ -z "$toolchain" ]; then
+            echo 'rust-toolchain.toml does not declare a channel' >&2
+            exit 1
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --component clippy,rustfmt
+      - name: Configure Rust compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Authoritative release gate
+        run: scripts/release-gate.sh full
+
+  targets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Load authoritative Rust release targets
+        id: matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -e '.schema_version == 1 and (.targets | length > 0) and ([.targets[].runner, .targets[].target] | all(type == "string" and length > 0))' .github/rust-release-targets.json >/dev/null
+          matrix="$(jq -c '{include: .targets}' .github/rust-release-targets.json)"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [verify, targets]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Linux musl build prerequisites
+        if: contains(matrix.target, 'linux-musl')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils musl-tools
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          if [ -z "$toolchain" ]; then
+            echo 'rust-toolchain.toml does not declare a channel' >&2
+            exit 1
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --target "${{ matrix.target }}"
+      - name: Configure Rust compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Build release binary
+        shell: bash
+        env:
+          MMMUX_BUILD_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-musl)
+              export CC_x86_64_unknown_linux_musl=musl-gcc
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+              ;;
+            aarch64-unknown-linux-musl)
+              export CC_aarch64_unknown_linux_musl=musl-gcc
+              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+              ;;
+          esac
+          cargo build --locked --release -p mmmux --target "${{ matrix.target }}"
+      - name: Stage raw release asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F'\"' '/^version = / { print $2; exit }' crates/mmmux/Cargo.toml)"
+          mkdir -p release-assets
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp "target/${{ matrix.target }}/release/mmmux.exe" "release-assets/mmmux-${VERSION}-${{ matrix.target }}.exe"
+          else
+            cp "target/${{ matrix.target }}/release/mmmux" "release-assets/mmmux-${VERSION}-${{ matrix.target }}"
+            chmod 755 "release-assets/mmmux-${VERSION}-${{ matrix.target }}"
+          fi
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: matrix.target == 'aarch64-apple-darwin'
+        with:
+          node-version: 22
+      - name: Smoke Linux release portability
+        if: contains(matrix.target, 'linux-musl')
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F'\"' '/^version = / { print $2; exit }' crates/mmmux/Cargo.toml)"
+          asset="release-assets/mmmux-${VERSION}-${{ matrix.target }}"
+          test -x "$asset"
+          "$asset" --version
+          if readelf -l "$asset" | grep -q 'Requesting program interpreter'; then
+            echo "Linux release artifact unexpectedly requires a dynamic program interpreter" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-${{ matrix.target }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  edge:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+      - name: Build canonical Edge bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F'\"' '/^version = / { print $2; exit }' crates/mmmux/Cargo.toml)"
+          out="$RUNNER_TEMP/mmmux-edge"
+          mkdir -p "$out" release-assets
+          npx --yes wrangler@4.131.1 deploy --dry-run --outdir "$out" --config edge/cloudflare/wrangler.user.example.toml
+          test -s "$out/index.js"
+          size="$(wc -c < "$out/index.js" | tr -d ' ')"
+          (( size <= 64 * 1024 * 1024 )) || { echo "Edge bundle exceeds 64 MiB" >&2; exit 1; }
+          cp "$out/index.js" "release-assets/mmmux-edge-${VERSION}.mjs"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edge-release
+          path: release-assets/*
+          if-no-files-found: error
+
+  manifest:
+    needs: [build, edge]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rust-*
+          path: release-assets
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: edge-release
+          path: release-assets
+      - name: Build release manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
+            VERSION="$(awk -F'\"' '/^version = / { print $2; exit }' crates/mmmux/Cargo.toml)"
+            TAG="v${VERSION}"
+          fi
+          node scripts/build-rust-release-manifest.mjs \
+            --root "$PWD" \
+            --assets-dir "$PWD/release-assets" \
+            --output "$PWD/release-assets/runtime-manifest.json" \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --repository-id "$GITHUB_REPOSITORY_ID" \
+            --source-commit "$GITHUB_SHA" \
+            --source-ref "$GITHUB_REF" \
+            --workflow-name "$GITHUB_WORKFLOW"
+          if [[ "$TAG" == *-* ]]; then
+            cp "$PWD/release-assets/runtime-manifest.json" "$PWD/release-assets/release-manifest.json"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+
+  attest:
+    needs: manifest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-release-bundle
+          path: release-assets
+      - name: Attest release or qualification assets
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/mmmux-*
+            release-assets/mmmux-edge-*.mjs
+            release-assets/*manifest.json
+      - name: Detect legacy pair qualification assets
+        id: legacy_qual
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          qual_files=(release-assets/legacy-pair-qualification-*.json)
+          if (( ${#qual_files[@]} > 0 )); then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Attest legacy pair qualification assets
+        if: steps.legacy_qual.outputs.present == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/legacy-pair-qualification-*.json
+
+  qualification:
+    needs: attest
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-release-bundle
+          path: release-assets
+      - name: Verify qualification source identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="release-assets/runtime-manifest.json"
+          source_commit="$(jq -r '.release_identity.source_commit' "$manifest")"
+          source_ref="$(jq -r '.release_identity.source_ref' "$manifest")"
+          [[ "$source_commit" == "$GITHUB_SHA" ]] || { echo "qualification source_commit does not match dispatched commit" >&2; exit 1; }
+          [[ "$source_ref" == "$GITHUB_REF" ]] || { echo "qualification source_ref does not match dispatched ref" >&2; exit 1; }
+          [[ "$source_ref" != refs/tags/* ]] || { echo "qualification mode refuses a tag ref" >&2; exit 1; }
+          echo "qualification_ok commit=$source_commit ref=$source_ref assets=$(jq '.assets | length' "$manifest")"
+          {
+            echo '### Qualification bundle'
+            echo
+            echo "Commit: $source_commit"
+            echo "Source ref: $source_ref"
+            echo
+            echo 'This workflow-dispatch run builds and attests the candidate bundle but never publishes a GitHub Release. macOS paid Developer ID signing is optional hardening, not a release prerequisite.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: attest
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    environment: release-production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-release-bundle
+          path: release-assets
+      - name: Verify immutable release identity
+        id: bundle
+        env:
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="release-assets/runtime-manifest.json"
+          tag="$(jq -r '.tag' "$manifest")"
+          source_commit="$(jq -r '.release_identity.source_commit' "$manifest")"
+          source_ref="$(jq -r '.release_identity.source_ref' "$manifest")"
+          [[ "$tag" == "$GITHUB_REF_NAME" ]] || { echo "manifest tag does not match pushed ref" >&2; exit 1; }
+          [[ "$source_commit" == "$GITHUB_SHA" ]] || { echo "manifest source_commit does not match tag commit" >&2; exit 1; }
+          [[ "$source_ref" == "refs/tags/$GITHUB_REF_NAME" ]] || { echo "manifest source_ref does not match pushed tag" >&2; exit 1; }
+          expected_assets="$(jq -c '[.assets[].name] | sort' "$manifest")"
+          actual_assets="$(find release-assets -maxdepth 1 -type f -name 'mmmux-*' -printf '%f\n' | sort | jq -R -s -c 'split("\n") | map(select(length > 0))')"
+          [[ "$actual_assets" == "$expected_assets" ]] || { echo "release bundle binaries do not match manifest assets" >&2; exit 1; }
+          release_asset_count="$(find release-assets -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          echo "release_identity_ok tag=$tag commit=$source_commit assets=$(jq '.assets | length' "$manifest") bundle_files=$release_asset_count"
+          echo "release_asset_count=$release_asset_count" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_RELEASE_ASSET_COUNT: ${{ steps.bundle.outputs.release_asset_count }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "GitHub Release $GITHUB_REF_NAME already exists; refusing publish overwrite" >&2
+            exit 1
+          fi
+          notes_file="docs/releases/$GITHUB_REF_NAME.md"
+          node scripts/validate-release-notes.mjs "$GITHUB_REF_NAME" "$notes_file"
+          release_flags=(--verify-tag --notes-file "$notes_file")
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" release-assets/* "${release_flags[@]}"
+
+          release_json="$(gh release view "$GITHUB_REF_NAME" --json tagName,isDraft,isPrerelease,assets,url)"
+          [[ "$(jq -r '.tagName' <<<"$release_json")" == "$GITHUB_REF_NAME" ]]
+          [[ "$(jq -r '.isDraft' <<<"$release_json")" == "false" ]]
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            [[ "$(jq -r '.isPrerelease' <<<"$release_json")" == "true" ]]
+          fi
+          [[ "$(jq '.assets | length' <<<"$release_json")" == "$EXPECTED_RELEASE_ASSET_COUNT" ]]
+          echo "$release_json" | jq -c '{tagName,isDraft,isPrerelease,url,assets:[.assets[].name]}'

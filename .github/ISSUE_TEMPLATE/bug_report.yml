@@ -1,0 +1,26 @@
+name: Bug report
+description: Report a reproducible bug in mmmux
+title: "fix: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Current vs. expected behavior
+      description: Describe what happened and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Shortest exact reproduction
+      description: Exact commands or steps to reproduce. Redact any tokens or personal paths.
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: Output of `mm status` (redacted), OS, and client/extension version.
+    validations:
+      required: true
