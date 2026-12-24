@@ -1897,6 +1897,10 @@ impl HostV2Runtime {
 
         let client_request_id =
             mmmux_core::direct_pool_port::extract_business_client_request_id(raw_args);
+        let mut raw_args = raw_args.clone();
+        let approval_id = raw_args
+            .as_object_mut()
+            .and_then(|args| args.remove("approval_id"));
         let raw_req = json!({
             "jsonrpc": "2.0",
             "id": req_id.clone(),
@@ -1974,10 +1978,18 @@ impl HostV2Runtime {
             }
         }
 
+        let mut guard_request = if authority.is_hosted_cloud() {
+            raw_req
+        } else {
+            compiled.clone()
+        };
+        if let Some(approval_id) = approval_id {
+            guard_request["approval_id"] = approval_id;
+        }
         let (guard_err, exec_proof) = self
             .guard_mcp_tool_call_with_ingress_and_hold_hook_and_exec_proof(
                 authority,
-                &compiled,
+                &guard_request,
                 default_profile,
                 caller_principal,
                 device_id,
@@ -1992,6 +2004,12 @@ impl HostV2Runtime {
                 self.mutation_dedupe.abort_pre_send_key(key);
             }
             return normalize_to_bare_tool_result(err_resp);
+        }
+        if self.guard.kill_switch.is_engaged() {
+            if let Some(ref key) = active_dedupe_key {
+                self.mutation_dedupe.abort_pre_send_key(key);
+            }
+            return mcp_bare_tool_error("kill_switch_engaged", "mmmux kill switch is engaged");
         }
 
         let (_cancel_tx, cancel_rx) = watch::channel(false);
@@ -2332,10 +2350,23 @@ impl HostV2Runtime {
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        let args = request
+        let mut args = request
             .pointer("/params/arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        if let Some(approval_id) = request.get("approval_id") {
+            let Some(arguments) = args.as_object_mut() else {
+                return (
+                    Some(mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "expected tool arguments object",
+                    )),
+                    None,
+                );
+            };
+            arguments.insert("approval_id".to_owned(), approval_id.clone());
+        }
         let ticket = self
             .entitlement
             .read()
@@ -2522,7 +2553,7 @@ impl HostV2Runtime {
                         "result": {
                             "isError": true,
                             "content": [{ "type": "text", "text": err }],
-                            "structuredContent": { "ok": false, "code": "guard_error" }
+                            "structuredContent": { "ok": false, "code": if args.get("approval_id").is_some() { "invalid_approval" } else { "guard_error" } }
                         }
                     })),
                     None,
@@ -2624,26 +2655,64 @@ impl HostV2Runtime {
             GuardOutcome::ApprovalPending {
                 approval_id,
                 expires_in_sec,
-            } => (
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "isError": true,
-                        "content": [{
-                            "type": "text",
-                            "text": format!("approval_pending: {approval_id} (expires in {expires_in_sec}s)")
-                        }],
-                        "structuredContent": {
-                            "ok": false,
-                            "code": "approval_pending",
-                            "approval_id": approval_id,
-                            "expires_in_sec": expires_in_sec
-                        }
+            } => {
+                let folder = self
+                    .guard
+                    .tier3
+                    .resolve_trust_folder_for_pending(&approval_id)
+                    .ok()
+                    .flatten();
+                let target_folder =
+                    folder
+                        .as_ref()
+                        .and_then(|folder| folder.file_name())
+                        .map(|name| {
+                            let (name, _) =
+                                mmmux_core::secret_redactor::redact_and_truncate_summary(
+                                    &name.to_string_lossy(),
+                                );
+                            format!("…/{name}")
+                        });
+                let operation_summary = match tool_name {
+                    "mmmux_fs_list" => "List files",
+                    "read_files" | "mmmux_fs_read" => "Read files",
+                    "browse_files" | "mmmux_fs_grep" => "Browse or search files",
+                    "write_file" | "mmmux_fs_write" | "mmmux_fs_edit" | "mmmux_fs_patch" => {
+                        "Modify files"
                     }
-                })),
-                None,
-            ),
+                    "run_command" | "mmmux_exec" | "mmmux_exec_start" | "mmmux_exec_kill" => {
+                        "Run or manage a command"
+                    }
+                    "dispatch_agent" | "mmmux_prompt" => "Dispatch an agent",
+                    _ => "Use a workstation tool",
+                };
+                (
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "isError": true,
+                            "content": [{
+                                "type": "text",
+                                "text": format!("approval_pending: {approval_id} (expires in {expires_in_sec}s)\nOpen Guard on {device_id} to approve this request. Then retry with the same arguments and approval_id {approval_id}.")
+                            }],
+                            "structuredContent": {
+                                "ok": false,
+                                "code": "approval_pending",
+                                "device_id": device_id,
+                                "approval_id": approval_id,
+                                "expires_in_sec": expires_in_sec,
+                                "expires_in_seconds": expires_in_sec,
+                            "hold_window_seconds": hold_timeout.as_secs(),
+                            "ticket_ttl_seconds": mmmux_core::guard::SINGLE_USE_GRANT_TTL_SEC,
+                                "target_folder": target_folder,
+                                "operation_summary": operation_summary,
+                            }
+                        }
+                    })),
+                    None,
+                )
+            }
             GuardOutcome::DeniedByUser => (
                 Some(json!({
                     "jsonrpc": "2.0",
@@ -4787,6 +4856,7 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                     Err(e) => return mcp_tool_error(req_id, "exec_isolation_unavailable", e),
                 };
 
+                let mut kill_switch_changes = runtime.guard.kill_switch.subscribe();
                 let exec_seq = runtime.next_exec_seq.fetch_add(1, Ordering::Relaxed);
                 let (revoke_cancel_tx, mut revoke_cancel_rx) = watch::channel(false);
                 let (reaped_tx, _) = watch::channel(false);
@@ -5093,13 +5163,18 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                                 });
                                 break;
                             }
-                            _ = cancel_rx_sup.changed() => {
+                            _ = async {
+                                tokio::select! {
+                                    _ = cancel_rx_sup.changed() => {}
+                                    _ = kill_switch_changes.changed() => {}
+                                }
+                            } => {
                                 confirmed_exit = terminate_and_verify_pgid(pgid, &mut child, false).await;
                                 let _ = drain_pipe_collector(out_buf, out_handle, Duration::from_millis(250), output_limit).await;
                                 let _ = drain_pipe_collector(err_buf, err_handle, Duration::from_millis(250), output_limit).await;
                                 final_res = Some(if confirmed_exit {
                                     json!({
-                                        "content": [{ "type": "text", "text": "command killed on stop/shutdown" }],
+                                        "content": [{ "type": "text", "text": "command stopped" }],
                                         "structuredContent": {
                                             "status": "stopped",
                                             "code": "command_cancelled",
@@ -5323,7 +5398,11 @@ fn encode_relay_outbound(mut frame: Value, conn_epoch: u64, paired: bool) -> Str
     }
     frame["conn_epoch"] = json!(conn_epoch);
     let result = &frame["result"];
-    if paired && (result["isError"] == true || result.get("error").is_some()) {
+    // Only result frames preserve the MCP approval record through the Hub.
+    if paired
+        && result["structuredContent"]["code"] != "approval_pending"
+        && (result["isError"] == true || result.get("error").is_some())
+    {
         let error = result
             .pointer("/structuredContent/message")
             .and_then(Value::as_str)
@@ -5686,11 +5765,13 @@ where
                     };
                     let caller_principal_owned =
                         format!("tenant:{tenant_id}:caller:{raw_caller}");
-                    let arguments = val
+                    let mut arguments = val
                         .get("args")
                         .or_else(|| val.get("arguments"))
                         .cloned()
                         .unwrap_or_else(|| json!({}));
+                    let approval_id = arguments.as_object_mut().and_then(|args| args.remove("approval_id"))
+                        .or_else(|| val.get("approval_id").cloned());
                     let profile = if matches!(
                         tool_name.as_str(),
                         "list_computers"
@@ -5704,12 +5785,15 @@ where
                     } else {
                         ToolProfile::Pro18
                     };
-                    let rpc = json!({
+                    let mut rpc = json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "method": "tools/call",
                         "params": { "name": tool_name, "arguments": arguments }
                     });
+                    if let Some(approval_id) = approval_id {
+                        rpc["approval_id"] = approval_id;
+                    }
 
                     let Ok(permit) = Arc::clone(&task_sem).try_acquire_owned() else {
                         let busy_reply = json!({
@@ -6536,6 +6620,9 @@ where
         })
         .await;
     }
+    v2_runtime
+        .guard
+        .clear_hosted_approvals(&tenant_id, session_epoch);
     // Terminate any background commands belonging to this session AFTER session_closing is set
     let session_bgs: Vec<BackgroundCommandEntry> = v2_runtime
         .bg_commands
@@ -8627,6 +8714,7 @@ mod tests {
             args.os_arch.clone(),
         );
         cfg.paired = true;
+        cfg.approval_hold_timeout = Duration::from_millis(50);
         let (stop, stop_rx) = watch::channel(false);
         let daemon = tokio::spawn(run_prepared_serve(args, Some(cfg), stop_rx));
         tokio::time::timeout(Duration::from_secs(35), async {
@@ -8660,6 +8748,30 @@ mod tests {
                 assert!(read.get("error").is_none());
 
                 if epoch == 17 {
+                    let output = workspace.join("approval.txt");
+                    let mut write = json!({
+                        "kind": "tool_call_v2", "request_id": "write", "caller_principal": "user_test",
+                        "tool_name": "mmmux_fs_write", "arguments": { "path": output, "content": "approved" },
+                    });
+                    ws.send(text(write.clone())).await.unwrap();
+                    let hold: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                    assert_eq!(hold["kind"], "approval_hold_v2");
+                    let pending: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                    assert_eq!(pending["conn_epoch"], epoch);
+                    let details = &pending["result"]["structuredContent"];
+                    assert_eq!(details["code"], "approval_pending", "{pending}");
+                    assert_eq!(details["approval_id"], hold["approval_id"]);
+                    assert_eq!(details["operation_summary"], "Modify files");
+                    assert!(details["expires_in_seconds"].as_u64().unwrap() > 0);
+                    assert!(!output.exists());
+                    let mut ipc = IpcClient::connect_unix(&root.join(BRAND_IPC_SOCKET_NAME)).await.unwrap();
+                    ipc.guard_submit_decision(details["approval_id"].as_str().unwrap(), ApprovalDecision::AllowOnce, None, None).await.unwrap();
+                    write["arguments"]["approval_id"] = details["approval_id"].clone();
+                    ws.send(text(write)).await.unwrap();
+                    let written: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                    assert_eq!(written["result"]["structuredContent"]["ok"], true, "{written}");
+                    assert_eq!(std::fs::read_to_string(output).unwrap(), "approved");
+
                     #[cfg(target_os = "macos")]
                     {
                         ws.send(text(json!({
@@ -10255,6 +10367,17 @@ mod tests {
             ))
             .await
             .unwrap();
+            let hold_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let ControlFrameV2::ApprovalHoldV2(hold) =
+                decode_frame(&hold_raw, ConnectMode::ManagedCloud).unwrap()
+            else {
+                panic!("write must require approval: {hold_raw}");
+            };
+            assert!(!Path::new(&target_file_str).exists());
+            let mut ipc = IpcClient::connect_unix(&sock_path_srv).await.unwrap();
+            ipc.guard_submit_decision(&hold.approval_id, ApprovalDecision::AllowOnce, None, None)
+                .await
+                .unwrap();
             let w_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
             let w_v: Value = serde_json::from_str(&w_raw).unwrap();
             assert_eq!(w_v["result"]["structuredContent"]["ok"], true);
@@ -10418,6 +10541,15 @@ mod tests {
             ))
             .await
             .unwrap();
+            let hold_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let ControlFrameV2::ApprovalHoldV2(hold) =
+                decode_frame(&hold_raw, ConnectMode::ManagedCloud).unwrap()
+            else {
+                panic!("agent dispatch must require approval: {hold_raw}");
+            };
+            ipc.guard_submit_decision(&hold.approval_id, ApprovalDecision::AllowOnce, None, None)
+                .await
+                .unwrap();
             let tui_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
             let tui_v: Value = serde_json::from_str(&tui_raw).unwrap();
             assert_eq!(

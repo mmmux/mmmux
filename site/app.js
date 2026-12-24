@@ -1,10 +1,5 @@
 (() => {
-  const root = document.documentElement;
   const body = document.body;
-  const themeKey = "herdr-docs-theme";
-  const themeButton = document.querySelector("[data-theme-toggle]");
-  const themeIcon = document.querySelector("[data-theme-icon]");
-
   const i18nNode = document.querySelector("#search-i18n");
   let i18n = {};
   if (i18nNode) {
@@ -18,41 +13,6 @@
   function uiString(key, fallback) {
     return typeof i18n[key] === "string" && i18n[key] ? i18n[key] : fallback;
   }
-
-  function applyTheme(theme) {
-    root.dataset.theme = theme;
-    if (themeIcon) {
-      themeIcon.textContent = theme === "dark" ? "☀" : "☾";
-    }
-    if (themeButton) {
-      themeButton.setAttribute(
-        "aria-label",
-        theme === "dark"
-          ? uiString("themeToLight", "Switch to light theme")
-          : uiString("themeToDark", "Switch to dark theme")
-      );
-    }
-  }
-
-  let savedTheme = null;
-  try {
-    savedTheme = localStorage.getItem(themeKey);
-  } catch {
-    savedTheme = null;
-  }
-  const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const initialTheme = savedTheme === "dark" || savedTheme === "light" ? savedTheme : (prefersDark ? "dark" : "light");
-  applyTheme(initialTheme);
-
-  themeButton?.addEventListener("click", () => {
-    const next = root.dataset.theme === "dark" ? "light" : "dark";
-    try {
-      localStorage.setItem(themeKey, next);
-    } catch {
-      /* storage unavailable */
-    }
-    applyTheme(next);
-  });
 
   const navToggle = document.querySelector("[data-nav-toggle]");
   const sidebar = document.querySelector("[data-sidebar]");
@@ -250,11 +210,4 @@
     updateActiveToc();
   }
 
-  window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", (event) => {
-    try {
-      if (!localStorage.getItem(themeKey)) applyTheme(event.matches ? "dark" : "light");
-    } catch {
-      applyTheme(event.matches ? "dark" : "light");
-    }
-  });
 })();
