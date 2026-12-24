@@ -29,5 +29,5 @@ console_origin = "https://app.mmmux.com"
 mcp_endpoint = "https://app.mmmux.com/mcp"
 oauth_issuer = "https://app.mmmux.com"
 entitlement_pubkeys_v1 = [
-  "ed25519:prod_kid_2026_01:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  "ed25519:prod_kid_2026_01:deXLQMrYTLNPOY87sbCxvzfO2oetqKvOMt-a7Bh0yms"
 ]
