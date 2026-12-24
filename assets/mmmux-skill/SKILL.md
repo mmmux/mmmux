@@ -1,10 +1,10 @@
 ---
 name: mmmux
-version: 2.0.0
+version: 2.0.3
 description: Unified mmmux middleware orchestration skill for Run / Task / Dispatch / Decision Gate / SessionStream across hc, rex, and tmux backends, with upper Web Chat, IDE/ADE, Bot, and passthrough MCP support.
 ---
 
-# mmmux Orchestration Skill (`2.0.0`)
+# mmmux Orchestration Skill (`2.0.3`)
 
 `mmmux` is the **middleware control plane** between any upper orchestrator (Web Chat, IDE/ADE, Bot, or Webhook) and local or remote execution backends (`hc`, `rex`, `tmux`). Keep this entrypoint compact; load `references/*.md` on demand.
 
@@ -43,7 +43,7 @@ description: Unified mmmux middleware orchestration skill for Run / Task / Dispa
 - **Graph (Minimal DAG & `HEAD SHA` Pinning)**: Run deterministic verifiers first; invalidate only affected downstream nodes; bind every `accepted` verdict to exact `HEAD SHA`.
 - **Token-Value Maximization**: Read `final_excerpt` / `[mmmux wake]` first; dispatch-and-yield with zero spin-polling; strip ANSI; resolve interactive blocks in `/supervisor` or tray; triage routine checks to fast models.
 
-## On-Demand References (Server `2.0.0`)
+## On-Demand References (Server `2.0.3`)
 
 - `references/middleware-backends.md` — `hc` / `rex` / `tmux` normalization matrix & `SessionStream`
 - `references/orchestration-protocol.md` — `Run / Task / Dispatch / Decision Gate`, `worker_done`, `Settled/Ended/Destroyed`

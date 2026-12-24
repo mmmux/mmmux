@@ -112,6 +112,7 @@ fn print_help() {
          \tmm attach <terminal_id> [--device <id>] [--write|--read-only]\n\
          \tmm pause | mm resume | mm guard <list|approve|deny>\n\
          \tmmmuxd serve [--local-only] [--socket-dir <dir>] [--workspace <path>]\n\
-         \tmmmuxd serve --cloud [--socket-dir <dir>] [--workspace <path>]\n"
+         \tmmmuxd serve --cloud [--socket-dir <dir>] [--workspace <path>] [--allow-exec]\n\
+         \t--allow-exec enables unattended mmmux_exec in explicit workspaces with Cloud automation entitlement.\n"
     );
 }

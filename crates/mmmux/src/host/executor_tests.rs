@@ -57,6 +57,129 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn hosted_grep_accepts_path_and_gives_root_precedence() {
+    let fixture = Fixture::new();
+    fs::write(fixture.workspace.join("notes.txt"), "grep fixture\n").unwrap();
+    for arguments in [
+        json!({"path": fixture.workspace, "pattern": "fixture"}),
+        json!({"root": fixture.workspace, "path": fixture.dir, "pattern": "fixture"}),
+    ] {
+        let result = fixture.call("mmmux_fs_grep", arguments).await;
+        assert_eq!(
+            result["structuredContent"]["matches"][0]["text"], "grep fixture",
+            "{result}"
+        );
+    }
+    let denied = fixture
+        .call(
+            "mmmux_fs_grep",
+            json!({
+                "root": fixture.dir, "path": fixture.workspace, "pattern": "fixture",
+            }),
+        )
+        .await;
+    assert_eq!(
+        denied["structuredContent"]["code"], "approval_pending",
+        "{denied}"
+    );
+}
+
+#[tokio::test]
+async fn serve_allow_exec_preserves_default_approval_and_workspace_fences() {
+    let fixture = Fixture::new();
+    let parse = |flags: &[&str], workspace: bool| {
+        let mut args = vec![
+            "serve".into(),
+            "--socket-dir".into(),
+            fixture.dir.to_string_lossy().into_owned(),
+        ];
+        args.extend(flags.iter().map(|&flag| flag.to_owned()));
+        if workspace {
+            args.extend([
+                "--workspace".into(),
+                fixture.workspace.to_string_lossy().into_owned(),
+            ]);
+        }
+        parse_public_v2_cli(None, &args)
+    };
+    assert!(parse(&["--allow-exec"], true).is_err());
+    assert!(parse(&["--cloud", "--allow-exec"], false).is_err());
+    let PublicV2Command::Serve(default) = parse(&["--cloud"], true).unwrap().unwrap() else {
+        panic!("expected serve command");
+    };
+    assert!(!default.allow_exec);
+    configure_serve_workspaces(&fixture.runtime, &default).unwrap();
+    let pending = fixture
+        .call("mmmux_exec", json!({"command": "printf unapproved"}))
+        .await;
+    assert_eq!(
+        pending["structuredContent"]["code"], "approval_pending",
+        "{pending}"
+    );
+
+    let PublicV2Command::Serve(enabled) =
+        parse(&["--cloud", "--allow-exec"], true).unwrap().unwrap()
+    else {
+        panic!("expected serve command");
+    };
+    configure_serve_workspaces(&fixture.runtime, &enabled).unwrap();
+    let outside = fixture
+        .call(
+            "mmmux_exec",
+            json!({"command": "printf outside", "cwd": fixture.dir}),
+        )
+        .await;
+    assert_eq!(
+        outside["structuredContent"]["code"], "path_denied",
+        "{outside}"
+    );
+    let privileged = fixture
+        .call("mmmux_exec", json!({"command": "sudo true"}))
+        .await;
+    assert_eq!(
+        privileged["structuredContent"]["code"], "approval_pending",
+        "{privileged}"
+    );
+
+    let added_later = fixture.dir.join("added-later");
+    fs::create_dir(&added_later).unwrap();
+    fixture.runtime.authorize_workspace(&added_later).unwrap();
+    let pending = fixture
+        .call(
+            "mmmux_exec",
+            json!({"command": "printf outside", "cwd": added_later}),
+        )
+        .await;
+    assert_eq!(
+        pending["structuredContent"]["code"], "approval_pending",
+        "{pending}"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let outside_file = fixture.dir.join("outside.txt");
+        fs::write(&outside_file, "private fixture").unwrap();
+        let escaped = fixture
+            .call(
+                "mmmux_exec",
+                json!({
+                    "command": format!("cat '{}'", outside_file.display()),
+                }),
+            )
+            .await;
+        assert_eq!(escaped["structuredContent"]["exit_code"], 1, "{escaped}");
+        assert_eq!(escaped["structuredContent"]["stdout"], "", "{escaped}");
+        assert!(
+            escaped["structuredContent"]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("Operation not permitted"),
+            "{escaped}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn hosted_file_tools_accept_both_parameter_shapes_and_apply_unified_diffs() {
     let fixture = Fixture::new();
     let notes = fixture.workspace.join("notes.txt");

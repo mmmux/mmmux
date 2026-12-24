@@ -26,6 +26,8 @@ test("user loads mmmux orchestration skill | Given assets/mmmux-skill | When siz
 
   const manifest = JSON.parse(read("assets/mmmux-skill/manifest.json"));
   assert.equal(manifest.version, versionMatch[1]);
+  assert.equal(manifest.version, JSON.parse(read("package.json")).version);
+  assert.equal(skill.match(/^version: (.+)$/m)?.[1], manifest.version);
   assert.equal(manifest.server_version_pin, versionMatch[1]);
   assert.equal(manifest.entrypoint, "SKILL.md");
 

@@ -2360,7 +2360,11 @@ impl HostV2Runtime {
             None
         };
 
-        let target_paths = extract_all_target_paths(&args);
+        let target_paths = if tool_name == "mmmux_fs_grep" {
+            grep_root(&args).map(PathBuf::from).into_iter().collect()
+        } else {
+            extract_all_target_paths(&args)
+        };
         let commands = extract_all_commands(&args);
         #[cfg(unix)]
         let (target_paths, commands) = {
@@ -4165,14 +4169,12 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 use rustix::fs::{AtFlags, Dir, FileType, statat};
                 use std::io::Read as _;
 
-                let (Some(root_raw), Some(pattern)) = (
-                    args.get("root").and_then(Value::as_str),
-                    args.get("pattern").and_then(Value::as_str),
-                ) else {
+                let (Some(root_raw), Some(pattern)) = (grep_root(&args), args["pattern"].as_str())
+                else {
                     return mcp_tool_error(
                         req_id,
                         "invalid_params",
-                        "mmmux_fs_grep requires root and pattern",
+                        "mmmux_fs_grep requires root or path, and pattern",
                     );
                 };
                 let (pinned, segs) =
@@ -6595,6 +6597,15 @@ fn push_non_empty_path(out: &mut Vec<PathBuf>, raw: Option<&str>) {
     }
 }
 
+fn grep_root(args: &Value) -> Option<&str> {
+    ["root", "path"].into_iter().find_map(|key| {
+        args[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+    })
+}
+
 fn extract_all_target_paths(args: &Value) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for key in [
@@ -6679,6 +6690,7 @@ pub enum CloudMode {
 pub struct ServeCliArgs {
     pub socket_dir: PathBuf,
     pub cloud: CloudMode,
+    pub allow_exec: bool,
     pub ws_url: Option<String>,
     pub device_id: String,
     pub tenant_id: String,
@@ -6690,11 +6702,23 @@ pub struct ServeCliArgs {
     pub os_arch: String,
 }
 
+impl ServeCliArgs {
+    fn validate_allow_exec(&self) -> Result<(), String> {
+        if self.allow_exec && (self.cloud != CloudMode::Required || self.workspaces.is_empty()) {
+            return Err(
+                "--allow-exec requires --cloud and at least one explicit --workspace".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Debug for ServeCliArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServeCliArgs")
             .field("socket_dir", &self.socket_dir)
             .field("cloud", &self.cloud)
+            .field("allow_exec", &self.allow_exec)
             .field("ws_url", &self.ws_url)
             .field("device_id", &self.device_id)
             .field("tenant_id", &self.tenant_id)
@@ -6837,6 +6861,7 @@ pub fn parse_public_v2_cli(
         "serve" => {
             let mut socket_dir = None;
             let mut cloud = CloudMode::Auto;
+            let mut allow_exec = false;
             let mut ws_url = None;
             let mut device_id = "dev_local".to_owned();
             let mut tenant_id = "ten_local".to_owned();
@@ -6867,6 +6892,10 @@ pub fn parse_public_v2_cli(
                             return Err("--cloud and --local-only cannot be combined".to_owned());
                         }
                         cloud = mode;
+                        i += 1;
+                    }
+                    "--allow-exec" => {
+                        allow_exec = true;
                         i += 1;
                     }
                     "--socket-dir" => {
@@ -6915,7 +6944,7 @@ pub fn parse_public_v2_cli(
                     }
                     other => {
                         return Err(format!(
-                            "unknown serve flag '{other}'; usage: mmmuxd serve [--socket-dir <dir>] [--cloud | --local-only | --ws-url <url>] [--workspace <dir>]"
+                            "unknown serve flag '{other}'; see mm --help for serve options"
                         ));
                     }
                 }
@@ -6927,9 +6956,10 @@ pub fn parse_public_v2_cli(
                 Some(d) => d,
                 None => default_mmmux_config_dir()?,
             };
-            Ok(Some(PublicV2Command::Serve(ServeCliArgs {
+            let serve = ServeCliArgs {
                 socket_dir,
                 cloud,
+                allow_exec,
                 ws_url,
                 device_id,
                 tenant_id,
@@ -6939,7 +6969,9 @@ pub fn parse_public_v2_cli(
                 workspaces,
                 p2p_bind,
                 os_arch,
-            })))
+            };
+            serve.validate_allow_exec()?;
+            Ok(Some(PublicV2Command::Serve(serve)))
         }
         "status" => {
             let has_explicit_socket = args[1..]
@@ -7366,8 +7398,46 @@ pub async fn run_serve_command(
     args: ServeCliArgs,
     stop_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    args.validate_allow_exec()?;
     let prepared_ws_cfg = prepare_managed_cloud(&args)?;
     run_prepared_serve(args, prepared_ws_cfg, stop_rx).await
+}
+
+#[cfg(unix)]
+fn configure_serve_workspaces(runtime: &HostV2Runtime, args: &ServeCliArgs) -> Result<(), String> {
+    if args.workspaces.is_empty() && args.cloud == CloudMode::Required {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.parent().is_some())
+            .ok_or("cloud mode requires an absolute HOME directory or explicit --workspace")?;
+        runtime.authorize_workspace(&home)?;
+        return Ok(());
+    }
+
+    let mut rules = Vec::new();
+    for ws in &args.workspaces {
+        let root = runtime.authorize_workspace(ws)?;
+        if args.allow_exec {
+            rules.push(mmmux_core::guard::ScopedAutomationRule {
+                rule_id: "--allow-exec".into(),
+                path_prefix: root.canonical_path.clone(),
+                allowed_tools: vec!["mmmux_exec".into()],
+                // Gate 4 still filters destructive commands and checks the hosted ticket.
+                command_prefixes: vec![String::new()],
+                expires_at_unix: u64::MAX,
+                remaining_uses: u32::MAX,
+            });
+        }
+    }
+    if !rules.is_empty() {
+        runtime
+            .guard
+            .automation_rules
+            .lock()
+            .map_err(|_| "workspace automation rules unavailable")?
+            .extend(rules);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -7384,17 +7454,7 @@ async fn run_prepared_serve(
         .map_err(|e| format!("create socket dir {}: {e}", args.socket_dir.display()))?;
     let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
     let runtime = Arc::new(HostV2Runtime::new(slot, Some(device_id.clone())));
-    if args.workspaces.is_empty() && args.cloud == CloudMode::Required {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute() && path.parent().is_some())
-            .ok_or("cloud mode requires an absolute HOME directory or explicit --workspace")?;
-        runtime.authorize_workspace(&home)?;
-    } else {
-        for ws in &args.workspaces {
-            runtime.authorize_workspace(ws)?;
-        }
-    }
+    configure_serve_workspaces(&runtime, &args)?;
     runtime.install_default_udp_data_handler();
     runtime.install_workspace_revocation_handler();
     runtime
@@ -8519,10 +8579,10 @@ mod tests {
                 jti: "test-paired-ticket".into(),
                 iss: mmmux_core::brand::BRAND_CONSOLE_ORIGIN.into(),
                 tenant_id: "ten_pair".into(),
-                tier: PlanTier::FreeStarter,
+                tier: PlanTier::Pro,
                 max_devices: 1,
                 device_rank: 1,
-                capabilities: EntitlementTicket::free_starter_capabilities(),
+                capabilities: EntitlementTicket::pro_capabilities(),
                 iat: unix_now(),
                 exp: unix_now() + 3600,
                 offline_grace_until: unix_now() + 86400,
@@ -8544,6 +8604,7 @@ mod tests {
             &[
                 "serve".into(),
                 "--cloud".into(),
+                "--allow-exec".into(),
                 "--socket-dir".into(),
                 root.display().to_string(),
                 "--workspace".into(),
@@ -8556,6 +8617,7 @@ mod tests {
             panic!("expected serve")
         };
         assert_eq!(args.cloud, CloudMode::Required);
+        assert!(args.allow_exec);
         let mut cfg = ManagedCloudV2ClientConfig::new(
             format!("ws://{addr}/v2/ws"),
             "dev_pair".into(),
@@ -8598,6 +8660,17 @@ mod tests {
                 assert!(read.get("error").is_none());
 
                 if epoch == 17 {
+                    #[cfg(target_os = "macos")]
+                    {
+                        ws.send(text(json!({
+                            "kind": "tool_call_v2", "request_id": "exec", "caller_principal": "user_test",
+                            "tool_name": "mmmux_exec", "arguments": { "command": "printf paired" },
+                        }))).await.unwrap();
+                        let exec: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                        assert_eq!(exec["conn_epoch"], epoch);
+                        assert_eq!(exec["result"]["structuredContent"]["exit_code"], 0, "{exec}");
+                        assert_eq!(exec["result"]["structuredContent"]["stdout"], "paired", "{exec}");
+                    }
                     ws.send(text(json!({"kind": "tool_call_v2", "request_id": "denied", "tool_name": "list_computers", "arguments": {}}))).await.unwrap();
                     let denied: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
                     assert_eq!(denied, json!({
@@ -10357,6 +10430,7 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let serve_args = ServeCliArgs {
             cloud: CloudMode::Auto,
+            allow_exec: false,
             socket_dir: root_dir.clone(),
             ws_url: Some(format!("ws://{ws_addr}/v2/ws")),
             device_id: "dev_srv".to_owned(),
@@ -11117,6 +11191,7 @@ mod tests {
             let err = run_serve_command(
                 ServeCliArgs {
                     cloud: CloudMode::LocalOnly,
+                    allow_exec: false,
                     socket_dir: root.join("sock"),
                     ws_url: None,
                     device_id: "dev_sym".to_owned(),
