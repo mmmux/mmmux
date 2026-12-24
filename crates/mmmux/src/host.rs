@@ -71,8 +71,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+
+#[cfg(unix)]
+use crate::cloud_client::CloudCredentials;
 
 /// Result of `argv[0]` dispatch across `mm`, `mmmux`, `mmmuxd`.
 #[derive(Debug, PartialEq, Eq)]
@@ -4732,6 +4734,7 @@ pub struct ManagedCloudV2ClientConfig {
     pub approval_heartbeat_interval: Duration,
     pub sync_command_budget: Duration,
     pub p2p_heartbeat_interval: Option<Duration>,
+    paired: bool,
 }
 
 impl fmt::Debug for ManagedCloudV2ClientConfig {
@@ -4770,6 +4773,7 @@ impl ManagedCloudV2ClientConfig {
             approval_heartbeat_interval: Duration::from_secs(5),
             sync_command_budget: DEFAULT_SYNC_COMMAND_BUDGET,
             p2p_heartbeat_interval: Some(Duration::from_millis(500)),
+            paired: false,
         }
     }
 }
@@ -4849,6 +4853,46 @@ where
     .await
 }
 
+fn encode_relay_outbound(mut frame: Value, conn_epoch: u64, paired: bool) -> String {
+    if frame["kind"] != "tool_result_v2" {
+        return frame.to_string();
+    }
+    frame["conn_epoch"] = json!(conn_epoch);
+    let result = &frame["result"];
+    if paired && (result["isError"] == true || result.get("error").is_some()) {
+        let error = result
+            .pointer("/structuredContent/message")
+            .and_then(Value::as_str)
+            .or_else(|| result.pointer("/error/message").and_then(Value::as_str))
+            .or_else(|| result["error"].as_str())
+            .or_else(|| result.pointer("/content/0/text").and_then(Value::as_str))
+            .filter(|msg| !msg.trim().is_empty())
+            .unwrap_or("tool execution failed");
+        frame = json!({
+            "kind": "tool_result_v2", "conn_epoch": conn_epoch,
+            "request_id": frame["request_id"], "error": error,
+        });
+    }
+    let encoded = frame.to_string();
+    if encoded.len() <= MAX_FRAME_BYTES {
+        encoded
+    } else {
+        let error = if paired {
+            json!("tool result exceeds 1 MiB")
+        } else {
+            json!({
+                "code": "frame_too_large",
+                "message": format!("tool_result_v2 exceeded {MAX_FRAME_BYTES} byte budget"),
+            })
+        };
+        json!({
+            "kind": "tool_result_v2", "conn_epoch": conn_epoch,
+            "request_id": frame["request_id"], "error": error,
+        })
+        .to_string()
+    }
+}
+
 /// Full ManagedCloud `/v2/ws` session runner passing both Gate 4/5 [`ExecAuthorizationProof`]
 /// and per-task cancellation `watch::Receiver<bool>` to the local tool executor.
 #[allow(dead_code)]
@@ -4866,17 +4910,25 @@ where
     Fut: std::future::Future<Output = Value> + Send + 'static,
 {
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+    const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+    const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
     const MAX_CONCURRENT_TOOL_TASKS: usize = 32;
     const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
     validate_managed_cloud_ws_url(&cfg.ws_url)?;
+    if *stop_rx.borrow() {
+        return Ok(());
+    }
+    let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES));
 
     let (ws, _) = tokio::select! {
         changed = stop_rx.changed() => {
             let _ = changed;
             return Ok(());
         }
-        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_async(&cfg.ws_url)) => {
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async_with_config(&cfg.ws_url, Some(limits), false)) => {
             match res {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(e)) => return Err(format!("connect {}: {e}", cfg.ws_url)),
@@ -4914,6 +4966,9 @@ where
     let nonce_bytes = URL_SAFE_NO_PAD
         .decode(nonce_b64.as_bytes())
         .map_err(|e| format!("decode nonce_b64: {e}"))?;
+    if nonce_bytes.len() != 32 {
+        return Err("relay challenge nonce must contain 32 bytes".to_owned());
+    }
 
     let mut sig_input = Vec::with_capacity(nonce_bytes.len() + cfg.device_id.len());
     sig_input.extend_from_slice(&nonce_bytes);
@@ -4944,13 +4999,13 @@ where
     .map_err(|e| e.to_string())?;
 
     let hello_envelope = json!({ "hello": hello, "signature_b64": sig_b64 }).to_string();
-    tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        tx.send(Message::Text(hello_envelope.into())),
-    )
-    .await
-    .map_err(|_| "timed out sending hello".to_owned())?
-    .map_err(|e| format!("send hello: {e}"))?;
+    tokio::select! {
+        _ = stop_rx.changed() => return Ok(()),
+        sent = tokio::time::timeout(HANDSHAKE_TIMEOUT, tx.send(Message::Text(hello_envelope.into()))) => {
+            sent.map_err(|_| "timed out sending hello".to_owned())?
+                .map_err(|e| format!("send hello: {e}"))?;
+        }
+    }
 
     // 2. Receive hello_ack_v2 and verify initial EntitlementTicket (bounded + cancellable)
     let ack_frame = tokio::select! {
@@ -4969,8 +5024,30 @@ where
         None => return Err("ws closed before hello_ack_v2".to_owned()),
     };
     let ack: Value = serde_json::from_str(&ack_txt).map_err(|e| format!("ack json: {e}"))?;
+    if ack["kind"] == "hello_error_v2" {
+        let code = ack["code"]
+            .as_str()
+            .filter(|code| {
+                !code.is_empty()
+                    && code.len() <= 64
+                    && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+            .unwrap_or("unknown_error");
+        return Err(format!("relay rejected device authentication: {code}"));
+    }
     if ack.get("kind").and_then(Value::as_str) != Some("hello_ack_v2") {
         return Err("expected hello_ack_v2".to_owned());
+    }
+    let conn_epoch = ack
+        .get("conn_epoch")
+        .and_then(Value::as_u64)
+        .filter(|epoch| *epoch != 0)
+        .ok_or("missing or invalid hello_ack_v2 conn_epoch")?;
+    if ack
+        .get("device_id")
+        .is_some_and(|id| id.as_str() != Some(cfg.device_id.as_str()))
+    {
+        return Err("hello_ack_v2 device mismatch".to_owned());
     }
     let env = ack
         .get("entitlement_envelope")
@@ -4982,14 +5059,31 @@ where
         return Err("initial ticket tenant mismatch".to_owned());
     }
     v2_runtime.update_ticket(initial_ticket.clone());
+    let paired = cfg.paired;
+    if paired {
+        eprintln!("mmmuxd cloud: relay connected for {}", cfg.device_id);
+    }
 
     // 3. Dedicated bounded outbound writer task + session epoch + independent P2P heartbeat task
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
-    let writer_task = tokio::spawn(async move {
-        while let Some(encoded) = out_rx.recv().await {
-            if tx.send(Message::Text(encoded.into())).await.is_err() {
-                break;
-            }
+    let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
+    let mut writer_task = tokio::spawn(async move {
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+            HEARTBEAT_INTERVAL,
+        );
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let encoded = tokio::select! {
+                _ = heartbeat.tick() => json!({ "kind": "heartbeat_v2" }).to_string(),
+                frame = out_rx.recv() => {
+                    let Some(frame) = frame else { return Ok(()) };
+                    encode_relay_outbound(frame, conn_epoch, paired)
+                }
+            };
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, tx.send(Message::Text(encoded.into())))
+                .await
+                .map_err(|_| "relay send timed out".to_owned())?
+                .map_err(|e| format!("relay send: {e}"))?;
         }
     });
 
@@ -5002,8 +5096,9 @@ where
     let out_tx_pty = out_tx.clone();
     let pty_fwd_task = tokio::spawn(async move {
         while let Some(frame) = pty_out_rx.recv().await {
-            if let Ok(encoded) = encode_frame(&frame, ConnectMode::ManagedCloud)
-                && out_tx_pty.send(encoded).await.is_err()
+            if frame.validate(ConnectMode::ManagedCloud).is_ok()
+                && let Ok(value) = serde_json::to_value(frame)
+                && out_tx_pty.send(value).await.is_err()
             {
                 break;
             }
@@ -5051,6 +5146,7 @@ where
     });
 
     let mut session_err: Option<String> = None;
+    let mut heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
 
     // 4. Process live frames (`EntitlementPushV2`, `P2pSignalV2`, and `tool_call_v2`)
     loop {
@@ -5059,6 +5155,17 @@ where
                 if changed.is_err() || *stop_rx.borrow() {
                     break;
                 }
+            }
+            outcome = &mut writer_task => {
+                session_err = Some(match outcome {
+                    Ok(Err(e)) => e,
+                    _ => "relay writer stopped".to_owned(),
+                });
+                break;
+            }
+            _ = tokio::time::sleep_until(heartbeat_deadline), if paired => {
+                session_err = Some("relay heartbeat timed out".to_owned());
+                break;
             }
             _ = tool_tasks.join_next(), if !tool_tasks.is_empty() => {}
             frame = rx.next() => {
@@ -5070,14 +5177,24 @@ where
                         break;
                     }
                 };
-                let Message::Text(txt) = msg else { continue };
+                let txt = match msg {
+                    Message::Text(txt) => txt,
+                    Message::Close(_) => break,
+                    _ => continue,
+                };
                 if txt.len() > MAX_FRAME_BYTES {
                     session_err = Some("inbound ws frame exceeds 1 MiB".to_owned());
                     break;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
-                if val.get("kind").and_then(Value::as_str) == Some("tool_call_v2") {
+                if val.get("kind").and_then(Value::as_str) == Some("heartbeat_ack_v2") {
+                    if val["conn_epoch"].as_u64() == Some(conn_epoch) {
+                        heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
+                    }
+                } else if val.get("kind").and_then(Value::as_str) == Some("tool_call_v2") {
                     let req_id = val.get("request_id").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let client_req_id = val.get("client_request_id").and_then(Value::as_str)
+                        .map(str::trim).filter(|id| !id.is_empty()).unwrap_or(&req_id).to_owned();
                     let tool_name = val.get("tool_name").and_then(Value::as_str).unwrap_or("").to_owned();
                     let raw_caller = val
                         .get("caller_principal")
@@ -5099,7 +5216,7 @@ where
                             .cloned()
                             .unwrap_or(Value::Null)
                         });
-                        let _ = out_tx.try_send(missing_reply.to_string());
+                        let _ = out_tx.try_send(missing_reply);
                         continue;
                     };
                     let caller_principal_owned =
@@ -5142,7 +5259,7 @@ where
                             .cloned()
                             .unwrap_or(Value::Null)
                         });
-                        let _ = out_tx.try_send(busy_reply.to_string());
+                        let _ = out_tx.try_send(busy_reply);
                         continue;
                     };
 
@@ -5188,8 +5305,7 @@ where
                                         .get("result")
                                         .cloned()
                                         .unwrap_or(Value::Null)
-                                    })
-                                    .to_string(),
+                                    }),
                                 )
                                 .await;
                             return;
@@ -5200,8 +5316,7 @@ where
                                 "tools/call",
                                 &json!({ "name": &tool_name, "arguments": &arguments }),
                             );
-                        let trimmed_req_id = req_id.trim();
-                        if is_mutating_call && trimmed_req_id.is_empty() {
+                        if is_mutating_call && req_id.trim().is_empty() {
                             let _ = out_tx_task
                                 .send(
                                     json!({
@@ -5215,8 +5330,7 @@ where
                                         .get("result")
                                         .cloned()
                                         .unwrap_or(Value::Null)
-                                    })
-                                    .to_string(),
+                                    }),
                                 )
                                 .await;
                             return;
@@ -5227,7 +5341,7 @@ where
                                 caller_principal,
                                 &dev_id_clone,
                                 &tool_name,
-                                trimmed_req_id,
+                                client_req_id.trim(),
                             ) {
                                 Ok(k) => k,
                                 Err(msg) => {
@@ -5244,8 +5358,7 @@ where
                                                 .get("result")
                                                 .cloned()
                                                 .unwrap_or(Value::Null)
-                                            })
-                                            .to_string(),
+                                            }),
                                         )
                                         .await;
                                     return;
@@ -5276,8 +5389,7 @@ where
                                                     .get("result")
                                                     .cloned()
                                                     .unwrap_or(Value::Null)
-                                                })
-                                                .to_string(),
+                                                }),
                                             )
                                             .await;
                                         return;
@@ -5306,8 +5418,7 @@ where
                                                     .get("result")
                                                     .cloned()
                                                     .unwrap_or(Value::Null)
-                                                })
-                                                .to_string(),
+                                                }),
                                             )
                                             .await;
                                         return;
@@ -5319,8 +5430,7 @@ where
                                                 "request_id": req_id,
                                                 "dedupe_replayed": true,
                                                 "result": cached_res
-                                            })
-                                            .to_string(),
+                                            }),
                                         )
                                         .await;
                                     return;
@@ -5339,8 +5449,7 @@ where
                                                 .get("result")
                                                 .cloned()
                                                 .unwrap_or(Value::Null)
-                                            })
-                                            .to_string(),
+                                            }),
                                         )
                                         .await;
                                     return;
@@ -5359,8 +5468,7 @@ where
                                                 .get("result")
                                                 .cloned()
                                                 .unwrap_or(Value::Null)
-                                            })
-                                            .to_string(),
+                                            }),
                                         )
                                         .await;
                                     return;
@@ -5379,8 +5487,7 @@ where
                                                 .get("result")
                                                 .cloned()
                                                 .unwrap_or(Value::Null)
-                                            })
-                                            .to_string(),
+                                            }),
                                         )
                                         .await;
                                     return;
@@ -5399,8 +5506,7 @@ where
                                                 .get("result")
                                                 .cloned()
                                                 .unwrap_or(Value::Null)
-                                            })
-                                            .to_string(),
+                                            }),
                                         )
                                         .await;
                                     return;
@@ -5421,7 +5527,7 @@ where
                                     .cloned()
                                     .unwrap_or(Value::Null)
                             });
-                            let _ = out_tx_task.send(err_reply.to_string()).await;
+                            let _ = out_tx_task.send(err_reply).await;
                             return;
                         }
 
@@ -5444,8 +5550,10 @@ where
                                     approval_id: approval_id.clone(),
                                     expires_in_sec: exp.clamp(1, 3600) as u32,
                                 });
-                                if let Ok(encoded) = encode_frame(&frame, ConnectMode::ManagedCloud) {
-                                    let _ = hb_out.try_send(encoded);
+                                if frame.validate(ConnectMode::ManagedCloud).is_ok()
+                                    && let Ok(value) = serde_json::to_value(frame)
+                                {
+                                    let _ = hb_out.try_send(value);
                                 }
                             };
                             send_hold(expires_in_sec);
@@ -5878,27 +5986,12 @@ where
                                 }
                             }
                         };
-                        if let Some(g) = wss_dedupe_guard {
-                            g.complete(
-                                reply.get("result").cloned().unwrap_or(Value::Null),
-                                unix_now(),
-                            );
+                        if let Some(g) = wss_dedupe_guard
+                            && let Some(result) = reply.get("result")
+                        {
+                            g.complete(result.clone(), unix_now());
                         }
-                        let encoded = reply.to_string();
-                        let wire_msg = if encoded.len() <= MAX_FRAME_BYTES {
-                            encoded
-                        } else {
-                            json!({
-                                "kind": "tool_result_v2",
-                                "request_id": req_id,
-                                "error": {
-                                    "code": "frame_too_large",
-                                    "message": format!("tool_result_v2 exceeded {MAX_FRAME_BYTES} byte budget")
-                                }
-                            })
-                            .to_string()
-                        };
-                        let _ = out_tx_task.send(wire_msg).await;
+                        let _ = out_tx_task.send(reply).await;
                     });
                 } else if let Ok(frame_v2) = decode_frame(&txt, ConnectMode::ManagedCloud) {
                     match frame_v2 {
@@ -6002,9 +6095,13 @@ where
         }
     }
     drop(pty_out_tx);
-    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, pty_fwd_task).await;
+    pty_fwd_task.abort();
+    let _ = pty_fwd_task.await;
     drop(out_tx);
-    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, writer_task).await;
+    if !writer_task.is_finished() {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
     if let Some(err) = session_err {
         return Err(err);
     }
@@ -6108,9 +6205,17 @@ pub fn handle_nsh_ipc_send_line(state: &DaemonIpcState, line: &str) -> Result<St
     core_handle_nsh_ipc_send_line(state, line)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudMode {
+    Auto,
+    Required,
+    LocalOnly,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServeCliArgs {
     pub socket_dir: PathBuf,
+    pub cloud: CloudMode,
     pub ws_url: Option<String>,
     pub device_id: String,
     pub tenant_id: String,
@@ -6126,6 +6231,7 @@ impl fmt::Debug for ServeCliArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServeCliArgs")
             .field("socket_dir", &self.socket_dir)
+            .field("cloud", &self.cloud)
             .field("ws_url", &self.ws_url)
             .field("device_id", &self.device_id)
             .field("tenant_id", &self.tenant_id)
@@ -6199,7 +6305,7 @@ fn is_v2_brand_argv0(argv0: Option<&OsStr>) -> bool {
         || stem.eq_ignore_ascii_case(BRAND_DAEMON)
 }
 
-fn default_mmmux_config_dir() -> Result<PathBuf, String> {
+pub(crate) fn default_mmmux_config_dir() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .ok_or_else(|| "HOME is not set; pass --socket or --socket-dir explicitly".to_owned())?;
     Ok(Path::new(&home)
@@ -6267,6 +6373,7 @@ pub fn parse_public_v2_cli(
     match cmd {
         "serve" => {
             let mut socket_dir = None;
+            let mut cloud = CloudMode::Auto;
             let mut ws_url = None;
             let mut device_id = "dev_local".to_owned();
             let mut tenant_id = "ten_local".to_owned();
@@ -6287,6 +6394,18 @@ pub fn parse_public_v2_cli(
                         .ok_or_else(|| format!("missing value for {flag}"))
                 };
                 match flag {
+                    "--cloud" | "--local-only" => {
+                        let mode = if flag == "--cloud" {
+                            CloudMode::Required
+                        } else {
+                            CloudMode::LocalOnly
+                        };
+                        if cloud != CloudMode::Auto && cloud != mode {
+                            return Err("--cloud and --local-only cannot be combined".to_owned());
+                        }
+                        cloud = mode;
+                        i += 1;
+                    }
                     "--socket-dir" => {
                         socket_dir = Some(PathBuf::from(next(i)?));
                         i += 2;
@@ -6333,10 +6452,13 @@ pub fn parse_public_v2_cli(
                     }
                     other => {
                         return Err(format!(
-                            "unknown serve flag '{other}'; usage: mmmuxd serve [--socket-dir <dir>] [--ws-url <url>] [--device-id <id>] [--tenant-id <tid>] [--device-key-file <path>] [--workspace <dir>]"
+                            "unknown serve flag '{other}'; usage: mmmuxd serve [--socket-dir <dir>] [--cloud | --local-only | --ws-url <url>] [--workspace <dir>]"
                         ));
                     }
                 }
+            }
+            if cloud != CloudMode::Auto && ws_url.is_some() {
+                return Err("--ws-url cannot be combined with --cloud or --local-only; set the paired relay with mm login --relay-url".to_owned());
             }
             let socket_dir = match socket_dir {
                 Some(d) => d,
@@ -6344,6 +6466,7 @@ pub fn parse_public_v2_cli(
             };
             Ok(Some(PublicV2Command::Serve(ServeCliArgs {
                 socket_dir,
+                cloud,
                 ws_url,
                 device_id,
                 tenant_id,
@@ -6704,48 +6827,100 @@ fn load_device_signing_key_file(path: &Path) -> Result<SigningKey, String> {
     Ok(SigningKey::from_bytes(&bytes))
 }
 
+#[cfg(unix)]
+fn prepare_managed_cloud(
+    args: &ServeCliArgs,
+) -> Result<Option<ManagedCloudV2ClientConfig>, String> {
+    if args.cloud == CloudMode::LocalOnly {
+        return Ok(None);
+    }
+    let credentials = if args.ws_url.is_none()
+        && (args.cloud == CloudMode::Required || std::env::var_os("HOME").is_some())
+    {
+        CloudCredentials::load(&CloudCredentials::path()?)?
+    } else {
+        None
+    };
+    if args.cloud == CloudMode::Required && credentials.is_none() {
+        return Err("cloud credentials are missing; run mm login first".to_owned());
+    }
+
+    let paired = credentials.is_some();
+    let (ws_url, device_id, tenant_id, device_signing_key) = if let Some(credentials) = credentials
+    {
+        let key = credentials.signing_key()?;
+        (
+            credentials.relay_ws_url,
+            credentials.device_id,
+            credentials.tenant_id,
+            key,
+        )
+    } else if let Some(ws_url) = args.ws_url.clone() {
+        validate_managed_cloud_ws_url(&ws_url)?;
+        let key = match args.device_key_file.as_deref() {
+            Some(path) => load_device_signing_key_file(path)?,
+            None => generate_ephemeral_signing_key().map_err(|e| e.to_string())?,
+        };
+        (ws_url, args.device_id.clone(), args.tenant_id.clone(), key)
+    } else {
+        return Ok(None);
+    };
+
+    let mut keyring = EntitlementKeyring::default();
+    let mut add_key = |kid: &str, public_key: &str| -> Result<(), String> {
+        let bytes = decode_ed25519_32(public_key, "entitlement public key")?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+            .map_err(|e| format!("invalid entitlement public key: {e}"))?;
+        keyring.insert(kid, key).map_err(|e| e.to_string())
+    };
+    if let Some(key) = &args.hub_pubkey_b64 {
+        add_key(&args.hub_kid, key)?;
+    } else if paired {
+        for entry in mmmux_core::brand::BRAND_ENTITLEMENT_PUBKEYS_V1 {
+            let (kid, key) = entry
+                .rsplit_once(':')
+                .ok_or("invalid branded entitlement key")?;
+            add_key(kid, key)?;
+        }
+    }
+    let mut cfg = ManagedCloudV2ClientConfig::new(
+        ws_url,
+        device_id,
+        tenant_id,
+        device_signing_key,
+        keyring,
+        args.os_arch.clone(),
+    );
+    cfg.paired = paired;
+    cfg.p2p_bind_addr = args.p2p_bind;
+    Ok(Some(cfg))
+}
+
 /// Run `mmmuxd serve`: starts `HostV2Runtime`, binds `mmmuxd.sock`, and optionally
 /// maintains a `/v2/ws` session until `stop_rx` is signaled.
 #[cfg(unix)]
 pub async fn run_serve_command(
     args: ServeCliArgs,
+    stop_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let prepared_ws_cfg = prepare_managed_cloud(&args)?;
+    run_prepared_serve(args, prepared_ws_cfg, stop_rx).await
+}
+
+#[cfg(unix)]
+async fn run_prepared_serve(
+    args: ServeCliArgs,
+    prepared_ws_cfg: Option<ManagedCloudV2ClientConfig>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    // Validate all configuration & keys BEFORE binding mmmuxd.sock so invalid args
-    // fail cleanly without leaving an unbound/half-initialized daemon socket.
-    let prepared_ws_cfg = if let Some(ws_url) = args.ws_url.clone() {
-        validate_managed_cloud_ws_url(&ws_url)?;
-        let device_signing_key = match args.device_key_file.as_deref() {
-            Some(path) => load_device_signing_key_file(path)?,
-            None => generate_ephemeral_signing_key().map_err(|e| e.to_string())?,
-        };
-        let mut keyring = EntitlementKeyring::default();
-        if let Some(hub_b64) = args.hub_pubkey_b64.as_deref() {
-            let vk_bytes = decode_ed25519_32(hub_b64, "--hub-pubkey-b64")?;
-            let vk = ed25519_dalek::VerifyingKey::from_bytes(&vk_bytes)
-                .map_err(|e| format!("invalid --hub-pubkey-b64: {e}"))?;
-            keyring
-                .insert(args.hub_kid.clone(), vk)
-                .map_err(|e| e.to_string())?;
-        }
-        let mut cfg = ManagedCloudV2ClientConfig::new(
-            ws_url,
-            args.device_id.clone(),
-            args.tenant_id.clone(),
-            device_signing_key,
-            keyring,
-            args.os_arch.clone(),
-        );
-        cfg.p2p_bind_addr = args.p2p_bind;
-        Some(cfg)
-    } else {
-        None
-    };
+    let device_id = prepared_ws_cfg
+        .as_ref()
+        .map_or(&args.device_id, |cfg| &cfg.device_id);
 
     std::fs::create_dir_all(&args.socket_dir)
         .map_err(|e| format!("create socket dir {}: {e}", args.socket_dir.display()))?;
     let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
-    let runtime = Arc::new(HostV2Runtime::new(slot, Some(args.device_id.clone())));
+    let runtime = Arc::new(HostV2Runtime::new(slot, Some(device_id.clone())));
     for ws in &args.workspaces {
         runtime.authorize_workspace(ws)?;
     }
@@ -6794,22 +6969,51 @@ pub async fn run_serve_command(
     });
 
     let session_res = if let Some(cfg) = prepared_ws_cfg {
-        let rt_exec = Arc::clone(&runtime);
-        run_managed_cloud_v2_session_with_proof(
-            &cfg,
-            Arc::clone(&runtime),
-            stop_rx,
-            move |compiled, exec_proof, cancel_rx| {
-                let rt_inner = Arc::clone(&rt_exec);
-                async move {
-                    execute_local_sandboxed_mcp_tool_with_proof(
-                        compiled, &rt_inner, exec_proof, cancel_rx,
-                    )
-                    .await
-                }
-            },
-        )
-        .await
+        let mut retry_delay = Duration::from_secs(1);
+        loop {
+            if *stop_rx.borrow() {
+                break Ok(());
+            }
+            let started = tokio::time::Instant::now();
+            let rt_exec = Arc::clone(&runtime);
+            let result = run_managed_cloud_v2_session_with_proof(
+                &cfg,
+                Arc::clone(&runtime),
+                stop_rx.clone(),
+                move |compiled, exec_proof, cancel_rx| {
+                    let rt_inner = Arc::clone(&rt_exec);
+                    async move {
+                        execute_local_sandboxed_mcp_tool_with_proof(
+                            compiled, &rt_inner, exec_proof, cancel_rx,
+                        )
+                        .await
+                    }
+                },
+            )
+            .await;
+            if !cfg.paired {
+                break result;
+            }
+            if *stop_rx.borrow() || stop_rx.has_changed().is_err() {
+                break Ok(());
+            }
+            if started.elapsed() >= Duration::from_secs(60) {
+                retry_delay = Duration::from_secs(1);
+            }
+            let reason = result
+                .as_ref()
+                .err()
+                .map_or("connection closed", String::as_str);
+            eprintln!(
+                "mmmuxd cloud: {reason}; retrying in {}s",
+                retry_delay.as_secs()
+            );
+            tokio::select! {
+                _ = stop_rx.changed() => break Ok(()),
+                _ = tokio::time::sleep(retry_delay) => {}
+            }
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
+        }
     } else {
         while !*stop_rx.borrow() {
             if stop_rx.changed().await.is_err() {
@@ -7824,6 +8028,124 @@ mod tests {
             &runtime,
         );
         assert!(unsupported.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paired_daemon_handles_tools_and_heartbeats_after_reconnecting() {
+        use ed25519_dalek::Signature;
+        use mmmux_proto::entitlement::sign_ticket;
+
+        let hub_key = SigningKey::from_bytes(&[91; 32]);
+        let device_key = SigningKey::from_bytes(&[92; 32]);
+        let device_public_key = device_key.verifying_key();
+        let mut keyring = EntitlementKeyring::default();
+        keyring.insert("test-hub", hub_key.verifying_key()).unwrap();
+        let ticket = sign_ticket(
+            &EntitlementTicket {
+                v: 1,
+                kid: "test-hub".into(),
+                jti: "test-paired-ticket".into(),
+                iss: mmmux_core::brand::BRAND_CONSOLE_ORIGIN.into(),
+                tenant_id: "ten_pair".into(),
+                tier: PlanTier::FreeStarter,
+                max_devices: 1,
+                device_rank: 1,
+                capabilities: EntitlementTicket::free_starter_capabilities(),
+                iat: unix_now(),
+                exp: unix_now() + 3600,
+                offline_grace_until: unix_now() + 86400,
+            },
+            &hub_key,
+        )
+        .unwrap();
+
+        let root = std::env::temp_dir().join(format!("mm_pair_{}", std::process::id()));
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = std::fs::canonicalize(workspace).unwrap();
+        let file = workspace.join("test.txt");
+        std::fs::write(&file, "paired relay fixture\n").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve = parse_public_v2_cli(
+            None,
+            &[
+                "serve".into(),
+                "--cloud".into(),
+                "--socket-dir".into(),
+                root.display().to_string(),
+                "--workspace".into(),
+                workspace.display().to_string(),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        let PublicV2Command::Serve(args) = serve else {
+            panic!("expected serve")
+        };
+        assert_eq!(args.cloud, CloudMode::Required);
+        let mut cfg = ManagedCloudV2ClientConfig::new(
+            format!("ws://{addr}/v2/ws"),
+            "dev_pair".into(),
+            "ten_pair".into(),
+            device_key,
+            keyring,
+            args.os_arch.clone(),
+        );
+        cfg.paired = true;
+        let (stop, stop_rx) = watch::channel(false);
+        let daemon = tokio::spawn(run_prepared_serve(args, Some(cfg), stop_rx));
+        tokio::time::timeout(Duration::from_secs(35), async {
+            let text = |frame: Value| Message::Text(frame.to_string().into());
+            for epoch in [17u64, 18] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let nonce = [epoch as u8; 32];
+                ws.send(text(json!({"kind": "auth_challenge_v2", "nonce_b64": URL_SAFE_NO_PAD.encode(nonce)}))).await.unwrap();
+                let hello: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                let identity: HelloV2 = serde_json::from_value(hello["hello"].clone()).unwrap();
+                assert_eq!(identity.device_id, "dev_pair");
+                assert_eq!(identity.pubkey_ed25519, URL_SAFE_NO_PAD.encode(device_public_key.to_bytes()));
+                assert_eq!(identity.connect_mode, ConnectMode::ManagedCloud);
+                assert_eq!(identity.protocol_version, PROTOCOL_VERSION_V2);
+                let signature = URL_SAFE_NO_PAD.decode(hello["signature_b64"].as_str().unwrap()).unwrap();
+                let mut message = nonce.to_vec();
+                message.extend_from_slice(identity.device_id.as_bytes());
+                device_public_key.verify_strict(&message, &Signature::from_slice(&signature).unwrap()).unwrap();
+                ws.send(text(json!({"kind": "hello_ack_v2", "device_id": "dev_pair", "conn_epoch": epoch, "entitlement_envelope": ticket}))).await.unwrap();
+
+                ws.send(text(json!({
+                    "kind": "tool_call_v2", "request_id": "read", "caller_principal": "user_test",
+                    "tool_name": "read_files", "arguments": { "paths": [file] },
+                }))).await.unwrap();
+                let read: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                assert_eq!(read["kind"], "tool_result_v2");
+                assert_eq!(read["conn_epoch"], epoch);
+                assert_eq!(read["request_id"], "read");
+                assert!(read["result"].to_string().contains("paired relay fixture"), "{read}");
+                assert!(read.get("error").is_none());
+
+                if epoch == 17 {
+                    ws.send(text(json!({"kind": "tool_call_v2", "request_id": "denied", "tool_name": "list_computers", "arguments": {}}))).await.unwrap();
+                    let denied: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                    assert_eq!(denied, json!({
+                        "kind": "tool_result_v2", "conn_epoch": epoch, "request_id": "denied",
+                        "error": "authenticated caller_principal is required on tool_call_v2",
+                    }));
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(20)).await;
+                    tokio::time::resume();
+                    let heartbeat: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                    assert_eq!(heartbeat, json!({"kind": "heartbeat_v2"}));
+                    ws.send(text(json!({"kind": "heartbeat_ack_v2", "conn_epoch": epoch}))).await.unwrap();
+                    ws.close(None).await.unwrap();
+                }
+            }
+        }).await.expect("paired relay should complete both sessions");
+        stop.send(true).unwrap();
+        daemon.await.unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -9563,6 +9885,7 @@ mod tests {
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let serve_args = ServeCliArgs {
+            cloud: CloudMode::Auto,
             socket_dir: root_dir.clone(),
             ws_url: Some(format!("ws://{ws_addr}/v2/ws")),
             device_id: "dev_srv".to_owned(),
@@ -10322,6 +10645,7 @@ mod tests {
             let (_stop_tx, stop_rx) = watch::channel(false);
             let err = run_serve_command(
                 ServeCliArgs {
+                    cloud: CloudMode::LocalOnly,
                     socket_dir: root.join("sock"),
                     ws_url: None,
                     device_id: "dev_sym".to_owned(),

@@ -34,6 +34,19 @@ async fn main() -> ExitCode {
             print_help();
             return ExitCode::SUCCESS;
         }
+        #[cfg(unix)]
+        if first == "login" {
+            return match mmmux::cloud_client::run_login(&args[1..]) {
+                Ok(output) => {
+                    println!("{output}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("mm login: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         if first == "mcp" || first == "mcp-stdio" {
             let opts = match mcp_stdio::parse_stdio_args(&args[1..]) {
                 Ok(o) => o,
@@ -85,15 +98,20 @@ async fn main() -> ExitCode {
 }
 
 fn print_help() {
+    #[cfg(unix)]
+    let login = format!("\t{}\n", mmmux::cloud_client::LOGIN_USAGE);
+    #[cfg(not(unix))]
+    let login = "";
     println!(
         "mmmux {BRAND_VERSION} — Not a terminal. Beyond terminal, beyond multiplexer.\n\
          \n\
          Usage:\n\
          \tmm mcp [--workspace <path>] [--profile consumer|pro] [--print-config]\n\
-         \tmm status [--json]\n\
+         {login}\tmm status [--json]\n\
          \tmm computers [--json]\n\
          \tmm attach <terminal_id> [--device <id>] [--write|--read-only]\n\
          \tmm pause | mm resume | mm guard <list|approve|deny>\n\
-         \tmmmuxd serve [--socket-dir <dir>] [--workspace <path>]\n"
+         \tmmmuxd serve [--local-only] [--socket-dir <dir>] [--workspace <path>]\n\
+         \tmmmuxd serve --cloud [--socket-dir <dir>] [--workspace <path>]\n"
     );
 }
