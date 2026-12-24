@@ -1,6 +1,6 @@
 # Browser Extension
 
-The `mmmux - Dual-Engine AI Connector` (`0.2.11`) Chrome MV3 extension bridges WebChat surfaces (ChatGPT, Claude, Grok) with your local runtime.
+The `mmmux - Dual-Engine AI Connector` (`2.0.0`) Chrome MV3 extension bridges WebChat surfaces (ChatGPT, Claude, Grok) with your local runtime.
 
 ## 1. Native Messaging Compatibility
 

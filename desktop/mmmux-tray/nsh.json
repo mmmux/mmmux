@@ -1,7 +1,7 @@
 {
   "name": "mmmux",
   "id": "com.mmmux.app",
-  "version": "2.0.0-rc.2",
+  "version": "2.0.0",
   "build": 1,
   "capabilities": {
     "host": ["mmmux_ipc_send_line"]

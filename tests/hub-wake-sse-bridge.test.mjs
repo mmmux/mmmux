@@ -311,7 +311,7 @@ test("user enforces fail-closed URL validation and kill-switch pause | Given uns
     await new Promise((r) => srv.close(r));
   }
 
-  // Incremental CRLF chunk parsing (including \r\n split across chunk boundary) & 0.2.11 version alignment
+  // Incremental CRLF chunk parsing (including \r\n split across chunk boundary) & 2.0.0 version alignment
   const frames = [];
   let tail = parseSseChunk("id: 7\r\ndata: {\"a\":1}\r\n\r", (f) => frames.push(f));
   tail = parseSseChunk(`${tail}\nid: 8\r\ndata: {"b":2}\r\n\r\n`, (f) => frames.push(f));
@@ -371,10 +371,10 @@ test("user enforces fail-closed URL validation and kill-switch pause | Given uns
   const manifest = JSON.parse(readFileSync(join(REPO_ROOT, "extension/manifest.json"), "utf8"));
   const bg = readFileSync(join(REPO_ROOT, "extension/background.js"), "utf8");
   const wake = readFileSync(join(REPO_ROOT, "extension/content/wake.js"), "utf8");
-  assert.equal(manifest.version, "0.2.11");
-  assert.ok(bg.includes('const H2W_SCRIPT_VERSION = "0.2.11";'));
+  assert.equal(manifest.version, "2.0.0");
+  assert.ok(bg.includes('const H2W_SCRIPT_VERSION = "2.0.0";'));
   assert.ok(bg.includes("mmmuxHubWakeBridge"));
-  assert.ok(wake.includes('const H2W_CONTENT_VERSION = "0.2.11";'));
+  assert.ok(wake.includes('const H2W_CONTENT_VERSION = "2.0.0";'));
   assert.ok(wake.includes("mmmux_wake_deliver"));
 
   // Ensure screenshot-flagged legacy Herdr UI copy is scrubbed from extension surfaces

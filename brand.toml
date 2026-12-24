@@ -1,7 +1,7 @@
 # /brand.toml — Single Source of Truth for mmmux identity
 [brand]
 slug = "mmmux"
-version = "2.0.0-rc.2"
+version = "2.0.0"
 display_name = "mmmux"
 tagline_title = "MM MUX"
 tagline_en = "Not a terminal. Beyond terminal, beyond multiplexer."
