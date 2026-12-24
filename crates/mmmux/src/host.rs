@@ -9743,6 +9743,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root_dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn p6_w2_fs_openat_symlink_escape_write_excl_and_edit_safety() {
         let root = std::env::temp_dir().join(format!("p6w2_fs_{}", std::process::id()));
