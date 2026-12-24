@@ -743,7 +743,7 @@ export function readZipEntriesStrict(zipBytes) {
   return localEntries;
 }
 
-test("user verifies brand.toml constants match extension and desktop tray | Given brand.toml as the single source of truth | When checking extension/manifest.json, extension/local-auth.js, extension/mmmux-dual-engine.js, and desktop/mmmux-tray/nsh.json | Then display slug, bundle id, native host, managed MCP URL, and 0.2.11 version match", async () => {
+test("user verifies brand.toml constants match extension and desktop tray | Given brand.toml as the single source of truth | When checking extension/manifest.json, extension/local-auth.js, extension/mmmux-dual-engine.js, and desktop/mmmux-tray/nsh.json | Then display slug, bundle id, native host, managed MCP URL, and 2.0.0 version match", async () => {
   const brand = parseSimpleTomlTables(await read("brand.toml"));
   assert.equal(brand.brand.slug, "mmmux");
   assert.equal(brand.brand.display_name, "mmmux");
@@ -756,14 +756,14 @@ test("user verifies brand.toml constants match extension and desktop tray | Give
 
   const manifest = JSON.parse(await read("extension/manifest.json"));
   assert.equal(manifest.short_name, brand.brand.slug);
-  assert.equal(manifest.version, "0.2.11");
+  assert.equal(manifest.version, "2.0.0");
   assert.ok(manifest.name.startsWith(brand.brand.display_name));
   assert.ok(manifest.description.length <= 132);
 
   const background = await read("extension/background.js");
   const wake = await read("extension/content/wake.js");
-  assert.match(background, /const H2W_SCRIPT_VERSION = "0\.2\.11";/);
-  assert.match(wake, /const H2W_CONTENT_VERSION = "0\.2\.11";/);
+  assert.match(background, /const H2W_SCRIPT_VERSION = "2\.0\.0";/);
+  assert.match(wake, /const H2W_CONTENT_VERSION = "2\.0\.0";/);
 
   assert.equal(MMMUX_NATIVE_HOST, brand.identifiers.service_identifier);
   assert.equal(MMMUX_MANAGED_CLOUD_MCP_URL, brand.endpoints.mcp_endpoint);
@@ -795,7 +795,7 @@ test("user reads synchronized bilingual mmmux v2.0 guides without drift or perso
       assert.ok(arch.includes(token), `${locale}/architecture.md missing ${token}`);
     }
     const ext = await read(`docs/i18n/${locale}/extension.md`);
-    assert.ok(ext.includes("0.2.11"), `${locale}/extension.md missing 0.2.11`);
+    assert.ok(ext.includes("2.0.0"), `${locale}/extension.md missing 2.0.0`);
     assert.ok(ext.includes("dev.mmmux.mmmuxd"), `${locale}/extension.md missing dev.mmmux.mmmuxd`);
     const mig = await read(`docs/i18n/${locale}/migration-and-troubleshooting.md`);
     assert.ok(mig.includes("~/.config/mmmux/"), `${locale}/migration-and-troubleshooting.md missing ~/.config/mmmux/`);
@@ -830,7 +830,7 @@ test("user confirms public repository keeps closed-source cloud services and bil
 
   for (const htmlRel of ["site/index.html", "site/zh-CN/index.html"]) {
     const html = await read(htmlRel);
-    assert.ok(html.includes("Chrome MV3 0.2.11"), `${htmlRel} missing Chrome MV3 0.2.11`);
+    assert.ok(html.includes("Chrome MV3 2.0.0"), `${htmlRel} missing Chrome MV3 2.0.0`);
     assert.doesNotMatch(html, /\b(?:Windsurf|VS Code|Roo Code)\b/);
   }
   for (const locale of ["en", "zh-CN"]) {
@@ -977,15 +977,15 @@ test("user confirms public repository keeps closed-source cloud services and bil
   );
 });
 
-test("user packages a deterministic 0.2.11 Chrome Web Store archive | Given the live extension directory | When packExtension runs twice and ZIP entries are parsed | Then both archives share SHA-256 and expose valid 0.2.11 manifest and dual-engine files with verified CRC-32", async () => {
+test("user packages a deterministic 2.0.0 Chrome Web Store archive | Given the live extension directory | When packExtension runs twice and ZIP entries are parsed | Then both archives share SHA-256 and expose valid 2.0.0 manifest and dual-engine files with verified CRC-32", async () => {
   const outDirA = await mkdtemp(path.join(tmpdir(), "mmmux-rc1-store-pack-a-"));
   const outDirB = await mkdtemp(path.join(tmpdir(), "mmmux-rc1-store-pack-b-"));
   try {
     const first = await packExtension({ root: ROOT, outDir: outDirA, channel: "store" });
     const second = await packExtension({ root: ROOT, outDir: outDirB, channel: "store" });
     assert.notEqual(first.zipPath, second.zipPath);
-    assert.equal(first.version, "0.2.11");
-    assert.equal(second.version, "0.2.11");
+    assert.equal(first.version, "2.0.0");
+    assert.equal(second.version, "2.0.0");
     assert.equal(first.sha256, second.sha256);
 
     const bytesA = await readFile(first.zipPath);
@@ -998,10 +998,10 @@ test("user packages a deterministic 0.2.11 Chrome Web Store archive | Given the 
     assert.deepEqual([...entriesA.keys()].sort(), [...entriesB.keys()].sort());
 
     const packedManifest = JSON.parse(entriesA.get("manifest.json").toString("utf8"));
-    assert.equal(packedManifest.version, "0.2.11");
+    assert.equal(packedManifest.version, "2.0.0");
     assert.equal(packedManifest.short_name, "mmmux");
-    assert.match(entriesA.get("background.js").toString("utf8"), /const H2W_SCRIPT_VERSION = "0\.2\.11";/);
-    assert.match(entriesA.get("content/wake.js").toString("utf8"), /const H2W_CONTENT_VERSION = "0\.2\.11";/);
+    assert.match(entriesA.get("background.js").toString("utf8"), /const H2W_SCRIPT_VERSION = "2\.0\.0";/);
+    assert.match(entriesA.get("content/wake.js").toString("utf8"), /const H2W_CONTENT_VERSION = "2\.0\.0";/);
     assert.match(entriesA.get("mmmux-dual-engine.js").toString("utf8"), /MMMUX_MANAGED_CLOUD_MCP_URL/);
     assert.match(entriesA.get("control-center.js").toString("utf8"), /transitionHotUnlockState/);
 

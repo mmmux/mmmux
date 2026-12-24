@@ -1,6 +1,6 @@
 # 浏览器扩展
 
-`mmmux - Dual-Engine AI Connector`（`0.2.11`）Chrome MV3 扩展用于在 WebChat 页面（ChatGPT、Claude、Grok）与本地运行时之间建立双向控制。
+`mmmux - Dual-Engine AI Connector`（`2.0.0`）Chrome MV3 扩展用于在 WebChat 页面（ChatGPT、Claude、Grok）与本地运行时之间建立双向控制。
 
 ## 1. Native Messaging 兼容策略
 

@@ -39,7 +39,7 @@
 | `tmux` | 通用无头 Unix 窗格与 attach/capture 生态 | 剥离 ANSI 的结构化事件流、后续队列指令、远程 MCP 调度 |
 | `direct_model_future` | 未来 BYOK / 订阅额度直连模型流 | 零改造复用同一套 `SessionStream` 与 Decision Gate 交互组件 |
 
-- **内置编排 Skill（`assets/mmmux-skill/`）**：主入口严格控制在 `<= 150` 行与 `< 12 KiB` 并与服务端版本 `2.0.0-rc.2` 强绑定，固化 `worker_done` + 结构化 `ask`、`Settled / Ended / Destroyed` 终态语义、`final_excerpt` 优先与派完即停不空转等 Token 价值最大化准则。
+- **内置编排 Skill（`assets/mmmux-skill/`）**：主入口严格控制在 `<= 150` 行与 `< 12 KiB` 并与服务端版本 `2.0.0` 强绑定，固化 `worker_done` + 结构化 `ask`、`Settled / Ended / Destroyed` 终态语义、`final_excerpt` 优先与派完即停不空转等 Token 价值最大化准则。
 - **Harness / Loop / Graph 工程不变量**：契约与 DAG 状态外置落盘，有界修复闭环严格收敛为 `accepted | blocked | exhausted`（`LoopTerminalOutcome`），支持局部失效传播，并将每次 `accepted` 验收强绑定到精确的 `HEAD SHA`（`ArtifactVerificationReceipt`）。
 - **三通道 Wake Router（`WakeEvent`）**：通过三条基础通道主动推送 `[mmmux wake]` 完工/阻塞回执以消除主对话空转轮询：(1) Engine 2 浏览器扩展 DOM 注入（默认 `SemiAutoDraft` + 严格空闲态才触发的 `AutoSendWhenIdle`），(2) 桌面 NSH 托盘 + `mmmuxd.sock`（`wake.publish`/`wake.list`/`wake.ack`），(3) 云端 Hub 无头 HMAC-SHA256 Webhook（严格 SSRF 防护、`event_id` 幂等去重与 Kill Switch Fail-Closed 拦截）。
 

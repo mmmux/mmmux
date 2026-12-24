@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "mmmux - Dual-Engine AI Connector",
   "short_name": "mmmux",
-  "version": "0.2.11",
+  "version": "2.0.0",
   "minimum_chrome_version": "111",
   "description": "Connect ChatGPT, Claude, and Grok to local mmmux workspaces via Dual-Engine MCP & Native IPC.",
   "permissions": [

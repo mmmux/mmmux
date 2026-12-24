@@ -39,7 +39,7 @@ Platform service identifiers use `dev.mmmux.mmmuxd` (macOS LaunchAgent & Keychai
 | `tmux` | Ubiquitous headless Unix panes & attach/capture | ANSI-stripped structured event stream, queued follow-ups, remote MCP dispatch |
 | `direct_model_future` | Future BYOK / subscription-credit streaming | Reuses identical `SessionStream` & Decision Gate UI |
 
-- **Built-in Orchestration Skill (`assets/mmmux-skill/`)**: Lightweight entrypoint (`<= 150` lines, `< 12 KiB`) pinned to server version `2.0.0-rc.2`, enforcing `worker_done`, structured `ask`, `Settled / Ended / Destroyed` terminal states, `final_excerpt`-first compact inbox, and zero spin-polling.
+- **Built-in Orchestration Skill (`assets/mmmux-skill/`)**: Lightweight entrypoint (`<= 150` lines, `< 12 KiB`) pinned to server version `2.0.0`, enforcing `worker_done`, structured `ask`, `Settled / Ended / Destroyed` terminal states, `final_excerpt`-first compact inbox, and zero spin-polling.
 - **Harness / Loop / Graph Invariants**: Externalized contracts & DAG state, bounded repair loops terminating strictly as `accepted | blocked | exhausted` (`LoopTerminalOutcome`), incremental downstream invalidation, and `HEAD SHA`-bound verification receipts (`ArtifactVerificationReceipt`).
 - **3-Channel Wake Router (`WakeEvent`)**: Pushes `[mmmux wake]` completion/blocker receipts without polling via (1) Engine 2 Browser Extension DOM (`SemiAutoDraft` default + idle-guarded `AutoSendWhenIdle`), (2) Desktop NSH Tray + `mmmuxd.sock` (`wake.publish`/`wake.list`/`wake.ack`), and (3) Cloud Hub headless HMAC-SHA256 Webhooks with strict SSRF, `event_id` idempotency, and Kill Switch fail-closed gating.
 
