@@ -2694,7 +2694,7 @@ impl HostV2Runtime {
                             "isError": true,
                             "content": [{
                                 "type": "text",
-                                "text": format!("approval_pending: {approval_id} (expires in {expires_in_sec}s)")
+                                "text": format!("approval_pending: {approval_id} (expires in {expires_in_sec}s)\nOpen Guard on {device_id} to approve this request. Then retry with the same arguments and approval_id {approval_id}.")
                             }],
                             "structuredContent": {
                                 "ok": false,

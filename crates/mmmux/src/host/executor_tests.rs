@@ -181,6 +181,12 @@ async fn hosted_folder_trust_and_resume_are_bound_to_the_original_caller_and_ses
     let id = details["approval_id"].as_str().unwrap();
     assert_eq!(details["code"], "approval_pending");
     assert_eq!(details["target_folder"], "…/project-docs");
+    assert!(
+        pending["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Open Guard on dev_executor_test")
+    );
     assert!(!pending.to_string().contains(fixture.dir.to_str().unwrap()));
     let mut resume = args.clone();
     resume["approval_id"] = json!(id);
