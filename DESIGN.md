@@ -1,155 +1,165 @@
 ---
-version: "alpha"
-name: "mmmux"
-description: "Dark terminal-grade visual system for mmmux.com, app.mmmux.com, and the mmmux desktop companion."
+version: alpha
+name: mmmux
+description: Multi-Model × Multi-Machine Multiplexer. Dark terminal-grade surfaces, one working blue, status colors only for state. Confirmed 2026-12-25 against live mmmux.com and app.mmmux.com dark tokens (Phase 2 aligns legacy site/style.css and console 12px radius).
 colors:
-  bg: "#0b0c0e"
-  chrome: "#101216"
-  panel: "#14161b"
-  raised: "#1a1d24"
-  text: "#f0f2f5"
-  text-secondary: "#c2c7d0"
-  muted: "#969ba5"
-  inverse: "#0b0c0e"
   primary: "#5b9bff"
-  working: "#5b9bff"
-  done: "#3ecf8e"
-  blocked: "#f2a33c"
-  alert: "#ef5350"
-  border: "rgba(255, 255, 255, 0.085)"
-  border-strong: "rgba(255, 255, 255, 0.16)"
+  on-primary: "#0b0c0e"
+  dark:
+    surface: "#0b0c0e"
+    chrome: "#101216"
+    panel: "#14161b"
+    raised: "#1a1d24"
+    on-surface: "#f0f2f5"
+    muted: "#969ba5"
+    dim: "#666b75"
+    border: "rgba(255, 255, 255, 0.085)"
+    border-strong: "rgba(255, 255, 255, 0.16)"
+  status:
+    working: "#5b9bff"
+    done: "#3ecf8e"
+    blocked: "#f2a33c"
+    alert: "#ef5350"
 typography:
-  h1:
-    fontFamily: "Inter"
-    fontSize: "2.75rem"
-    fontWeight: "700"
-    lineHeight: "1.08"
-    letterSpacing: "-0.03em"
-  h2:
-    fontFamily: "Inter"
-    fontSize: "1.5rem"
-    fontWeight: "600"
-    lineHeight: "1.25"
-    letterSpacing: "-0.02em"
-  body-md:
-    fontFamily: "Inter"
-    fontSize: "1rem"
-    fontWeight: "400"
-    lineHeight: "1.6"
-  body-sm:
-    fontFamily: "Inter"
-    fontSize: "0.875rem"
-    fontWeight: "400"
-    lineHeight: "1.5"
-  code:
-    fontFamily: "JetBrains Mono"
-    fontSize: "0.875rem"
-    fontWeight: "500"
-    lineHeight: "1.5"
+  display:
+    fontFamily: Inter
+    fontSize: 48px
+    fontWeight: 650
+    lineHeight: 1.08
+    letterSpacing: -0.02em
+  headline:
+    fontFamily: Inter
+    fontSize: 28px
+    fontWeight: 600
+    lineHeight: 1.2
+    letterSpacing: -0.01em
+  body:
+    fontFamily: Inter
+    fontSize: 16px
+    fontWeight: 400
+    lineHeight: 1.6
+  label:
+    fontFamily: Inter
+    fontSize: 13px
+    fontWeight: 500
+    lineHeight: 1.4
+  mono:
+    fontFamily: JetBrains Mono
+    fontSize: 13px
+    fontWeight: 400
+    lineHeight: 1.55
 rounded:
-  sm: "6px"
-  md: "12px"
-  lg: "16px"
-  pill: "9999px"
+  sm: 6px
+  md: 12px
+  lg: 16px
+  full: 999px
 spacing:
-  xs: "4px"
-  sm: "8px"
-  md: "12px"
-  lg: "16px"
-  xl: "24px"
-  2xl: "32px"
+  xs: 4px
+  sm: 8px
+  md: 16px
+  lg: 24px
+  xl: 40px
+  section: 96px
 motion:
-  fast:
-    duration: "140ms"
-    timingFunction: "cubic-bezier(0.22, 1, 0.36, 1)"
-  base:
-    duration: "220ms"
-    timingFunction: "cubic-bezier(0.22, 1, 0.36, 1)"
+  hover:
+    duration: 120ms
+    timingFunction: ease-out
+  reveal:
+    duration: 320ms
+    timingFunction: cubic-bezier(0.2, 0.7, 0.2, 1)
 components:
   button-primary:
     backgroundColor: "{colors.primary}"
-    textColor: "{colors.inverse}"
+    textColor: "{colors.on-primary}"
     rounded: "{rounded.md}"
-    padding: "12px"
-    height: "48px"
-  button-approve:
-    backgroundColor: "{colors.blocked}"
-    textColor: "{colors.inverse}"
+  card:
+    backgroundColor: "{colors.dark.panel}"
+    textColor: "{colors.dark.on-surface}"
     rounded: "{rounded.md}"
-    padding: "12px"
-    height: "48px"
-  card-panel:
-    backgroundColor: "{colors.panel}"
-    textColor: "{colors.text}"
-    rounded: "{rounded.md}"
-    padding: "16px"
-  approval-card:
-    backgroundColor: "{colors.panel}"
-    textColor: "{colors.text}"
-    rounded: "{rounded.md}"
-    padding: "16px"
 ---
+
+# mmmux DESIGN.md
 
 ## Overview
 
-`mmmux` uses a calm, high-contrast dark terminal aesthetic designed for both everyday AI users and power developers. Every surface prioritizes clarity, safety visibility, and sub-60-second onboarding over decorative chrome.
+mmmux is "Not a terminal. Beyond terminal, beyond multiplexer." The visual
+language is terminal-grade but consumer-friendly: near-black surfaces, one
+working blue, monospace only where a machine is speaking (commands, device
+names, tool calls, prices of compute). Two audiences share one system:
+non-technical creators see plain language and one obvious next step; engineers
+see exact names, ports and primitives one layer down. Never make the first
+audience decode the second audience's vocabulary to finish onboarding.
 
 ## Colors
 
-- **Canvas (`#0b0c0e`) & Chrome (`#101216`)**: Deep matte obsidian foundation.
-- **Panel (`#14161b`) & Raised (`#1a1d24`)**: Layered surfaces separated by crisp 1px hairlines (`rgba(255, 255, 255, 0.085)`), never glassmorphism or heavy drop shadows.
-- **Primary / Working (`#5b9bff`)**: Interactive focus, active sessions, and primary actions.
-- **Semantic Status Palette**:
-  - **Done / Online (`#3ecf8e`)**: Connected devices, completed tasks, approved actions.
-  - **Blocked / Approval Pending (`#f2a33c`)**: Human-in-the-loop approval cards, amber border emphasis, countdown state.
-  - **Alert / Error (`#ef5350`)**: Denied actions, connection failures, destructive warnings.
-- **Strict Contrast Discipline**: Solid `#5b9bff` and `#f2a33c` buttons MUST use dark ink `#0b0c0e` text (exceeding WCAG AA 4.5:1). Avoid `#666b75` for readable body or metadata copy on `#14161b` surfaces; use `#969ba5` or brighter.
+- **Primary / Working (#5b9bff):** the only brand accent. Primary actions,
+  links, live/working state. If everything is blue, nothing is working.
+- **Surface scale (#0b0c0e → #101216 → #14161b → #1a1d24):** page, chrome,
+  panel, raised. Depth comes from this scale plus hairline borders, not shadows.
+- **Text (#f0f2f5 / #969ba5 / #666b75):** primary, muted, dim. Dim is for
+  metadata only, never body copy (contrast).
+- **Status (done #3ecf8e, blocked #f2a33c, alert #ef5350):** state only.
+  Never decorative, never for pricing emphasis. Blocked amber is the approval
+  color: an approval prompt must be findable at a glance.
+
+Light theme tokens are not yet defined; do not invent a light palette per-page.
+Add `colors.light` here first when a light surface ships.
 
 ## Typography
 
-- **Primary UI Sans**: `Inter` with system fallbacks (`-apple-system`, `BlinkMacSystemFont`, `PingFang SC`, `Hiragino Sans`, `Microsoft YaHei`, `sans-serif`).
-- **Monospace**: `JetBrains Mono` strictly for commands, file paths, device IDs, and countdown timers (`font-variant-numeric: tabular-nums`).
-- Keep body copy to 3 clear scale steps (`h2`, `body-md`, `body-sm`), sentence-case labels, and body line length `<= 65ch`.
+Inter for UI and marketing, JetBrains Mono for machine speech. Two families
+maximum. Nothing above the fold under 13px. Chinese falls back to PingFang SC /
+Hiragino Sans; do not ship a separate CJK display face. Headlines tight
+(-0.02em), body 16/1.6. Numbers that users compare (price, latency, quota)
+use tabular figures.
 
 ## Layout
 
-- Maximum content width `1200px` on marketing pages; clean single-line navigation header (`56px–60px`).
-- All interactive controls on touch and mobile viewports MUST maintain a minimum `48px` hit target.
-- Mobile and narrow viewports collapse cleanly to single-column cards with zero horizontal overflow.
+Max content width 1200px. Section rhythm 96px desktop, 64px mobile.
+Onboarding is a single column with one primary action per screen and a visible
+progress indicator; the three-step promise (install → pick folder → allow)
+must be literally three screens or fewer. Pricing compares in one table, free
+read-only first, no card required stated before any price.
 
 ## Elevation & Depth
 
-- Express hierarchy through surface luminance steps (`#0b0c0e` -> `#101216` -> `#14161b` -> `#1a1d24`) and 1px borders (`--border` / `--border-strong`).
-- Avoid nested card-in-card cages and avoid translucent frosted glass backdrops.
+Hairline borders (white 8.5%, strong 16%) over the surface scale. Glass /
+atmospheric blur is allowed only for overlays (approval card, command palette),
+never as page background decoration. Kill Switch and approval surfaces sit one
+elevation above everything else.
 
 ## Shapes
 
-- Standard card, panel, and button corner radius is **`12px`** (`--r: 12px`).
-- Small inputs/badges use `6px`; status pills use `9999px`.
-- Unify `web-console/theme/tokens.css` (`--mm-radius-md`) and `site/style.css` to adopt the canonical `12px` radius and dark token set.
+Radius 12px default, 6px for chips/inputs, 16px for hero panels, full for
+status pills. Status pills always pair color with a text label.
 
 ## Motion & Micro-interaction
 
-- Keep transitions brisk (`140ms–220ms`, `cubic-bezier(0.22, 1, 0.36, 1)`) and animate only explicit properties (`transform`, `opacity`, `border-color`) — never `transition: all`.
-- Always honor `@media (prefers-reduced-motion: reduce)`.
+Motion explains state change, it does not decorate: 120ms hover, 320ms reveal,
+view transitions between onboarding steps. Respect prefers-reduced-motion.
+No scroll-jacking, no parallax on pricing or onboarding.
 
 ## Voice & Content Strategy
 
-- **Beginner-First Copy**: Lead with plain user benefits before internal engineering terms:
-  - Say **"Folders AI can access" / 「允许 AI 访问的文件夹」** before `managed roots`.
-  - Say **"Read-only free, no card required" / 「只读免费，不用绑卡」** before raw MCP tool names.
-  - Keep self-hosting and relay architecture details in a dedicated developer/advanced section.
-- **Pricing Honesty**: Give the Free tier equal visual weight alongside paid tiers. Never claim instant self-serve checkout is live until the billing pipeline is verified end-to-end.
+Plain first, exact second: "允许 AI 访问的文件夹" before "managed roots",
+"只读免费，不用绑卡" before tool names. Never claim checkout works until
+verified end to end. Approval copy always answers: which computer, where to
+click, how long is left.
 
 ## Components
 
-- **Device Card**: Friendly machine name as primary heading, `device_id` as muted monospace subtitle, single semantic status pill. Global layout keeps exactly one `Sign Out` control.
-- **Approval Card (`approval_pending`)**: Must feature an amber border (`#f2a33c`), explicit target machine name, plain-language action summary, live monospace countdown (`20s` inline hold -> `5m` single-use ticket), and clear keyboard-accessible Approve / Deny controls (`Enter` / `Esc`) with `aria-live` announcements.
-- **Onboarding 3-Step Strip**: Shared mental model across homepage, console, and desktop app: (1) Install & auto-register device -> (2) Pick folder AI can access (read-only allowed by default) -> (3) One-click OAuth connect in AI client.
+Primary button blue on near-black text; secondary is panel surface with strong
+border. Cards panel surface, hairline border, 12px radius. Code/terminal blocks
+mono 13px on chrome surface with copy button. Approval card: blocked-amber
+edge, computer name in mono, Allow Once / Trust Folder / Deny, countdown
+visible. Pricing card: free tier visually equal weight, paid unlock is an
+upgrade action inside the session, not a restart.
 
 ## Do's and Don'ts
 
-- **Do** reserve semantic colors (`#5b9bff`, `#3ecf8e`, `#f2a33c`, `#ef5350`) strictly for live state and interaction — never for decorative flourishes.
-- **Do** verify every page for WCAG AA contrast (`>= 4.5:1`), visible keyboard focus rings (`:focus-visible`), and `48px` minimum touch targets.
-- **Don't** use frosted glass / atmospheric blur themes, decorative eyebrow kickers, fake `LIVE` dots, or nested bordered card cages.
-- **Don't** drift tokens between `mmmux.com`, `app.mmmux.com`, and `site/style.css` — update `DESIGN.md` first and mirror to both repositories.
+- Do keep one accent; status colors mean state.
+- Do test contrast (WCAG AA), 48px touch targets, keyboard focus visible.
+- Don't use purple/neon gradients, beige "AI" palettes, or stock glassmorphism.
+- Don't hide the free tier, the no-card promise, or the approval location.
+- Don't introduce a third font, a light theme, or new status colors without
+  updating this file first.
