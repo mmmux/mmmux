@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "mmmux"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "base64",
@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "mmmux-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "mmmux-proto"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "mmmux-relay"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ryu-js",
  "serde_json",
