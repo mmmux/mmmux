@@ -62,6 +62,30 @@ fn brand_manifest_and_argv0_role_dispatch() {
         BinaryRole::from_argv0(OsStr::new("mmmuxd")),
         BinaryRole::Daemon
     );
+
+    assert!(
+        !mmmux_core::brand::BRAND_ENTITLEMENT_PUBKEYS_V1.is_empty(),
+        "BRAND_ENTITLEMENT_PUBKEYS_V1 must contain at least one production key"
+    );
+    for entry in mmmux_core::brand::BRAND_ENTITLEMENT_PUBKEYS_V1 {
+        let mut parts = entry.split(':');
+        assert_eq!(parts.next(), Some("ed25519"));
+        let kid = parts.next().unwrap();
+        assert!(!kid.is_empty());
+        let b64 = parts.next().unwrap();
+        assert!(parts.next().is_none());
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(b64.as_bytes())
+            .expect("entitlement pubkey must decode as base64url no-pad");
+        let bytes: [u8; 32] = raw.try_into().expect("entitlement pubkey must be 32 bytes");
+        assert_ne!(
+            bytes, [0u8; 32],
+            "entitlement pubkey must not be zero placeholder"
+        );
+        ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+            .expect("entitlement pubkey must be a valid Ed25519 verifying key");
+    }
 }
 
 #[tokio::test(start_paused = true)]
