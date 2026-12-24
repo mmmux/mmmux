@@ -1,11 +1,24 @@
 name: PR Gate
 
+# Disabled automatic `pull_request_target` trigger to avoid GitHub's 0s
+# `startup_failure` on public repos where `pull_request_target` is restricted
+# by Actions policy (and `.github/MAINTAINERS` is not yet populated).
+# Maintainers can run this intake check on demand via workflow_dispatch, or
+# re-enable `pull_request_target` after populating `.github/MAINTAINERS` and
+# enabling `pull_request_target` in repository/organization Actions settings.
 on:
-  pull_request_target:
-    types: [opened, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to check against MAINTAINERS and APPROVED_CONTRIBUTORS
+        required: true
+        type: string
+
+permissions:
+  contents: read
 
 concurrency:
-  group: pr-gate-${{ github.event.pull_request.number }}
+  group: pr-gate-${{ inputs.pr_number }}
   cancel-in-progress: false
 
 jobs:
@@ -21,17 +34,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_STATE: ${{ github.event.pull_request.state }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
-          EVENT_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ inputs.pr_number }}
           ACTOR: ${{ github.actor }}
           REPO_OWNER: ${{ github.repository_owner }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         shell: bash
         run: |
           set -euo pipefail
+          pr_json="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}")"
+          PR_STATE="$(printf '%s' "$pr_json" | jq -r '.state')"
+          PR_AUTHOR="$(printf '%s' "$pr_json" | jq -r '.user.login')"
+          PR_AUTHOR_ID="$(printf '%s' "$pr_json" | jq -r '.user.id')"
+          DEFAULT_BRANCH="$(printf '%s' "$pr_json" | jq -r '.base.repo.default_branch')"
+
           if [[ "$PR_STATE" == "closed" ]]; then
             exit 0
           fi
@@ -53,7 +67,6 @@ jobs:
           approved="$(load_list '.github/APPROVED_CONTRIBUTORS')"
 
           author_lc="$(printf '%s' "$PR_AUTHOR" | tr '[:upper:]' '[:lower:]')"
-          actor_lc="$(printf '%s' "$ACTOR" | tr '[:upper:]' '[:lower:]')"
           owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
 
           is_repo_maintainer() {
@@ -73,22 +86,6 @@ jobs:
           fi
           if printf '%s\n' "$approved" | grep -Fxq "$author_lc"; then
             exit 0
-          fi
-          if [[ "$EVENT_ACTION" == "reopened" ]] && is_repo_maintainer "$ACTOR"; then
-            gh api -X POST "repos/${GH_REPO}/labels" \
-              -f name="maintainer-reopened" \
-              -f color="0e8a16" \
-              -f description="PR reopened by a repository maintainer" >/dev/null 2>&1 || true
-            gh pr edit "$PR_NUMBER" --add-label "maintainer-reopened"
-            exit 0
-          fi
-          if [[ "$EVENT_ACTION" == "ready_for_review" ]]; then
-            if is_repo_maintainer "$ACTOR"; then
-              exit 0
-            fi
-            if gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --jq '.[].name' 2>/dev/null | grep -Fxq 'maintainer-reopened'; then
-              exit 0
-            fi
           fi
 
           comment_body="$(printf '%s\n\n%s\n%s' \
