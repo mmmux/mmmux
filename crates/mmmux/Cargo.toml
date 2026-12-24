@@ -1,6 +1,6 @@
 [package]
 name = "mmmux"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2024"
 license = "MIT"
 description = "mmmux (MM MUX) — Multi-Model x Multi-Machine Multiplexer standalone runtime and CLI"
