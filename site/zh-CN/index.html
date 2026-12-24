@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="description" content="mmmux (MM MUX) — 多模型 × 多机器复用器。免费开源、可自托管的本地执行与无网卡 P2P MCP 服务。">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="dark">
   <link rel="icon" type="image/png" href="../favicon.png">
   <title>mmmux · MM MUX — 多模型 × 多机器复用器</title>
   <link rel="canonical" href="https://mmmux.com/zh-CN/index.html">
@@ -14,55 +14,65 @@
   <link rel="stylesheet" href="../style.css">
 </head>
 <body>
+  <a class="skip-link" href="#main-content">跳转到正文</a>
   <header class="topbar">
     <div class="brand-cell"><a class="brand" href="../" aria-label="mmmux 首页">mmmux</a><!--MMMUX_VERSION_BADGE--></div>
     <nav class="topnav" aria-label="Primary"><a href="../docs/zh-CN/">文档</a><a href="../docs/zh-CN/self-hosting.html">自托管</a><a href="https://github.com/mmmux/mmmux">GitHub</a></nav>
     <div class="topbar-actions">
       <nav class="lang-switcher" data-lang-switch aria-label="切换语言"><a href="../" hreflang="en" data-locale="en">English</a><a href="./index.html" hreflang="zh-CN" data-locale="zh-CN" aria-current="true">简体中文</a></nav>
       <!--MMMUX_SEARCH_TRIGGER-->
-      <button class="theme-toggle" type="button" data-theme-toggle aria-label="切换颜色主题"><span data-theme-icon aria-hidden="true">☾</span></button>
+
     </div>
   </header>
 
-  <main class="landing-shell">
-    <section class="landing-hero-split">
+  <main class="landing-shell" id="main-content" tabindex="-1">
+    <section class="landing-hero-split" aria-labelledby="landing-heading">
       <header class="hero landing-hero">
-        <div class="eyebrow">MM MUX · v2.0 开源核心</div>
-        <h1>不是终端。超越终端，超越多路复用。</h1>
-        <p class="lead">黄金推荐范式：以<strong>云端主力 Agent</strong>（Gemini Agent、Claude / Claude Duet、ChatGPT Dots、Grokbot、Muse）为总控大脑，通过 <code>mmmux</code> 安全中间层与 Wake Router 调度<strong>本机 Coding Agent 与算力</strong> —— 支持免费本地回环或自部署 Cloudflare Worker。</p>
+        <h1 id="landing-heading">让 AI 帮你读电脑里的文件</h1>
+        <p class="lead">先选择允许 AI 访问的文件夹，再用你熟悉的 AI 查找文件或阅读资料。写文件、执行命令或派发任务时，在对应电脑上审批。</p>
+        <p class="free-promise">只读免费，不用绑卡。</p>
         <div class="actions">
           <a class="primary" href="../docs/zh-CN/quick-start.html">快速开始</a>
-          <a href="../docs/zh-CN/">浏览文档</a>
-          <a href="../docs/zh-CN/self-hosting.html">自托管部署</a>
+          <a href="#access">比较访问权限</a>
         </div>
       </header>
 
-      <aside class="terminal-card" aria-label="快速启动 CLI">
+      <aside class="terminal-card" aria-labelledby="terminal-title">
         <div class="terminal-card-bar">
-          <span class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span class="terminal-card-title">单个 Rust 二进制 · 多入口分发</span>
+          <span class="terminal-meta" id="terminal-title">在电脑上启动</span>
         </div>
         <div class="terminal-card-body">
-          <p>编译或安装一次，即可使用 <code>mm</code>、<code>mmmux</code>、<code>mmmuxd</code> 与原生 macOS <code>mmmux.app</code>：</p>
-          <pre class="agent-prompt" tabindex="0"><!--MMMUX_COPY_BUTTON--><code>cargo build --release
-mm status
+          <p>安装后，在本机终端运行以下命令。</p>
+          <pre class="agent-prompt" tabindex="0"><!--MMMUX_COPY_BUTTON--><code>mm status
 mmmuxd serve</code></pre>
           <div class="terminal-card-foot">
-            <a href="../docs/zh-CN/quick-start.html">快速开始 →</a>
+            <a href="../docs/zh-CN/cli-reference.html">命令参考 →</a>
             <a href="../docs/zh-CN/architecture.html">系统架构 →</a>
-            <a href="../docs/zh-CN/cli-reference.html">CLI 参考 →</a>
           </div>
         </div>
       </aside>
     </section>
 
+    <section id="access" aria-labelledby="access-heading">
+      <div class="landing-section-header">
+        <h2 id="access-heading">先选文件夹，再决定权限</h2>
+        <p id="access-intro">已允许的文件夹可以直接读取。超出范围时，请在运行 mmmux 的电脑上查看并处理审批。</p>
+      </div>
+      <table class="access-comparison" aria-labelledby="access-heading" aria-describedby="access-intro">
+        <thead><tr><th scope="col">访问权限</th><th scope="col">免费只读</th><th scope="col">写入与执行</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">读取批准的文件夹</th><td>列出、读取和搜索文件</td><td>包含相同的读取权限</td></tr>
+          <tr><th scope="row">修改文件与执行命令</th><td>保持只读</td><td>经许可后可修改文件、执行命令或派发任务</td></tr>
+        </tbody>
+      </table>
+    </section>
+
     <section aria-labelledby="bento-heading">
       <div class="landing-section-header">
-        <span class="eyebrow">黄金推荐范式 · 三类入口阶梯</span>
-        <h2 id="bento-heading">最大化云端包月订阅与本地模型算力价值</h2>
+        <h2 id="bento-heading">使用你熟悉的 AI</h2>
       </div>
       <div class="grid landing-bento-grid">
-        <article><span class="eyebrow">Tier 1 · 最推荐主力</span><h3>云端自治 Agent 与 Bot</h3><p><strong>Gemini Agent、Claude / Claude Duet、ChatGPT Dots、Grokbot、Muse</strong> 搭配 Engine 1 OAuth 2.1 MCP + Webhook Wake + 桌面监工台，实现手机/网页随时统筹多机并行。</p></article>
+        <article><span class="eyebrow">Tier 1 · 最推荐主力</span><h3>云端自治 Agent 与 Bot</h3><p><strong>Gemini Agent、Claude Duet、ChatGPT Dots、Grokbot、Muse</strong> 搭配 Engine 1 OAuth 2.1 MCP + Webhook Wake + 桌面监工台，实现手机/网页随时统筹多机并行。</p></article>
         <article><span class="eyebrow">Tier 2 · 回合制 Web Chat</span><h3>Engine 2 扩展（不走套壳浏览器）</h3><p>留在你熟悉的 ChatGPT、Claude、Gemini、DeepSeek、Grok 原生标签页，Chrome MV3 2.0.0 扩展以默认 <code>SemiAutoDraft</code> 或严格空闲 <code>AutoSendWhenIdle</code> 自动注入 <code>[mmmux wake]</code> 回执。</p></article>
         <article><span class="eyebrow">Tier 3 · 本地 IDE / CLI</span><h3>Pro 18 工具跨机 P2P 网格</h3><p>在 Cursor、Claude Code、Codex、Antigravity、Trae、Qoder、Orca、T3 Code 或 BB 中，通过无网卡 UDP P2P 与出站 WSS 安全调度远程 macOS/Linux/Windows。</p></article>
         <article><span class="eyebrow">Token 价值与安全边界</span><h3>零空转轮询 · 3 级本地护栏</h3><p>紧凑 inbox + <code>[mmmux wake]</code> + 监工台原地解阻塞大幅节省主对话上下文；配合 <code>openat</code> 隔离、沙箱执行与一键急停。</p></article>
@@ -71,7 +81,7 @@ mmmuxd serve</code></pre>
 
     <section class="grid landing-links-grid">
       <article><h2>客户端与 ADE</h2><p>查看 Tier 1 云端自治 Agent（Gemini Agent、Claude Duet、ChatGPT Dots、Grokbot、Muse）、Tier 2 扩展桥接与 Tier 3 专业 18 工具接入指南。</p><p><a href="../docs/zh-CN/clients.html">客户端指南 →</a></p></article>
-      <article><h2>安全与隐私</h2><p>了解工作区隔离、受控沙箱执行与本地凭据边界。</p><p><a href="../docs/zh-CN/security-and-privacy.html">安全模型 →</a></p></article>
+      <article><h2>安全与隐私</h2><p>了解如何限制 AI 能访问的文件夹，以及如何一键暂停访问。</p><p><a href="../docs/zh-CN/security-and-privacy.html">安全模型 →</a></p></article>
       <article><h2>诊断与排障</h2><p>运行 <code>mm doctor</code> 检查 <code>~/.config/mmmux/</code> 与本地守护进程状态。</p><p><a href="../docs/zh-CN/migration-and-troubleshooting.html">排障指南 →</a></p></article>
     </section>
   </main>

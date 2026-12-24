@@ -246,14 +246,14 @@ async fn guard_pipeline_symlink_escape_tier2_rules_and_tier3_20s_async_hold() {
         .unwrap();
     assert!(matches!(ssh_res, GuardOutcome::RejectedSensitivePath(_)));
 
-    // Gate 3 allows real file inside workspace; symlink escaping workspace falls through to Tier 3.
+    // Gate 3 allows reads inside the workspace; writes and escaped paths require approval.
     fs::write(ws.join("main.rs"), "fn main(){}").unwrap();
     let ok_res = pipeline
         .evaluate(
             &ticket,
             "claude",
             "dev_1",
-            "write_file",
+            "read_files",
             &json!({"path": "main.rs"}),
             &ws.join("main.rs"),
             None,

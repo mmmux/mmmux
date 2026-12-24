@@ -31,22 +31,44 @@ impl Fixture {
     }
 
     async fn call(&self, name: &str, args: Value) -> Value {
+        self.call_as("caller_test", 1, name, args).await
+    }
+
+    async fn call_as(&self, caller: &str, epoch: u64, name: &str, args: Value) -> Value {
         self.runtime
             .execute_admitted_tool_call(
                 &IngressAuthority::HostedCloudRelay {
                     tenant_id: "ten_executor_test".into(),
-                    session_epoch: 1,
+                    session_epoch: epoch,
                 },
                 json!(1),
                 name,
                 &args,
                 Some(ToolProfile::Pro18),
-                "caller_test",
+                caller,
                 "dev_executor_test",
-                Some(("ten_executor_test", 1)),
+                Some(("ten_executor_test", epoch)),
                 Duration::from_millis(100),
             )
             .await
+    }
+
+    async fn call_after_approval(&self, tool: &str, mut args: Value) -> Value {
+        let result = self.call(tool, args.clone()).await;
+        if let Some(id) = result["structuredContent"]["approval_id"].as_str() {
+            self.runtime
+                .guard
+                .submit_decision_with_trust_folder(
+                    id,
+                    ApprovalDecision::AllowOnce,
+                    None,
+                    unix_now(),
+                )
+                .unwrap();
+            args["approval_id"] = json!(id);
+            return self.call(tool, args).await;
+        }
+        result
     }
 }
 
@@ -54,6 +76,188 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.dir).unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_approval_funnel_fast_passes_reads_and_invalidates_pending_on_pause() {
+    let fixture = Fixture::new();
+    let file = fixture.workspace.join("notes.txt");
+    fs::write(&file, "private fixture\n").unwrap();
+    for (tool, args) in [
+        ("mmmux_fs_list", json!({"path": fixture.workspace})),
+        ("mmmux_fs_read", json!({"path": file})),
+        (
+            "mmmux_fs_grep",
+            json!({"path": fixture.workspace, "pattern": "fixture"}),
+        ),
+    ] {
+        let result = fixture.call(tool, args).await;
+        assert!(result.get("isError").is_none(), "{result}");
+    }
+    assert!(
+        fixture
+            .runtime
+            .guard
+            .tier3
+            .list_pending(unix_now())
+            .unwrap()
+            .is_empty()
+    );
+
+    for (tool, args) in [
+        (
+            "mmmux_fs_edit",
+            json!({"path": file, "old_text": "private", "new_text": "edited"}),
+        ),
+        (
+            "mmmux_fs_patch",
+            json!({"patch": "--- notes.txt\n+++ notes.txt\n@@ -1 +1 @@\n-private fixture\n+patched\n"}),
+        ),
+        (
+            "mmmux_exec",
+            json!({"cwd": fixture.workspace, "command": "printf private-command"}),
+        ),
+        (
+            "dispatch_agent",
+            json!({"action": "start", "workspace_path": fixture.workspace, "instruction": "private task"}),
+        ),
+    ] {
+        let result = fixture.call(tool, args).await;
+        assert_eq!(
+            result["structuredContent"]["code"], "approval_pending",
+            "{result}"
+        );
+        assert!(!result.to_string().contains("private"), "{result}");
+    }
+
+    let mut write = json!({"path": file, "content": "changed", "overwrite": true});
+    let pending = fixture.call("mmmux_fs_write", write.clone()).await;
+    let approval = pending["structuredContent"]["approval_id"]
+        .as_str()
+        .unwrap();
+    fixture.runtime.guard.kill_switch.engage();
+    assert!(
+        fixture
+            .runtime
+            .guard
+            .list_pending_approvals(unix_now())
+            .unwrap()
+            .is_empty()
+    );
+    let result = fixture.call("mmmux_fs_read", json!({"path":file})).await;
+    assert_eq!(result["structuredContent"]["code"], "kill_switch_engaged");
+    assert!(
+        fixture
+            .runtime
+            .guard
+            .submit_decision_with_trust_folder(
+                approval,
+                ApprovalDecision::AllowOnce,
+                None,
+                unix_now()
+            )
+            .is_err()
+    );
+    fixture.runtime.guard.kill_switch.resume();
+    write["approval_id"] = json!(approval);
+    let stale = fixture.call("mmmux_fs_write", write).await;
+    assert_eq!(
+        stale["structuredContent"]["code"], "invalid_approval",
+        "{stale}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "private fixture\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_folder_trust_and_resume_are_bound_to_the_original_caller_and_session() {
+    let fixture = Fixture::new();
+    let folder = fixture.dir.join("project-docs");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("notes.txt");
+    fs::write(&file, "trusted fixture\n").unwrap();
+    let args = json!({"path": file});
+    let pending = fixture.call("mmmux_fs_read", args.clone()).await;
+    let details = &pending["structuredContent"];
+    let id = details["approval_id"].as_str().unwrap();
+    assert_eq!(details["code"], "approval_pending");
+    assert_eq!(details["target_folder"], "…/project-docs");
+    assert!(!pending.to_string().contains(fixture.dir.to_str().unwrap()));
+    let mut resume = args.clone();
+    resume["approval_id"] = json!(id);
+    let still_pending = fixture.call("mmmux_fs_read", resume.clone()).await;
+    assert_eq!(still_pending["structuredContent"]["approval_id"], id);
+
+    let trusted = fixture
+        .runtime
+        .guard
+        .submit_decision_with_trust_folder(
+            id,
+            ApprovalDecision::TrustFolderSession,
+            None,
+            unix_now(),
+        )
+        .unwrap();
+    assert_eq!(trusted.as_deref(), Some(folder.as_path()));
+    for (caller, epoch, args) in [
+        ("other_caller", 1, resume.clone()),
+        ("caller_test", 2, resume.clone()),
+        (
+            "caller_test",
+            1,
+            json!({"approval_id": id, "path": file, "start_line": 2}),
+        ),
+    ] {
+        let result = fixture.call_as(caller, epoch, "mmmux_fs_read", args).await;
+        assert_eq!(
+            result["structuredContent"]["code"], "invalid_approval",
+            "{result}"
+        );
+    }
+    let result = fixture.call("mmmux_fs_read", resume.clone()).await;
+    assert_eq!(
+        result["structuredContent"]["files"][0]["content"], "trusted fixture",
+        "{result}"
+    );
+    let replay = fixture.call("mmmux_fs_read", resume).await;
+    assert_eq!(replay["structuredContent"]["code"], "invalid_approval");
+    let trusted_read = fixture.call("mmmux_fs_read", args.clone()).await;
+    assert_eq!(
+        trusted_read["structuredContent"]["files"][0]["content"],
+        "trusted fixture"
+    );
+    let other = fixture
+        .call_as("other_caller", 1, "mmmux_fs_read", args.clone())
+        .await;
+    assert_eq!(other["structuredContent"]["code"], "approval_pending");
+    fixture
+        .runtime
+        .guard
+        .clear_hosted_approvals("ten_executor_test", 1);
+    let reconnect = fixture
+        .call_as("caller_test", 2, "mmmux_fs_read", args.clone())
+        .await;
+    assert_eq!(reconnect["structuredContent"]["code"], "approval_pending");
+    let once = reconnect["structuredContent"]["approval_id"]
+        .as_str()
+        .unwrap();
+    fixture
+        .runtime
+        .guard
+        .submit_decision_with_trust_folder(once, ApprovalDecision::AllowOnce, None, unix_now())
+        .unwrap();
+    let mut pending_resume = args.clone();
+    pending_resume["approval_id"] = json!(once);
+    let allowed_once = fixture
+        .call_as("caller_test", 2, "mmmux_fs_read", pending_resume)
+        .await;
+    assert_eq!(
+        allowed_once["structuredContent"]["files"][0]["content"], "trusted fixture",
+        "{allowed_once}"
+    );
+    let next_read = fixture
+        .call_as("caller_test", 2, "mmmux_fs_read", args)
+        .await;
+    assert_eq!(next_read["structuredContent"]["code"], "approval_pending");
 }
 
 #[tokio::test]
@@ -216,7 +420,7 @@ async fn hosted_file_tools_accept_both_parameter_shapes_and_apply_unified_diffs(
         json!({"path": notes, "old_text": "alpha", "new_text": "first"}),
         json!({"path": notes, "old_string": "beta", "new_string": "second"}),
     ] {
-        let result = fixture.call("mmmux_fs_edit", args).await;
+        let result = fixture.call_after_approval("mmmux_fs_edit", args).await;
         assert_eq!(result["structuredContent"]["ok"], true, "{result}");
     }
     let valid = concat!(
@@ -225,7 +429,7 @@ async fn hosted_file_tools_accept_both_parameter_shapes_and_apply_unified_diffs(
         "diff --git a/obsolete.txt b/obsolete.txt\ndeleted file mode 100644\n--- a/obsolete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-obsolete\n\\ No newline at end of file\n",
     );
     let applied = fixture
-        .call("mmmux_fs_patch", json!({"patch": valid}))
+        .call_after_approval("mmmux_fs_patch", json!({"patch": valid}))
         .await;
     assert_eq!(
         applied["structuredContent"]["files"]
@@ -275,7 +479,7 @@ async fn hosted_patch_rejects_bad_hunks_and_paths_before_writing_any_file() {
         (traversal, "outside.txt"),
     ] {
         let response = fixture
-            .call(
+            .call_after_approval(
                 "mmmux_fs_patch",
                 json!({"patch": format!("{first}{second}")}),
             )

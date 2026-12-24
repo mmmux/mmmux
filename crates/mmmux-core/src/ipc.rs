@@ -494,8 +494,7 @@ impl DaemonIpcState {
         let active_region = self.active_region.read().ok().and_then(|g| g.clone());
         let pending_count = self
             .guard
-            .tier3
-            .list_pending(current_unix_secs())
+            .list_pending_approvals(current_unix_secs())
             .map(|v| v.len())
             .unwrap_or(0);
         let workspaces_count = self
@@ -656,7 +655,7 @@ impl DaemonIpcState {
             .get("now_unix")
             .and_then(Value::as_u64)
             .unwrap_or_else(current_unix_secs);
-        match self.guard.tier3.list_pending(now_unix) {
+        match self.guard.list_pending_approvals(now_unix) {
             Ok(pending) => JsonRpcResponse::ok(id, json!({ "pending": pending })),
             Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
         }
