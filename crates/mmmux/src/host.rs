@@ -4923,6 +4923,7 @@ where
         .max_message_size(Some(MAX_FRAME_BYTES))
         .max_frame_size(Some(MAX_FRAME_BYTES));
 
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let (ws, _) = tokio::select! {
         changed = stop_rx.changed() => {
             let _ = changed;
