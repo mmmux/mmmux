@@ -97,7 +97,7 @@ function oklab(hex: string): number[] {
     1.9779984951*l - 2.428592205*m + 0.4505937099*s,
     0.0259040371*l + 0.7827717662*m - 0.808675766*s];
 }
-const from = oklab("666b75");
+const from = oklab("7e968b");
 const to = oklab("f2a33c");
 const colors = stops.map(t => "oklab(" + from.map((c, i) => (c + (to[i] - c) * t).toFixed(6)).join(" ") + ")");
 

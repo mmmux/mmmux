@@ -384,6 +384,25 @@ impl DaemonIpcState {
         (latest_seq, has_more, events)
     }
 
+    pub fn ack_task_event_ids(&self, event_ids: &[String]) {
+        if event_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut ledger_guard) = self.event_ledger.lock()
+            && let Some(ref mut ledger) = *ledger_guard
+        {
+            for id in event_ids {
+                let _ = ledger.ack_event(id);
+            }
+            return;
+        }
+        if let Ok(mut acked) = self.acked_task_event_ids.write() {
+            for id in event_ids {
+                acked.insert(id.clone());
+            }
+        }
+    }
+
     pub fn set_p2p_status(&self, state: P2pMeshState, rtt_ms: Option<f64>) {
         if let Ok(mut g) = self.p2p_state.write() {
             *g = (state, rtt_ms);

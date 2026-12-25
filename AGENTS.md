@@ -45,3 +45,4 @@ These rules are layered:
 - **Commit format**: Lowercase conventional commit titles (`feat:`, `fix:`, `docs:`, `ci:`, `chore:`, `test:`), single-line subject, zero AI co-author trailers (enforced by `.githooks/commit-msg`).
 - **Release notes & Changelog**: Update `CHANGELOG.md` only at release time (`v*` tags). Never claim an unexercised upgrade path in release notes.
 - **Lessons loop**: Record recurring review lessons in `FINDINGS.md` and promote `Seen 3×` entries to `RULES.md` (`node scripts/lint-findings.mjs`).
+- **Postmortems before funnel/auth edits**: Read `docs/postmortems/README.md` before changing OAuth lifecycles, onboarding funnel stages, WSS entitlement refresh, or approval receipts.

@@ -5659,6 +5659,57 @@ where
         }
     });
     let session_closing = Arc::new(AtomicBool::new(false));
+    let uplift_task = {
+        let rt_up = Arc::clone(&v2_runtime);
+        let out_up = out_tx.clone();
+        let mut up_alive = session_alive_rx.clone();
+        let dev_up = cfg.device_id.clone();
+        tokio::spawn(async move {
+            let mut batch_seq: u64 = 1;
+            let mut retry_tick = tokio::time::interval(Duration::from_secs(5));
+            retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                let (_seq, _more, mut events) = rt_up.ipc_state.query_local_task_events(
+                    0,
+                    false,
+                    None,
+                    mmmux_proto::orchestration::MAX_UPLIFT_EVENTS_PER_BATCH,
+                );
+                if !events.is_empty() {
+                    for ev in &mut events {
+                        ev.device_id = dev_up.clone();
+                        if let Some(ref raw_sum) = ev.summary {
+                            let (redacted, sha) =
+                                mmmux_core::secret_redactor::redact_and_truncate_summary(raw_sum);
+                            ev.summary = Some(redacted);
+                            ev.summary_sha256 = Some(sha);
+                        }
+                    }
+                    let batch_id = format!("uplift_{session_epoch}_{batch_seq}");
+                    batch_seq = batch_seq.saturating_add(1);
+                    let uplift =
+                        mmmux_proto::orchestration::TaskEventsUpliftV2 { batch_id, events };
+                    if let Ok(mut v) = serde_json::to_value(uplift)
+                        && let Some(obj) = v.as_object_mut()
+                    {
+                        obj.insert("kind".to_owned(), json!("task_events_uplift_v2"));
+                        if out_up.send(v).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                tokio::select! {
+                    changed = up_alive.changed() => {
+                        if changed.is_err() || !*up_alive.borrow() {
+                            break;
+                        }
+                    }
+                    _ = rt_up.ipc_state.task_event_notify.notified() => {}
+                    _ = retry_tick.tick() => {}
+                }
+            }
+        })
+    };
     let mut tool_tasks = tokio::task::JoinSet::<()>::new();
     let task_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_TASKS));
     let exec_fn = Arc::new(execute_compiled);
@@ -5758,6 +5809,16 @@ where
                 if val.get("kind").and_then(Value::as_str) == Some("heartbeat_ack_v2") {
                     if val["conn_epoch"].as_u64() == Some(conn_epoch) {
                         heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
+                    }
+                } else if val.get("kind").and_then(Value::as_str) == Some("task_events_ack_v2") {
+                    if let Ok(ack) =
+                        serde_json::from_value::<mmmux_proto::orchestration::TaskEventsAckV2>(
+                            val.clone(),
+                        )
+                    {
+                        v2_runtime
+                            .ipc_state
+                            .ack_task_event_ids(&ack.acked_event_ids);
                     }
                 } else if val.get("kind").and_then(Value::as_str) == Some("tool_call_v2") {
                     let req_id = val.get("request_id").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -6673,6 +6734,8 @@ where
     drop(pty_out_tx);
     pty_fwd_task.abort();
     let _ = pty_fwd_task.await;
+    uplift_task.abort();
+    let _ = uplift_task.await;
     drop(out_tx);
     if !writer_task.is_finished() {
         writer_task.abort();
@@ -11895,5 +11958,167 @@ mod tests {
             res = client_fut => res.unwrap(),
             _ = srv => { let _ = stop_tx.send(true); }
         }
+    }
+
+    #[tokio::test]
+    async fn wss_uplift_redacts_canary_secret_and_acks_local_sqlite_ledger() {
+        use ed25519_dalek::SigningKey;
+        use futures_util::{SinkExt, StreamExt};
+        use mmmux_core::event_ledger::SqliteEventLedger;
+        use mmmux_proto::entitlement::{
+            EntitlementKeyring, EntitlementTicket, PlanTier, sign_ticket,
+        };
+        use mmmux_proto::orchestration::{
+            StatusConfidence, TaskChannelKind, TaskEventPayloadMode, TaskExecutionStatus,
+            TaskStatusEvent,
+        };
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let hub_sk = SigningKey::from_bytes(&[0x63; 32]);
+        let dev_sk = SigningKey::from_bytes(&[0x64; 32]);
+        let mut kr = EntitlementKeyring::default();
+        kr.insert("k_uplift", hub_sk.verifying_key()).unwrap();
+
+        let now = unix_now();
+        let ticket = EntitlementTicket {
+            v: 1,
+            kid: "k_uplift".to_owned(),
+            jti: "jti_uplift_client".to_owned(),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: "ten_uplift_client".to_owned(),
+            tier: PlanTier::Pro,
+            capabilities: EntitlementTicket::pro_capabilities(),
+            max_devices: 5,
+            device_rank: 1,
+            iat: now - 10,
+            exp: now + 3600,
+            offline_grace_until: now + 86400,
+        };
+        let env = sign_ticket(&ticket, &hub_sk).unwrap();
+
+        let tmp =
+            std::env::temp_dir().join(format!("mmmux_uplift_test_{}_{}", std::process::id(), now));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("events.db");
+
+        {
+            let mut ledger = SqliteEventLedger::open(&db_path).unwrap();
+            let ev = TaskStatusEvent {
+                event_id: "01944200-0000-7000-8000-000000000777".to_owned(),
+                device_id: "dev_uplift_client".to_owned(),
+                local_seq: 1,
+                cloud_cursor: None,
+                task_id: "tsk_canary_1".to_owned(),
+                parent_session: None,
+                turn_id: None,
+                dispatch_id: None,
+                channel: TaskChannelKind::Hc,
+                target: "p1".to_owned(),
+                prev_status: TaskExecutionStatus::Working,
+                status: TaskExecutionStatus::Done,
+                status_confidence: StatusConfidence::Exact,
+                payload_mode: TaskEventPayloadMode::CompactSummaryRedacted,
+                summary: Some("token=ghp_TestCanarySecret1234567890abcd done".to_owned()),
+                summary_sha256: None,
+                encrypted_payload_b64: None,
+                completed_at_ms: 1_767_000_000_000,
+            };
+            ledger.append_event(&ev).unwrap();
+        }
+
+        let rt_ws = Arc::new(HostV2Runtime::new(
+            crate::pool_slot::CrossDevicePoolSlot::default(),
+            Some("dev_uplift_client".to_owned()),
+        ));
+        rt_ws.ipc_state.set_event_ledger_path(&db_path).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = accept_async(tcp).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            tx.send(Message::Text(
+                json!({ "kind": "auth_challenge_v2", "nonce_b64": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]) })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _hello = rx.next().await.unwrap().unwrap();
+            tx.send(Message::Text(
+                json!({
+                    "kind": "hello_ack_v2",
+                    "protocol_version": PROTOCOL_VERSION_V2,
+                    "device_id": "dev_uplift_client",
+                    "conn_epoch": 1,
+                    "entitlement_envelope": env,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Receive uplifted event batch over /v2/ws.
+            let msg_txt = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let val: Value = serde_json::from_str(&msg_txt).unwrap();
+            assert_eq!(val["kind"], "task_events_uplift_v2");
+            let events = val["events"].as_array().unwrap();
+            assert_eq!(events.len(), 1);
+            let sum = events[0]["summary"].as_str().unwrap();
+            assert!(!sum.contains("ghp_TestCanarySecret1234567890abcd"));
+            assert!(sum.len() <= 280, "summary len={}", sum.len());
+
+            tx.send(Message::Text(
+                json!({
+                    "kind": "task_events_ack_v2",
+                    "batch_id": val["batch_id"],
+                    "acked_event_ids": [events[0]["event_id"]],
+                    "latest_cloud_cursor": 42,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = tx.send(Message::Close(None)).await;
+        });
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let cfg = ManagedCloudV2ClientConfig::new(
+            format!("ws://{addr}/v2/ws"),
+            "dev_uplift_client".to_owned(),
+            "ten_uplift_client".to_owned(),
+            dev_sk,
+            kr,
+            "macos-aarch64".to_owned(),
+        );
+        let rt_check = Arc::clone(&rt_ws);
+        let client_fut =
+            run_managed_cloud_v2_session(
+                &cfg,
+                rt_ws,
+                stop_rx,
+                |_| async move { json!({ "ok": true }) },
+            );
+        tokio::select! {
+            res = client_fut => res.unwrap(),
+            _ = srv => { let _ = stop_tx.send(true); }
+        }
+
+        // Verify local SQLite ledger marked the event acked = 1 (zero remaining unacked).
+        let (_seq, _more, remaining) = rt_check
+            .ipc_state
+            .query_local_task_events(0, false, None, 50);
+        assert!(
+            remaining.is_empty(),
+            "expected 0 unacked events, got {remaining:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

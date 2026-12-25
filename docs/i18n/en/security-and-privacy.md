@@ -27,3 +27,12 @@ The optional Chrome MV3 extension declares only the permissions needed for Side 
 - `nativeMessaging`: bridge local IPC to the workstation `mmmuxd` native messaging host.
 - `debugger`: attach DevTools protocol commands strictly to mmmux-owned pages with a fixed set of commands without reading unrelated navigation history.
 - `sidePanel`: render the mmmux Side Panel Control Center UI.
+
+## 5. Managed Cloud Relay vs. DIY Cloudflare Worker
+
+| Dimension | Managed Cloud Relay (`app.mmmux.com`) | DIY Cloudflare Worker (`edge/cloudflare/`) |
+| --- | --- | --- |
+| **What it sees** | Device IDs, `conn_epoch`, byte/latency counters, plan tier, redacted `<=280`B task transition metadata | Same minimal routing metadata inside your own Cloudflare account |
+| **Never retained** | File bodies, diffs, command arguments, prompts, raw terminal history | File bodies, diffs, command arguments, prompts, raw terminal history |
+| **Write & exec gate** | Read-only free; Personal/Pro ticket required for write/exec | Full write & exec free on Cloudflare Workers Free (single-tenant) |
+| **P2P & hosted push** | Multi-region relay, P2P UDP signaling, hosted SSE/WebSocket push & webhook wake | Single-tenant outbound WSS only; no multi-region managed P2P rendezvous or hosted push |
