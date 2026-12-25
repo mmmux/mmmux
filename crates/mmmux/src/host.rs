@@ -5701,10 +5701,24 @@ where
 
     let mut session_err: Option<String> = None;
     let mut heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
+    let mut entitlement_check_ticker = tokio::time::interval(Duration::from_secs(30));
+    entitlement_check_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    entitlement_check_ticker.tick().await;
 
     // 4. Process live frames (`EntitlementPushV2`, `P2pSignalV2`, and `tool_call_v2`)
     loop {
         tokio::select! {
+            _ = entitlement_check_ticker.tick(), if tool_tasks.is_empty() => {
+                let near_expiry = v2_runtime
+                    .entitlement
+                    .read()
+                    .ok()
+                    .is_some_and(|t| unix_now() >= t.exp.saturating_sub(120));
+                if near_expiry {
+                    session_err = Some("entitlement ticket approaching expiry; reconnecting to refresh".to_owned());
+                    break;
+                }
+            }
             changed = stop_rx.changed() => {
                 if changed.is_err() || *stop_rx.borrow() {
                     break;

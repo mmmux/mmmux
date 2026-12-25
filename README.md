@@ -32,6 +32,8 @@ The same person uses all three in one day: a **Personal Bot** checks status and 
 | **2. Conversational Chat** *(Zero new apps)* | `Grok`, `ChatGPT`, `Gemini`, `Perplexity`, `Notion AI` | Everyday users, writers, students, ops, researchers already paying for chat | Read full local drafts, organize spreadsheets into reports, cross-check files with multiple models — free read-only first, hot-unlock writes when needed |
 | **3. Coding ADE** *(Cross-machine reach)* | `Cursor`, `Antigravity`, `Codex` | Developers & small teams working across multiple machines and parallel branches | Drive VPS tests & deployments from local ADE, inspect server logs while coding locally, keep long jobs alive in `herdr`/`tmux` panes *(complements ADEs — does not replace diff/worktree/editor UX)* |
 
+> **3-Tier Entry Ladder (`Tier 1` Personal Bots · `Tier 2` Conversational Chats · `Tier 3` Coding ADEs), Wake Router (`[mmmux wake]`), and No Wrapper Browser**: Web chats stay in real browser tabs with zero wrapper browser.
+
 > **History Relay & Multi-Chat Parallelism**: `mmmux` implements message-history relay so you can switch chats or run multiple chats in parallel without repeating context (`Needs input` / `Working` / `Done` status grouping keeps parallel work clear). Relay scope follows verified connected entries — we do not overclaim automatic full-history sync across every platform.
 
 ## Architecture Flow (Works With `herdr` / `rex` / `tmux`)

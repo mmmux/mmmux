@@ -48,7 +48,7 @@
 最推荐的生产架构为 **「云端主力 Agent（总控大脑） + `mmmux`（安全中间层、多机编排与 Wake Router） + 本机 Coding Agent/算力（手脚）」**：
 
 1. **Tier 1 — 云端自治 Agent 与 Bot（最推荐主力）**：`Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent` 搭配 Engine 1 OAuth 2.1 MCP + 签名 Webhook Wake + 桌面监工台，实现手机/网页随时统筹多机并行与自动唤醒闭环。
-2. **Tier 2 — 普通回合制 Web Chat**：`ChatGPT`、`Grok`、`Gemini`、`Perplexity`、`Notion AI`、`DeepSeek`、`豆包`（另含 `Mistral Le Chat`、`Manus`、`Microsoft Copilot Studio`、`Slackbot` 核验中） 留在原生标签页，通过 Engine 2 浏览器扩展（默认 `SemiAutoDraft` 半自动草稿 / 严格空闲态 `AutoSendWhenIdle` DOM 回执注入）+ 桌面监工台协同 —— 明确不走套壳浏览器路线。
+2. **Tier 2 — 普通回合制 Web Chat**：`ChatGPT`、`Grok`、`Gemini`、`Perplexity`、`Notion AI`、`DeepSeek`、`Doubao`（豆包）（另含 `Mistral Le Chat`、`Manus`、`Microsoft Copilot Studio`、`Slackbot` 核验中） 留在原生标签页，通过 Engine 2 浏览器扩展（默认 `SemiAutoDraft` 半自动草稿 / 严格空闲态 `AutoSendWhenIdle` DOM 回执注入）+ 桌面监工台协同 —— 明确不走套壳浏览器路线。
 3. **Tier 3 — 本地 IDE / ADE / CLI**：`Cursor`、`Codex`、`Antigravity`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB` 接入 Pro 18-Tool 跨机 P2P / 出站中继平面。
 
 - **最大化 Token 价值**：已有的云端包月订阅专注规划拆单与裁决，本地 Coding Agent 与本地模型负责多线执行与交叉审计；配合紧凑 inbox、`[mmmux wake]` 主动唤醒以及监工台原地点击解阻塞，极大压缩主对话上下文消耗。
