@@ -35,6 +35,7 @@ pub enum Capability {
     P2pMesh,
     AutomationRules,
     Webhooks,
+    FullHostAccess,
 }
 
 /// Cryptographically signed entitlement ticket issued by `mmmux-hub`.

@@ -27,3 +27,19 @@
 - `nativeMessaging`：通过本机 Native Messaging 宿主桥接工作站 `mmmuxd` 本地 IPC。
 - `debugger`：仅对归属 mmmux 的受控页面附加固定集合的 DevTools 命令，不读取无关浏览历史。
 - `sidePanel`：渲染 mmmux 侧边栏控制中心界面。
+
+## 5. 托管云端中继 vs. DIY Cloudflare Worker 安全边界
+
+| 对比维度 | 托管云端中继 (`app.mmmux.com`) | DIY Cloudflare Worker (`edge/cloudflare/`) |
+| --- | --- | --- |
+| **可见元数据** | 设备 ID、`conn_epoch`、流量与延迟计数、订阅档位、脱敏且 `<=280`B 的任务状态跳变摘要 | 仅在你自己的 Cloudflare 账号内留存最小路由元数据 |
+| **永不留存** | 文件正文、代码 Diff、命令参数、提示词明文、原始终端输出 | 文件正文、代码 Diff、命令参数、提示词明文、原始终端输出 |
+| **读写执行门禁** | 只读免费；写文件与沙箱执行需 Personal/Pro 权益票据 | 在 Cloudflare Workers Free 上全量读写执行免费（单租户自控） |
+| **P2P 与托管推送** | 多区域中继、P2P UDP 信令、托管 SSE/WebSocket 推送与 Webhook 唤醒 | 仅单租户出站 WSS；不提供多区域托管 P2P 汇聚与托管推送服务 |
+
+## 6. 默认沙箱模式 vs. 显式知情同意的完全访问模式
+
+- **默认沙箱模式**：开箱即用默认开启。所有文件与命令工具均受授权工作区、`openat(O_DIRECTORY | O_NOFOLLOW)`、`SensitivePathGuard`、`env_clear()`、`/usr/bin/sandbox-exec` 与 Tier 3 逐次审批保护。
+- **显式同意的完全访问模式**：可选无沙箱宿主模式，仅在用户于 Web 控制台明确同意风险披露并输入 `ENABLE FULL ACCESS`（或本地显式传入 `--full-access --i-accept-full-access-risk`）后才解除上述限制：
+  > Attackers may attempt to steal your data or trick the model into taking unintended actions, including destroying data.
+- **即时收回**：拉闸 Kill Switch、执行全部信任撤销或降级至 `free_starter` 时，云端立即清除 `full_host_access` 授权并向全部在线设备热推送降级 `EntitlementPushV2` 票据，毫秒级恢复沙箱保护。

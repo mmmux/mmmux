@@ -584,3 +584,21 @@ pub struct TaskWaitResponse {
     pub timed_out: bool,
     pub events: Vec<TaskStatusEvent>,
 }
+
+/// Maximum `TaskStatusEvent` entries accepted in one `/v2/ws` uplift batch.
+pub const MAX_UPLIFT_EVENTS_PER_BATCH: usize = 50;
+
+/// Workstation-to-relay `/v2/ws` batch uplift frame for unacked `local_task_events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEventsUpliftV2 {
+    pub batch_id: String,
+    pub events: Vec<TaskStatusEvent>,
+}
+
+/// Relay-to-workstation `/v2/ws` acknowledgment frame after durable Hub ingest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEventsAckV2 {
+    pub batch_id: String,
+    pub acked_event_ids: Vec<String>,
+    pub latest_cloud_cursor: u64,
+}
