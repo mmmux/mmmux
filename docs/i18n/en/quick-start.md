@@ -30,5 +30,5 @@ The daemon binds its local IPC socket at `~/.config/mmmux/mmmuxd.sock` (`0600`) 
 ## 3. Next Steps
 
 - Deploy your own free Cloudflare Worker: [Self-Hosting](self-hosting.md)
-- Connect Claude, ChatGPT, Grok, or Cursor: [Clients](clients.md)
+- Connect ChatGPT, Grok, Gemini, Perplexity, Notion AI, or Cursor: [Clients](clients.md)
 - Understand the 3-tier safety guard: [Security & Privacy](security-and-privacy.md)

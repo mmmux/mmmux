@@ -47,9 +47,9 @@ Platform service identifiers use `dev.mmmux.mmmuxd` (macOS LaunchAgent & Keychai
 
 The recommended production architecture pairs **Cloud Primary Agent (Orchestrator Brain) + `mmmux` (Secure Middleware, Multi-Machine Orchestration & Wake Router) + Local Coding Agents / Compute (Hands & Feet)**:
 
-1. **Tier 1 — Autonomous Cloud Agents & Bots (Recommended Primary)**: `Gemini Agent`, `Claude / Claude Duet`, `ChatGPT Dots`, `Grokbot`, and `Muse` connect via Engine 1 OAuth 2.1 MCP + signed Webhook Wake + Desktop Supervisor so users can orchestrate parallel multi-machine builds from mobile or web with an automatic wake loop.
-2. **Tier 2 — Standard Turn-Based Web Chat**: `ChatGPT`, `Claude`, `Gemini`, `DeepSeek`, and `Grok` use the Engine 2 Chrome MV3 Extension (`SemiAutoDraft` default / idle-guarded `AutoSendWhenIdle` DOM receipt injection) + Desktop Supervisor — explicitly avoiding the wrapper-browser route.
-3. **Tier 3 — Local IDEs, ADEs & CLIs**: `Cursor`, `Claude Code`, `Codex`, `Antigravity`, `Trae`, `Qoder`, `Orca`, `T3 Code`, and `BB` connect to the Pro 18-Tool profile across local loopback, tun-less UDP P2P, and outbound WSS relay.
+1. **Tier 1 — Autonomous Cloud Agents & Bots (Recommended Primary)**: `Muse`, `GrokBot`, `ChatGPT Dot`, and `Gemini Agent` connect via Engine 1 OAuth 2.1 MCP + signed Webhook Wake + Desktop Supervisor so users can orchestrate parallel multi-machine builds from mobile or web with an automatic wake loop.
+2. **Tier 2 — Standard Turn-Based Web Chat**: `ChatGPT`, `Grok`, `Gemini`, `Perplexity`, `Notion AI`, `DeepSeek`, and `Doubao` (plus `Mistral Le Chat`, `Manus`, `Microsoft Copilot Studio`, and `Slackbot` in verification) use the Engine 2 Chrome MV3 Extension (`SemiAutoDraft` default / idle-guarded `AutoSendWhenIdle` DOM receipt injection) + Desktop Supervisor — explicitly avoiding the wrapper-browser route.
+3. **Tier 3 — Local IDEs, ADEs & CLIs**: `Cursor`, `Codex`, `Antigravity`, `Trae`, `Qoder`, `Orca`, `T3 Code`, and `BB` connect to the Pro 18-Tool profile across local loopback, tun-less UDP P2P, and outbound WSS relay.
 
 - **Maximizing Token Value**: Your existing cloud monthly subscriptions focus on planning, decomposition, and arbitration, while local coding agents and local models execute in parallel and cross-audit. Compact inbox summaries, `[mmmux wake]` push receipts, and resolving option/approval cards directly in the Desktop Supervisor dramatically reduce primary chat context consumption.
 
