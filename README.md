@@ -58,6 +58,14 @@ The same person uses all three in one day: a **Personal Bot** checks status and 
                                              +---------------------------------+
 ```
 
+## Honest Comparison & Boundaries
+
+| Layer | Multiplexing Axis | Where It Lives | Relationship with `mmmux` |
+|---|---|---|---|
+| `tmux` / `herdr` / `rex` | Terminal sessions, agent panes, background jobs | In-terminal TUI or native terminal app | **Complementary execution substrate** — keeps long jobs and panes alive beneath `mmmux` |
+| IDEs / ADEs (`Cursor`, `Orca`, `T3 Code`, etc.) | Code editing, line-by-line diff review, worktrees | Dedicated desktop coding workbench | **Complementary coding home** — `mmmux` adds cross-machine reach and cross-entry relay without replacing editor UX |
+| **`mmmux`** | **3 entry types (Bot / Chat / ADE) × all your machines** | **The chats, bots, and ADEs you already use** | **Dispatch, approval, message-history relay, seamless chat switching & parallel multi-chat** *(relay scope follows verified connected entries — no overclaiming universal platform history sync)* |
+
 ## Supported Entries & Verification Status
 
 We separate verified support from planned/in-verification entries. Names such as `ChatGPT Dot` and `Gemini Agent` follow official brand planning and announcements; unverified items are never listed as supported.
