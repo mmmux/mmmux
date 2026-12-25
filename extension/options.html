@@ -5,17 +5,27 @@
   <style>
     .i18n-pending body { visibility: hidden; }
     :root {
-      color-scheme: light;
-      --ink:#171717;
-      --muted:#666;
-      --line:#eaeaea;
-      --surface:#fff;
-      --surface-soft:#fafafa;
-      --accent:#006bff;
+      color-scheme: light dark;
+      --ink:#10201b;
+      --muted:#5f716a;
+      --line:#cbd6d1;
+      --surface:#ffffff;
+      --surface-soft:#f4f7f5;
+      --accent:#087f5b;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink:#edf5f1;
+        --muted:#9db4aa;
+        --line:#284239;
+        --surface:#10201b;
+        --surface-soft:#0a1512;
+        --accent:#2fbf8f;
+      }
     }
     * { box-sizing: border-box; }
     body {
-      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font: 14px/1.5 "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
       max-width: 720px;
       margin: 0 auto;
       color: var(--ink);

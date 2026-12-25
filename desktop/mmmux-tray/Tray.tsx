@@ -68,10 +68,34 @@ function connect(startService = false): Promise<void> {
   });
 }
 
+export const porcelainTheme = {
+  light: {
+    surface: "#f4f7f5",
+    panel: "#ffffff",
+    raised: "#eaf1ee",
+    onSurface: "#10201b",
+    primary: "#087f5b",
+    onPrimary: "#ffffff",
+    done: "#16a34a",
+    alert: "#dc2626",
+  },
+  dark: {
+    surface: "#0a1512",
+    panel: "#10201b",
+    raised: "#162a24",
+    onSurface: "#edf5f1",
+    primary: "#2fbf8f",
+    onPrimary: "#0a1512",
+    done: "#3ecf8e",
+    alert: "#ff6b6b",
+  },
+} as const;
+const palette = porcelainTheme.dark;
+
 function Button(props: { label: string; press(): void; primary?: boolean; inactive?: boolean }) {
   return <View role="button" onPress={() => { if (!props.inactive) props.press(); }} class="rounded-xl px-4 py-3 items-center"
-    style={{ minHeight: 48, backgroundColor: props.primary ? "#5b9bff" : "#1a1d24", opacity: props.inactive ? 0.5 : 1 }}>
-    <Text class="text-sm font-semibold" style={{ color: props.primary ? "#0b0c0e" : "#f0f2f5" }}>{props.label}</Text>
+    style={{ minHeight: 48, backgroundColor: props.primary ? palette.primary : palette.raised, opacity: props.inactive ? 0.5 : 1 }}>
+    <Text class="text-sm font-semibold" style={{ color: props.primary ? palette.onPrimary : palette.onSurface }}>{props.label}</Text>
   </View>;
 }
 
@@ -85,12 +109,12 @@ function Setup() {
     void flow.pair(input);
   }
   const problem = () => { const code = flow.failure(); return code ? recovery[code] : null; };
-  return <View class="gap-4 p-4" style={{ backgroundColor: "#14161b", borderRadius: 12 }}>
+  return <View class="gap-4 p-4" style={{ backgroundColor: palette.panel, borderRadius: 12 }}>
     <Text class="text-xs text-muted-foreground">Step {flow.step()} of 3</Text>
     <Text class="text-lg font-semibold text-foreground">{flow.step() === 1 ? "Find your AI and local service" : flow.step() === 2 ? "Choose folders AI can access" : "Connect your AI account"}</Text>
-    {flow.completed() ? <Text class="text-sm font-semibold" style={{ color: "#3ecf8e" }}>First read succeeded</Text> : null}
+    {flow.completed() ? <Text class="text-sm font-semibold" style={{ color: palette.done }}>First read succeeded</Text> : null}
     {flow.step() === 1 && flow.busy() ? <View class="gap-2">
-      <View style={{ backgroundColor: "#1a1d24", height: 16, width: 220, borderRadius: 6 }} />
+      <View style={{ backgroundColor: palette.raised, height: 16, width: 220, borderRadius: 6 }} />
       <Text class="text-sm text-muted-foreground">Checking installed apps and the local service…</Text>
     </View> : null}
     {flow.step() === 1 ? flow.result()?.clients.map(client => <Text class="text-sm text-foreground">{client}</Text>) : null}
@@ -140,7 +164,7 @@ export function TrayApp() {
   });
   effect(() => {
     const reveal = () => { open.set(true); Window.get("mmmux")?.focus(); };
-    Tray.set({ title: badge() ? [{ text: "mmmux " }, { text: "●", color: "#ef5350" }] : [{ text: "mmmux" }],
+    Tray.set({ title: badge() ? [{ text: "mmmux " }, { text: "●", color: palette.alert }] : [{ text: "mmmux" }],
       tooltip: badge() ? "mmmux approvals waiting" : "mmmux", onClick: reveal,
       menu: [{ label: "Open mmmux", onSelect: reveal }, { role: "quit" }],
     });
@@ -148,7 +172,7 @@ export function TrayApp() {
   effect(() => { void Storage.setItem("onboarding-funnel-v2", JSON.stringify(flow.events())).catch(() => {}); });
   const kill = () => store.killSwitchState();
   return <Window id="mmmux" title="mmmux" open={open()} onOpenChange={event => open.set(event.open)} defaultSize={{ width: 480, height: 650 }}>
-    <View class="flex-1 gap-3 p-4" style={{ backgroundColor: "#0b0c0e" }}>
+    <View class="flex-1 gap-3 p-4" style={{ backgroundColor: palette.surface }}>
       <View class="flex-row justify-between items-center">
         <View>
           <Text class="text-lg font-semibold text-foreground">mmmux</Text>

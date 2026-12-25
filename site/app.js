@@ -14,6 +14,27 @@
     return typeof i18n[key] === "string" && i18n[key] ? i18n[key] : fallback;
   }
 
+  const themeBtn = document.querySelector("[data-theme-toggle]");
+  const themeIcon = document.querySelector("[data-theme-icon]");
+  function applySiteTheme(next) {
+    const mode = next === "dark" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", mode);
+    if (themeIcon) themeIcon.textContent = mode === "dark" ? "☀" : "☾";
+    if (themeBtn) themeBtn.setAttribute("aria-label", mode === "dark" ? uiString("themeToLight", "Switch to light theme") : uiString("themeToDark", "Switch to dark theme"));
+  }
+  let initialTheme = "light";
+  try {
+    const saved = localStorage.getItem("mmmux-site-theme");
+    if (saved === "dark" || saved === "light") initialTheme = saved;
+    else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) initialTheme = "dark";
+  } catch { /* storage unavailable */ }
+  applySiteTheme(initialTheme);
+  themeBtn?.addEventListener("click", () => {
+    const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    applySiteTheme(next);
+    try { localStorage.setItem("mmmux-site-theme", next); } catch { /* storage unavailable */ }
+  });
+
   const navToggle = document.querySelector("[data-nav-toggle]");
   const sidebar = document.querySelector("[data-sidebar]");
   const overlay = document.querySelector("[data-nav-overlay]");
