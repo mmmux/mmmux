@@ -31,6 +31,33 @@
 
 ---
 
+## Architecture Flow (Works With `herdr` / `rex` / `tmux`)
+
+`mmmux` does **not** replace your terminal multiplexer (`tmux` / `herdr` / `rex`) or your IDE. They work together as complementary layers:
+
+```text
+  Supported Chat Agents                  Routing & Execution Layers               Your Computers
+  (OAuth MCP + Web Bridge)
+  +-------------------------+           +-----------------------------+          +----------------------+
+  | Muse                    |           |            mmmux            |          | Dev Mac / Linux      |
+  | GrokBot                 | --------> |  Model x Machine Routing    | -------> |   (Dev Workstation)  |
+  | Gemini                  |   chat    |  Read-Only Default          |  scoped  +----------------------+
+  | Claude / ChatGPT / ...  | <-------- |  Write Approval + Kill Sw.  | <------- | Work PC / Laptop     |
+  +-------------------------+  receipt  +--------------+--------------+  status  |   (Office Machine)   |
+   * Direct: Claude, Grok,                             |                         +----------------------+
+     Perplexity, Notion,                               v                         | Cloud Server / VPS   |
+     Gemini Enterprise, Cursor          +-----------------------------+          |   (Long-Running Jobs)|
+   * Bridge: ChatGPT, Gemini            |     herdr / rex / tmux      |          +----------------------+
+     Web, DeepSeek, Doubao              |  Execution Substrate        |
+                                        |  Pane Persistence & State   |
+                                        |  Real Terminal Escape Hatch |
+                                        +-----------------------------+
+```
+
+- **Left (Supported Chat Agents)**: Start from the AI chats you already pay for — bounded to our verified Direct Connect (OAuth MCP) and Browser Extension Bridge list.
+- **Middle (`mmmux` + `herdr / rex / tmux`)**: `mmmux` is the **routing and approval layer** (which chat reaches which machine, read-only by default, explicit approval card on writes/commands, one-click Kill Switch). Underneath, `tmux`, `herdr`, and `rex` remain the **execution substrate** (long-running session persistence, pane state awareness, and full interactive terminal escape hatch).
+- **Right (Your Devices)**: Files and local state stay on your own Dev Mac, Work PC, and VPS — switch machines or chats and continue directly on the real files on disk.
+
 ## Quick Start
 
 Run locally or with your own Cloudflare Worker (free, no credit card):
