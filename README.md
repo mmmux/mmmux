@@ -83,11 +83,21 @@ mmmuxd serve
 - **Remote / multi-machine (self-hosted)**: Deploy [`edge/cloudflare`](edge/cloudflare/README.md) to your own Cloudflare Workers Free account and enroll workstations with outbound WSS (`zero open inbound ports`).
 - **Managed relay (optional)**: You can also connect via an external hosted relay such as [`mmmux.com`](https://mmmux.com).
 
-## Safety by Default
+## Safety & Privacy (End-to-End Encryption & Honest Boundaries)
 
-- **Read-only default**: Access is scoped strictly to folders you select; system and sensitive paths are denied.
-- **Approval card before writes**: File edits and commands pause for your explicit confirmation with machine, path, and action details.
-- **One-click Kill Switch & activity log**: Disconnect all sessions immediately from the menu bar, with a full local audit trail.
+**Plain-language promise:** *Your data is only for you and the AI you authorize — the middle channel carries unreadable ciphertext and stores zero plaintext in the cloud.*
+
+### Implementation Status (Verified Against Code)
+
+- **Zero cloud plaintext retention (`Implemented`)**: Files stay on your own machines; cloud audit, onboarding telemetry, and wake events enforce zero-plaintext validation (rejecting raw paths, file contents, or tokens), and relays do not persist file contents, commands, message history, or tool outputs.
+- **Ed25519 mutual identity + mandatory TLS/WSS + P2P direct first (`Implemented`)**: Peers verify identity with `Ed25519` (`verify_strict`) and ephemeral 32-byte session nonces, prefer direct user-space UDP P2P when reachable, and forbid plaintext `ws://` for non-loopback relays.
+- **Application-layer E2E ciphertext relay (`In Progress — protocol contract landed`)**: Keys stay exclusively between user devices and authorized client entries so cloud relays forward opaque ciphertext without holding decryption keys. Wire contracts (`EncryptedEnvelope` and `noise_pubkey`) are landed; full Noise/AEAD payload encryption across all client-to-device paths is actively being completed and is not claimed as globally active before rollout.
+- **Local guardrails (`Implemented`)**: Read-only by default on selected folders, explicit approval card before writes/commands, one-click menu-bar Kill Switch, and local activity log.
+
+### Honest Boundaries (What Is Still Visible or Outside E2E)
+
+- **Metadata still visible to the middle channel**: Device online status, connection timestamps, traffic volume/timing, routing device IDs, and account/subscription status.
+- **Outside E2E scope**: (1) The AI entry you explicitly authorize sees the content it requests and receives; (2) local activity logs stored on your target device; (3) third-party hosted OAuth MCP gateways (standard cloud MCP over HTTPS requires TLS termination at the gateway to route tool calls — in-memory pass-through with zero plaintext persistence, not cryptographic relay-blind E2E).
 
 ## Docs
 
