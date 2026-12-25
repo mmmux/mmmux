@@ -62,7 +62,7 @@ impl KillSwitch {
             g.epoch = g.epoch.wrapping_add(1);
             (g.engaged, g.epoch)
         };
-        let _ = self.notify.send(res_epoch);
+        self.notify.send_replace(res_epoch);
         (res_engaged, res_epoch)
     }
 
@@ -381,6 +381,8 @@ pub struct PendingApprovalRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_folder: Option<String>,
     pub hold_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_until_unix: Option<u64>,
     pub expires_at_unix: u64,
     pub status: String,
 }
@@ -398,6 +400,7 @@ struct PendingEntry {
     target: String,
     target_folder: Option<String>,
     hold_seconds: u64,
+    hold_until_unix: Option<u64>,
     grant_key: String,
     scope: Option<HostedApprovalScope>,
     waiter: Option<oneshot::Sender<ApprovalDecision>>,
@@ -413,10 +416,31 @@ struct HostedApprovalScope {
 }
 
 #[cfg(unix)]
+#[derive(PartialEq, Eq)]
+enum SessionFolderScope {
+    Hosted {
+        approval: HostedApprovalScope,
+        caller_principal: String,
+        device_id: String,
+    },
+    Setup {
+        kill_switch_epoch: u64,
+    },
+}
+
+#[cfg(unix)]
+impl SessionFolderScope {
+    fn kill_switch_epoch(&self) -> u64 {
+        match self {
+            Self::Hosted { approval, .. } => approval.kill_switch_epoch,
+            Self::Setup { kill_switch_epoch } => *kill_switch_epoch,
+        }
+    }
+}
+
+#[cfg(unix)]
 struct TrustedSessionFolder {
-    scope: HostedApprovalScope,
-    caller_principal: String,
-    device_id: String,
+    scope: SessionFolderScope,
     folder: PathBuf,
     pinned: Arc<PinnedWorkspaceRoot>,
     allow_reads: bool,
@@ -424,9 +448,19 @@ struct TrustedSessionFolder {
 
 /// Tier 3 asynchronous approval coordinator with `20s` hold and 5-minute
 /// single-use canonical-args grant cache.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Tier3AsyncApprovalCoordinator {
     state: Mutex<CoordinatorState>,
+    changes: watch::Sender<u64>,
+}
+
+impl Default for Tier3AsyncApprovalCoordinator {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(CoordinatorState::default()),
+            changes: watch::channel(0).0,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -463,6 +497,15 @@ pub fn compute_canonical_grant_key(
 }
 
 impl Tier3AsyncApprovalCoordinator {
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    pub(crate) fn changed(&self) {
+        self.changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
     /// Resolve a Tier 3 approval request, awaiting up to `hold_timeout` (`20s`).
     pub async fn request_approval(
         &self,
@@ -594,7 +637,14 @@ impl Tier3AsyncApprovalCoordinator {
             target_folder = hosted_target_folder.map(|path| path.to_string_lossy().into_owned());
         }
 
-        let (approval_id, mut rx, expires_in_sec) = {
+        let hold_until_unix = now_unix.saturating_add(hold_timeout.as_secs());
+        let ticket_start = if scope.is_some() {
+            hold_until_unix
+        } else {
+            now_unix
+        };
+        let expires_at_unix = ticket_start.saturating_add(SINGLE_USE_GRANT_TTL_SEC);
+        let (approval_id, mut rx) = {
             let mut guard = self.state.lock().map_err(|_| "poisoned lock".to_owned())?;
             guard
                 .pending
@@ -606,6 +656,7 @@ impl Tier3AsyncApprovalCoordinator {
                 && now_unix <= grant.expires_at_unix
             {
                 guard.pending.retain(|_, e| e.grant_key != grant_key);
+                self.changed();
                 return Ok(GuardOutcome::AllowedViaSingleUseGrant);
             }
 
@@ -621,17 +672,22 @@ impl Tier3AsyncApprovalCoordinator {
                     target,
                     target_folder,
                     hold_seconds: hold_timeout.as_secs(),
+                    hold_until_unix: Some(hold_until_unix),
                     grant_key,
                     scope,
                     waiter: Some(tx),
                     decision: None,
-                    expires_at_unix: now_unix + SINGLE_USE_GRANT_TTL_SEC,
+                    expires_at_unix,
                 },
             );
-            (approval_id, rx, SINGLE_USE_GRANT_TTL_SEC)
+            (approval_id, rx)
         };
 
-        on_registered(approval_id.clone(), expires_in_sec);
+        on_registered(
+            approval_id.clone(),
+            expires_at_unix.saturating_sub(now_unix),
+        );
+        self.changed();
 
         let sleep = tokio::time::sleep(hold_timeout);
         tokio::pin!(sleep);
@@ -656,6 +712,7 @@ impl Tier3AsyncApprovalCoordinator {
                 let mut guard = self.state.lock().map_err(|_| "poisoned lock".to_owned())?;
                 if let Some(entry) = guard.pending.get_mut(&approval_id) {
                     entry.waiter = None;
+                    self.changed();
                     let expires_in_sec = entry.expires_at_unix
                         .saturating_sub(now_unix.saturating_add(hold_timeout.as_secs()));
                     Ok(GuardOutcome::ApprovalPending { approval_id, expires_in_sec })
@@ -764,6 +821,7 @@ impl Tier3AsyncApprovalCoordinator {
                 },
             );
         }
+        self.changed();
         Ok(())
     }
 
@@ -790,12 +848,14 @@ impl Tier3AsyncApprovalCoordinator {
                 let grant_key = entry.grant_key.clone();
                 guard.single_use_grants.remove(&grant_key);
                 guard.pending.remove(approval_id);
+                self.changed();
                 Ok(GuardOutcome::ApprovedInTurn {
                     approval_id: approval_id.to_owned(),
                 })
             }
             Some(ApprovalDecision::Deny) => {
                 guard.pending.remove(approval_id);
+                self.changed();
                 Ok(GuardOutcome::DeniedByUser)
             }
             None => Ok(GuardOutcome::ApprovalPending {
@@ -836,6 +896,7 @@ impl Tier3AsyncApprovalCoordinator {
         for key in keys {
             state.single_use_grants.remove(&key);
         }
+        self.changed();
     }
 
     /// List all active, undecided pending approvals sorted by `approval_id`.
@@ -870,6 +931,7 @@ impl Tier3AsyncApprovalCoordinator {
                 target: entry.target.clone(),
                 target_folder: entry.target_folder.clone(),
                 hold_seconds: entry.hold_seconds,
+                hold_until_unix: entry.hold_until_unix.filter(|_| entry.waiter.is_some()),
                 expires_at_unix: entry.expires_at_unix,
                 status: "pending".to_owned(),
             })
@@ -903,6 +965,7 @@ impl Tier3AsyncApprovalCoordinator {
                 target: target.to_owned(),
                 target_folder: None,
                 hold_seconds,
+                hold_until_unix: None,
                 grant_key,
                 scope: None,
                 waiter: None,
@@ -910,6 +973,7 @@ impl Tier3AsyncApprovalCoordinator {
                 expires_at_unix: now_unix + SINGLE_USE_GRANT_TTL_SEC,
             },
         );
+        self.changed();
         Ok(approval_id)
     }
 }
@@ -1377,6 +1441,11 @@ impl LocalGuardPipeline {
         }
         #[cfg(unix)]
         if let Some((scope, caller_principal, device_id)) = hosted {
+            let scope = SessionFolderScope::Hosted {
+                approval: scope,
+                caller_principal,
+                device_id,
+            };
             let folder = match decision {
                 ApprovalDecision::TrustFolderSession => {
                     Some(self.tier3.validate_and_resolve_pending_trust_folder(
@@ -1425,8 +1494,6 @@ impl LocalGuardPipeline {
                 }
                 if folders.iter().any(|entry| {
                     entry.scope == scope
-                        && entry.caller_principal == caller_principal
-                        && entry.device_id == device_id
                         && entry.folder == folder
                         && Arc::ptr_eq(&entry.pinned, &pinned)
                         && (entry.allow_reads || !allow_reads)
@@ -1435,8 +1502,6 @@ impl LocalGuardPipeline {
                 }
                 folders.push(TrustedSessionFolder {
                     scope,
-                    caller_principal,
-                    device_id,
                     folder: folder.clone(),
                     pinned,
                     allow_reads,
@@ -1472,33 +1537,156 @@ impl LocalGuardPipeline {
     pub fn clear_hosted_approvals(&self, tenant_id: &str, session_epoch: u64) {
         self.tier3.clear_hosted_session(tenant_id, session_epoch);
         #[cfg(unix)]
-        if let Ok(mut folders) = self.trusted_session_folders.lock()
-            && let Ok(mut roots) = self.pinned_workspaces.write()
-            && let Ok(workspaces) = self.authorized_workspaces.lock()
-        {
-            let mut removed = Vec::new();
-            folders.retain(|folder| {
-                let closed = folder.scope.tenant_id == tenant_id
-                    && folder.scope.session_epoch == session_epoch;
-                if closed {
-                    removed.push(Arc::clone(&folder.pinned));
-                }
-                !closed
-            });
-            for pinned in removed {
-                let path = &pinned.canonical_path;
-                if !workspaces.contains(path)
-                    && !folders
-                        .iter()
-                        .any(|folder| Arc::ptr_eq(&folder.pinned, &pinned))
-                    && roots
-                        .get(path)
-                        .is_some_and(|root| Arc::ptr_eq(root, &pinned))
-                {
-                    roots.remove(path);
-                }
+        let _ = self.remove_session_folders(|folder| matches!(&folder.scope,
+            SessionFolderScope::Hosted { approval, .. }
+                if approval.tenant_id == tenant_id && approval.session_epoch == session_epoch
+        ), false);
+    }
+
+    /// Owner-only setup approval for read access until session trust is reset.
+    #[cfg(unix)]
+    pub(crate) fn trust_setup_folder(&self, path: &Path) -> Result<PathBuf, String> {
+        let pinned = Arc::new(pin_workspace_root_from_slash(path)?);
+        let folder = pinned.canonical_path.clone();
+        let mut folders = self
+            .trusted_session_folders
+            .lock()
+            .map_err(|_| "session folders unavailable")?;
+        let mut roots = self
+            .pinned_workspaces
+            .write()
+            .map_err(|_| "pinned workspaces unavailable")?;
+        let (engaged, kill_switch_epoch) = self.kill_switch.snapshot();
+        if engaged {
+            return Err("AI access is paused".into());
+        }
+        let activity = self
+            .root_activity
+            .lock()
+            .map_err(|_| "workspace activity unavailable")?;
+        if activity.get(&folder).is_some_and(|entry| entry.revoking) {
+            return Err("workspace is currently being revoked".into());
+        }
+        let pinned = Arc::clone(roots.entry(folder.clone()).or_insert(pinned));
+        let scope = SessionFolderScope::Setup { kill_switch_epoch };
+        folders.retain(|entry| {
+            !matches!(&entry.scope, SessionFolderScope::Setup { .. }) || entry.folder != folder
+        });
+        folders.push(TrustedSessionFolder {
+            scope,
+            folder: folder.clone(),
+            pinned,
+            allow_reads: true,
+        });
+        self.tier3.changed();
+        Ok(folder)
+    }
+
+    #[cfg(unix)]
+    fn remove_session_folders(
+        &self,
+        remove: impl Fn(&TrustedSessionFolder) -> bool,
+        revoke_grants: bool,
+    ) -> Result<(), String> {
+        let mut folders = self
+            .trusted_session_folders
+            .lock()
+            .map_err(|_| "session folders unavailable")?;
+        let mut roots = self
+            .pinned_workspaces
+            .write()
+            .map_err(|_| "pinned workspaces unavailable")?;
+        if revoke_grants {
+            self.revoke_trust_grants()?;
+        }
+        let workspaces = self
+            .authorized_workspaces
+            .lock()
+            .map_err(|_| "workspaces unavailable")?;
+        let mut removed = Vec::new();
+        folders.retain(|folder| {
+            let closed = remove(folder);
+            if closed {
+                removed.push(Arc::clone(&folder.pinned));
+            }
+            !closed
+        });
+        for pinned in removed {
+            let path = &pinned.canonical_path;
+            if !workspaces.contains(path)
+                && !folders
+                    .iter()
+                    .any(|folder| Arc::ptr_eq(&folder.pinned, &pinned))
+                && roots
+                    .get(path)
+                    .is_some_and(|root| Arc::ptr_eq(root, &pinned))
+            {
+                roots.remove(path);
             }
         }
+        self.tier3.changed();
+        Ok(())
+    }
+
+    pub fn trusted_folders(&self) -> Result<Vec<PathBuf>, String> {
+        #[cfg(unix)]
+        {
+            let (engaged, epoch) = self.kill_switch.snapshot();
+            let folders = self
+                .trusted_session_folders
+                .lock()
+                .map_err(|_| "session folders unavailable")?;
+            let roots = self
+                .pinned_workspaces
+                .read()
+                .map_err(|_| "pinned workspaces unavailable")?;
+            let mut result: Vec<_> = folders
+                .iter()
+                .filter(|entry| {
+                    !engaged
+                        && entry.allow_reads
+                        && entry.scope.kill_switch_epoch() == epoch
+                        && roots
+                            .get(&entry.pinned.canonical_path)
+                            .is_some_and(|pin| Arc::ptr_eq(pin, &entry.pinned))
+                })
+                .map(|entry| entry.folder.clone())
+                .collect();
+            result.sort();
+            result.dedup();
+            Ok(result)
+        }
+        #[cfg(not(unix))]
+        Ok(Vec::new())
+    }
+
+    pub fn revoke_all_trust(&self) -> Result<(), String> {
+        #[cfg(unix)]
+        return self.remove_session_folders(|entry| entry.allow_reads, true);
+        #[cfg(not(unix))]
+        self.revoke_trust_grants()
+    }
+
+    fn revoke_trust_grants(&self) -> Result<(), String> {
+        let mut state = self
+            .tier3
+            .state
+            .lock()
+            .map_err(|_| "approval state unavailable")?;
+        let mut revoked = Vec::new();
+        state.pending.retain(|_, entry| {
+            if entry.decision == Some(ApprovalDecision::TrustFolderSession) && entry.scope.is_some()
+            {
+                revoked.push(entry.grant_key.clone());
+                return false;
+            }
+            true
+        });
+        for key in revoked {
+            state.single_use_grants.remove(&key);
+        }
+        self.tier3.changed();
+        Ok(())
     }
 
     pub fn list_pending_approvals(
@@ -1782,7 +1970,7 @@ impl LocalGuardPipeline {
         };
         #[cfg(unix)]
         let all_inside_workspace = all_inside_workspace
-            || scope.as_ref().is_some_and(|scope| {
+            || (|| {
                 if canonical_paths.is_empty()
                     || !matches!(
                         tool_name,
@@ -1808,16 +1996,27 @@ impl LocalGuardPipeline {
                     SensitivePathGuard::is_inside_authorized_roots(path, &roots)
                         || folders.iter().any(|folder| {
                             folder.allow_reads
-                                && folder.scope == *scope
-                                && folder.caller_principal == caller_principal
-                                && folder.device_id == device_id
+                                && match &folder.scope {
+                                    SessionFolderScope::Setup {
+                                        kill_switch_epoch: epoch,
+                                    } => *epoch == kill_switch_epoch && scope.is_some(),
+                                    SessionFolderScope::Hosted {
+                                        approval,
+                                        caller_principal: caller,
+                                        device_id: device,
+                                    } => {
+                                        scope.as_ref() == Some(approval)
+                                            && caller == caller_principal
+                                            && device == device_id
+                                    }
+                                }
                                 && path.starts_with(&folder.folder)
                                 && pins
                                     .get(&folder.pinned.canonical_path)
                                     .is_some_and(|pin| Arc::ptr_eq(pin, &folder.pinned))
                         })
                 })
-            });
+            })();
 
         let is_shell_exec_tool = matches!(
             tool_name,

@@ -4,6 +4,27 @@
   "version": "2.0.0",
   "build": 1,
   "capabilities": {
-    "host": ["mmmux_ipc_send_line"]
-  }
+    "host": [
+      "mmmux_ipc_send_line"
+    ],
+    "application": true,
+    "notifications": true,
+    "openUrl": {
+      "schemes": [
+        "https"
+      ]
+    },
+    "process": {
+      "execute": [
+        "asset:/@app/mmmux-bridge"
+      ],
+      "env": [
+        "MMMUX_TRAY_SOCKET_DIR"
+      ]
+    }
+  },
+  "entry": "Tray.tsx",
+  "schemes": [
+    "mmmux"
+  ]
 }

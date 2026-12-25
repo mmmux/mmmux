@@ -11,3 +11,10 @@ pub mod ipc;
 pub mod p2p_mesh;
 pub mod pty_attach_host;
 pub mod secret_redactor;
+
+/// The RFC 7636 S256 challenge for a native OAuth client's random verifier.
+pub fn oauth_pkce_s256(verifier: &str) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest as _, Sha256};
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}

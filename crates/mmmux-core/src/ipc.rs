@@ -467,7 +467,33 @@ impl DaemonIpcState {
             "computers.list" => self.handle_computers_list(id),
             "workspaces.add" => self.handle_workspaces_add(id, req.params),
             "workspaces.revoke" => self.handle_workspaces_revoke(id, req.params),
+            #[cfg(unix)]
+            "tray.trust_folder"
+                if peer_ctx.caller_principal
+                    == IpcPeerContext::local_in_process().caller_principal =>
+            {
+                let Some(path) = req.params["path"].as_str() else {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::new(ERR_INVALID_PARAMS, "expected { path: string }"),
+                    );
+                };
+                match self.guard.trust_setup_folder(Path::new(path)) {
+                    Ok(folder) => JsonRpcResponse::ok(id, json!({ "folder": folder })),
+                    Err(err) => {
+                        JsonRpcResponse::err(id, JsonRpcError::new(ERR_INVALID_PARAMS, err))
+                    }
+                }
+            }
             "guard.list_pending" => self.handle_guard_list_pending(id, req.params),
+            "guard.list_trusted" => match self.guard.trusted_folders() {
+                Ok(folders) => JsonRpcResponse::ok(id, json!({ "folders": folders })),
+                Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
+            },
+            "guard.revoke_all_trust" => match self.guard.revoke_all_trust() {
+                Ok(()) => JsonRpcResponse::ok(id, json!({ "folders": [] })),
+                Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
+            },
             "guard.submit_decision" => self.handle_guard_submit_decision(id, req.params),
             "guard.set_kill_switch" => self.handle_guard_set_kill_switch(id, req.params),
             "entitlement.status" => self.handle_entitlement_status(id),
@@ -553,6 +579,7 @@ impl DaemonIpcState {
                 return JsonRpcResponse::err(id, JsonRpcError::new(ERR_INVALID_PARAMS, reason));
             }
         };
+        self.guard.tier3.changed();
         let Ok(workspaces) = self.guard.authorized_workspaces.lock() else {
             return JsonRpcResponse::err(
                 id,
@@ -668,6 +695,7 @@ impl DaemonIpcState {
             decision: ApprovalDecision,
             now_unix: Option<u64>,
             trust_folder_path: Option<String>,
+            daemon_instance_id: Option<String>,
         }
         let Ok(parsed) = serde_json::from_value::<Params>(params) else {
             return JsonRpcResponse::err(
@@ -678,6 +706,19 @@ impl DaemonIpcState {
                 ),
             );
         };
+        if parsed
+            .daemon_instance_id
+            .as_deref()
+            .is_some_and(|instance| instance != self.daemon_instance_id)
+        {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "approval belongs to a previous daemon instance",
+                ),
+            );
+        }
         let now_unix = parsed.now_unix.unwrap_or_else(current_unix_secs);
         let trusted_folder = match self.guard.submit_decision_with_trust_folder(
             &parsed.approval_id,
@@ -1597,6 +1638,17 @@ where
         }
         is_first_line = false;
 
+        if !enforce_no_origin
+            && let Ok(request) = serde_json::from_str::<Value>(trimmed)
+            && request["jsonrpc"] == "2.0"
+            && request["method"] == "tray.subscribe"
+            && !has_case_insensitive_origin_key(&request)
+        {
+            read_res =
+                stream_tray_snapshots(&state, &mut reader, &write_tx, request["id"].clone()).await;
+            break;
+        }
+
         let is_pty_attach_kind = serde_json::from_str::<Value>(trimmed)
             .ok()
             .and_then(|v| {
@@ -1667,6 +1719,80 @@ where
     let _ = pty_fwd_task.await;
     let _ = writer_task.await;
     read_res
+}
+
+/// A dedicated authenticated socket streams changes. EOF cancels the subscription.
+async fn stream_tray_snapshots<R: AsyncBufReadExt + Unpin>(
+    state: &DaemonIpcState,
+    reader: &mut R,
+    writer: &mpsc::Sender<Vec<u8>>,
+    id: Value,
+) -> Result<(), String> {
+    let mut approvals = state.guard.tier3.subscribe();
+    let mut kill_switch = state.guard.kill_switch.subscribe();
+    loop {
+        let tasks_changed = state.task_event_notify.notified();
+        tokio::pin!(tasks_changed);
+        tasks_changed.as_mut().enable();
+        let now = current_unix_secs();
+        let pending = state.guard.list_pending_approvals(now)?;
+        let expiry = pending.iter().map(|p| p.expires_at_unix).min();
+        let folders = state.guard.trusted_folders()?;
+        let authorized = state
+            .guard
+            .authorized_workspaces
+            .lock()
+            .map_err(|_| "workspaces unavailable")?
+            .clone();
+        let tasks = if let Some(ledger) = state
+            .event_ledger
+            .lock()
+            .map_err(|_| "task history unavailable")?
+            .as_ref()
+        {
+            let latest = ledger.max_local_seq()?;
+            ledger.query_since(latest.saturating_sub(32), 32)?
+        } else {
+            let queue = state
+                .task_events
+                .read()
+                .map_err(|_| "task history unavailable")?;
+            queue
+                .iter()
+                .skip(queue.len().saturating_sub(32))
+                .cloned()
+                .collect()
+        };
+        let snapshot = JsonRpcResponse::ok(
+            id.clone(),
+            json!({
+                "status": state.handle_daemon_status(Value::Null).result,
+                "pending": pending,
+                "trusted_folders": folders,
+                "authorized_folders": authorized,
+                "tasks": tasks,
+            }),
+        );
+        let mut line = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        if line.len() > MAX_IPC_LINE_BYTES {
+            return Err("tray snapshot exceeds IPC frame budget".to_owned());
+        }
+        if writer.send(line).await.is_err() {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = reader.fill_buf() => return Ok(()),
+            _ = approvals.changed() => {},
+            _ = kill_switch.changed() => {},
+            _ = &mut tasks_changed => {},
+            _ = async {
+                if let Some(expiry) = expiry {
+                    tokio::time::sleep(std::time::Duration::from_secs(expiry.saturating_sub(now) + 1)).await;
+                }
+            }, if expiry.is_some() => {},
+        }
+    }
 }
 
 /// Async NDJSON JSON-RPC 2.0 client over Unix domain socket or loopback TCP.

@@ -67,6 +67,20 @@ motion:
   reveal:
     duration: 320ms
     timingFunction: cubic-bezier(0.2, 0.7, 0.2, 1)
+  approval-enter:
+    duration: 220ms
+    timingFunction: cubic-bezier(0.2, 0.9, 0.3, 1.04)
+    feel: snappy
+    bouncy: false
+  queue-shift:
+    duration: 200ms
+    timingFunction: cubic-bezier(0.2, 0.8, 0.2, 1)
+    layoutExplicit: true
+  status-color:
+    duration: 180ms
+    timingFunction: cubic-bezier(0.2, 0.7, 0.2, 1)
+    colorSpace: oklab
+    paintOnly: true
 components:
   button-primary:
     backgroundColor: "{colors.primary}"
@@ -138,6 +152,12 @@ status pills. Status pills always pair color with a text label.
 Motion explains state change, it does not decorate: 120ms hover, 320ms reveal,
 view transitions between onboarding steps. Respect prefers-reduced-motion.
 No scroll-jacking, no parallax on pricing or onboarding.
+
+Approval cards enter with a quick, slight settle. Use queue-shift only
+when queue membership changes. Interpolate status color in Oklab and keep
+it on the paint track. Countdown text follows the daemon deadline in whole
+seconds. Respect Reduce Motion. Approval buttons submit immediately and never
+wait for an animation or its completion callback.
 
 ## Voice & Content Strategy
 

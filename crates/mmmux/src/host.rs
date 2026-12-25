@@ -2686,6 +2686,12 @@ impl HostV2Runtime {
                     "dispatch_agent" | "mmmux_prompt" => "Dispatch an agent",
                     _ => "Use a workstation tool",
                 };
+                let device_name = crate::cloud_client::hostname();
+                let guard_deeplink = format!("mmmux://guard?approval_id={approval_id}");
+                let guard_panel_hint =
+                    format!("Open Guard on {device_id} ({device_name}) to review this request.");
+                let resume_hint =
+                    format!("Retry with the same arguments and approval_id {approval_id}.");
                 (
                     Some(json!({
                         "jsonrpc": "2.0",
@@ -2694,17 +2700,21 @@ impl HostV2Runtime {
                             "isError": true,
                             "content": [{
                                 "type": "text",
-                                "text": format!("approval_pending: {approval_id} (expires in {expires_in_sec}s)\nOpen Guard on {device_id} to approve this request. Then retry with the same arguments and approval_id {approval_id}.")
+                                "text": format!("approval_pending: {approval_id} (expires in {expires_in_sec}s)\n{guard_panel_hint}\n{resume_hint}")
                             }],
                             "structuredContent": {
                                 "ok": false,
                                 "code": "approval_pending",
                                 "device_id": device_id,
+                                "device_name": device_name,
                                 "approval_id": approval_id,
                                 "expires_in_sec": expires_in_sec,
                                 "expires_in_seconds": expires_in_sec,
-                            "hold_window_seconds": hold_timeout.as_secs(),
-                            "ticket_ttl_seconds": mmmux_core::guard::SINGLE_USE_GRANT_TTL_SEC,
+                                "hold_window_seconds": hold_timeout.as_secs(),
+                                "ticket_ttl_seconds": mmmux_core::guard::SINGLE_USE_GRANT_TTL_SEC,
+                                "guard_deeplink": guard_deeplink,
+                                "guard_panel_hint": guard_panel_hint,
+                                "resume_hint": resume_hint,
                                 "target_folder": target_folder,
                                 "operation_summary": operation_summary,
                             }

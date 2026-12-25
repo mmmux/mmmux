@@ -425,16 +425,20 @@ test("user refuses replacing unrelated .app directory, cleans up staging on post
   }
 });
 
-test("user packages real compiled mmmux binary into mmmux.app and verifies multi-call --version | Given MMMUX_REAL_BIN | When packaging with --adhoc-sign | Then plutil, codesign, and all 5 entrypoints execute cleanly", { skip: !process.env.MMMUX_REAL_BIN }, () => {
+test("user invokes the three packaged mmmux binaries | Given the compiled mmmux release binary | When packaging the bundle and running each entry with --version | Then each reports the brand version and macOS verifies the signature", { skip: !process.env.MMMUX_REAL_BIN }, () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mmmux-app-real-"));
   try {
     const outDir = path.join(tmpRoot, "out");
+    const brand = fs.readFileSync(path.join(REPO_ROOT, "brand.toml"), "utf8");
+    const version = brand.match(/^version = "([^"]+)"$/m)[1];
     const args = [
       PACKAGER,
       "--binary",
       process.env.MMMUX_REAL_BIN,
       "--out-dir",
       outDir,
+      "--version",
+      version,
       "--json",
     ];
     if (process.platform === "darwin") {
@@ -442,13 +446,17 @@ test("user packages real compiled mmmux binary into mmmux.app and verifies multi
     }
     const summary = JSON.parse(execFileSync(process.execPath, args, { encoding: "utf8" }));
     assert.equal(summary.ok, true);
-    const macosDir = path.join(outDir, "mmmux.app", "Contents", "MacOS");
-    for (const cmd of ["mm", "mmmux", "mmmuxd", "mmmux"]) {
-      const out = execFileSync(path.join(macosDir, cmd), ["--version"], { encoding: "utf8" });
-      assert.match(out, /contract epoch \d+/);
+    assert.equal(summary.fullVersion, version);
+    assert.deepEqual(summary.symlinks, ["mm", "mmmuxd"]);
+    if (process.platform === "darwin") {
+      assert.equal(summary.plutilOk, true);
+      assert.equal(summary.codesignVerified, true);
     }
-    const hmOut = execFileSync(path.join(macosDir, "hm"), ["--version"], { encoding: "utf8" });
-    assert.match(hmOut, /^hm\s+/);
+    const macosDir = path.join(outDir, "mmmux.app", "Contents", "MacOS");
+    for (const cmd of ["mm", "mmmux", "mmmuxd"]) {
+      const out = execFileSync(path.join(macosDir, cmd), ["--version"], { encoding: "utf8" });
+      assert.equal(out.trim(), "mmmux " + version);
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

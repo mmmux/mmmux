@@ -227,6 +227,7 @@ function parseArgs(argv) {
     version: null,
     build: null,
     adhocSign: false,
+    withTray: false,
     repoRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
     json: false,
   };
@@ -251,13 +252,16 @@ function parseArgs(argv) {
       case "--adhoc-sign":
         opts.adhocSign = true;
         break;
+      case "--with-tray":
+        opts.withTray = true;
+        break;
       case "--json":
         opts.json = true;
         break;
       case "-h":
       case "--help":
         console.log(
-          "Usage: package-mmmux-macos-app.mjs --binary <path> --out-dir <dir> [--version <ver>] [--build <num>] [--adhoc-sign] [--repo-root <dir>] [--json]",
+          "Usage: package-mmmux-macos-app.mjs --binary <path> --out-dir <dir> [--version <ver>] [--build <num>] [--adhoc-sign] [--with-tray] [--repo-root <dir>] [--json]",
         );
         process.exit(0);
       default:
@@ -338,7 +342,8 @@ function assertOwnedExistingBundle(finalAppDir, { bundleId, cliAlias }) {
   const plistText = fs.readFileSync(plistPath, "utf8");
   const idMatch = plistText.match(/<key>CFBundleIdentifier<\/key>\s*<string>([^<]*)<\/string>/);
   const execMatch = plistText.match(/<key>CFBundleExecutable<\/key>\s*<string>([^<]*)<\/string>/);
-  if (!idMatch || idMatch[1] !== bundleId || !execMatch || execMatch[1] !== cliAlias) {
+  const trayExecutable = "mmmux-tray";
+  if (!idMatch || idMatch[1] !== bundleId || !execMatch || ![cliAlias, trayExecutable].includes(execMatch[1])) {
     throw new Error(
       `refusing to replace foreign bundle at ${finalAppDir}: expected CFBundleIdentifier=${bundleId}, CFBundleExecutable=${cliAlias}`,
     );
@@ -355,7 +360,8 @@ function assertOwnedExistingBundle(finalAppDir, { bundleId, cliAlias }) {
     }
     const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
     const metaBundleId = meta?.bundleId ?? meta?.bundle_id;
-    if (metaBundleId === bundleId && meta?.entrypoint === cliAlias) {
+    if (metaBundleId === bundleId && meta?.entrypoint === cliAlias
+      && (execMatch[1] === cliAlias || meta?.tray_entrypoint === trayExecutable)) {
       metaVerified = true;
       break;
     }
@@ -370,6 +376,29 @@ function assertOwnedExistingBundle(finalAppDir, { bundleId, cliAlias }) {
     throw new Error(`refusing to replace bundle missing managed entrypoint Contents/MacOS/${cliAlias}: ${finalAppDir}`);
   }
   return { dev: st.dev, ino: st.ino };
+}
+
+function stageNativeTray({ repoRoot, stageRoot, macosDir, resourcesDir, bundleId, version, build, binarySrc }) {
+  if (process.platform !== "darwin") throw new Error("--with-tray requires a macOS native build host");
+  const output = path.join(stageRoot, "native-tray");
+  const source = path.join(repoRoot, "desktop", "mmmux-tray");
+  const name = "mmmux Native Tray";
+  execFileSync("nsh", ["package", source, "--target", "macos", "--out", output, "--name", name,
+    "--id", bundleId, "--app-version", version, "--build", build], { cwd: source, stdio: "pipe" });
+  const nativeContents = path.join(output, name + ".app", "Contents");
+  const runner = execFileSync("/usr/bin/plutil", ["-extract", "CFBundleExecutable", "raw", "-o", "-", path.join(nativeContents, "Info.plist")], { encoding: "utf8" }).trim();
+  if (!runner || runner !== path.basename(runner)) throw new Error("invalid native tray executable name");
+  const executable = "mmmux-tray";
+  fs.copyFileSync(path.join(nativeContents, "MacOS", runner), path.join(macosDir, executable));
+  fs.chmodSync(path.join(macosDir, executable), 0o755);
+  const runtimeResources = path.join(resourcesDir, "nsh");
+  fs.cpSync(path.join(nativeContents, "Resources", "nsh"), runtimeResources, { recursive: true });
+  const bridge = path.join(runtimeResources, "assets", "@app", "mmmux-bridge");
+  fs.mkdirSync(path.dirname(bridge), { recursive: true });
+  fs.copyFileSync(binarySrc, bridge);
+  fs.chmodSync(bridge, 0o755);
+  execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", bridge], { stdio: "pipe" });
+  return executable;
 }
 
 function pathExistsLstat(p) {
@@ -607,6 +636,8 @@ export function runPackage(argv, hooks = {}) {
       "utf8",
     );
 
+    const trayEntrypoint = opts.withTray ? stageNativeTray({ repoRoot: opts.repoRoot, stageRoot, macosDir,
+      resourcesDir, bundleId, version: versionInfo.shortVersion, build, binarySrc }) : null;
     const bundleMetadata = {
       managedBy: "mmmux-macos-app-packager",
       bundleId,
@@ -618,6 +649,7 @@ export function runPackage(argv, hooks = {}) {
       fullVersion: versionInfo.fullVersion,
       build,
       entrypoint: cliAlias,
+      ...(trayEntrypoint ? { tray_entrypoint: trayEntrypoint } : {}),
       binarySha256,
       symlinks: symlinkNames,
     };
@@ -627,7 +659,7 @@ export function runPackage(argv, hooks = {}) {
 
     const plistXml = buildInfoPlistXml({
       bundleId,
-      executable: cliAlias,
+      executable: trayEntrypoint ?? cliAlias,
       bundleName: displayName,
       displayName: taglineTitle,
       shortVersion: versionInfo.shortVersion,
@@ -637,10 +669,14 @@ export function runPackage(argv, hooks = {}) {
     fs.writeFileSync(pkgInfoPath, "APPL????", "ascii");
 
     if (process.platform === "darwin") {
+      if (trayEntrypoint) {
+        execFileSync("/usr/bin/plutil", ["-insert", "CFBundleURLTypes", "-json",
+          JSON.stringify([{ CFBundleURLName: bundleId, CFBundleURLSchemes: [slug] }]), plistPath], { stdio: "pipe" });
+      }
       execFileSync("/usr/bin/plutil", ["-lint", plistPath], { stdio: "pipe" });
       plutilOk = true;
 
-      if (opts.adhocSign) {
+      if (opts.adhocSign || trayEntrypoint) {
         execFileSync(
           "/usr/bin/codesign",
           ["--force", "--deep", "--sign", "-", "--identifier", bundleId, stagedAppDir],
@@ -758,6 +794,7 @@ export function runPackage(argv, hooks = {}) {
     version: versionInfo.fullVersion,
     build,
     executable: path.join(finalAppDir, "Contents", "MacOS", cliAlias),
+    ...(opts.withTray ? { trayExecutable: path.join(finalAppDir, "Contents", "MacOS", "mmmux-tray") } : {}),
     symlinks: symlinkNames,
     plutilOk,
     codesignVerified,

@@ -312,7 +312,7 @@ async fn guard_pipeline_symlink_escape_tier2_rules_and_tier3_20s_async_hold() {
             approval_id,
             expires_in_sec,
         } => {
-            assert_eq!(expires_in_sec, 280);
+            assert_eq!(expires_in_sec, 300);
             approval_id
         }
         other => panic!("expected ApprovalPending, got {other:?}"),
@@ -3555,4 +3555,104 @@ fn sqlite_event_ledger_enables_incremental_auto_vacuum_and_daily_maintenance() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tray_subscription_shows_reversible_setup_trust_without_idle_frames() {
+    use mmmux_core::ipc::{DaemonIpcState, IpcClient, IpcServer};
+    use mmmux_proto::frames::ConnectMode;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    async fn snapshot(stream: &mut BufReader<UnixStream>) -> serde_json::Value {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["result"].clone()
+    }
+
+    let folder = temp_dir("tray_trust");
+    let canonical = folder.canonicalize().unwrap();
+    let socket = folder.join("tray.sock");
+    let guard = Arc::new(LocalGuardPipeline::new(vec![], vec![]));
+    let state = Arc::new(DaemonIpcState::new(
+        Arc::clone(&guard),
+        Arc::new(MockPool {
+            mode: "fallback_ok",
+        }),
+        paid_ticket(),
+        vec![],
+        ConnectMode::ManagedCloud,
+    ));
+    let server = IpcServer::bind_unix(&socket, Arc::clone(&state))
+        .await
+        .unwrap()
+        .spawn();
+    let mut stream = BufReader::new(UnixStream::connect(&socket).await.unwrap());
+    stream
+        .get_mut()
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tray.subscribe\"}\n")
+        .await
+        .unwrap();
+    assert_eq!(snapshot(&mut stream).await["trusted_folders"], json!([]));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), stream.fill_buf())
+            .await
+            .is_err()
+    );
+
+    let mut client = IpcClient::connect_unix(&socket).await.unwrap();
+    client
+        .call("tray.trust_folder", json!({"path": canonical}))
+        .await
+        .unwrap();
+    let granted = snapshot(&mut stream).await;
+    assert_eq!(granted["trusted_folders"], json!([canonical]));
+    assert_eq!(granted["authorized_folders"], json!([]));
+    client
+        .call("guard.set_kill_switch", json!({"engaged": true}))
+        .await
+        .unwrap();
+    let paused = snapshot(&mut stream).await;
+    assert_eq!(paused["status"]["kill_switch_engaged"], true);
+    assert_eq!(paused["trusted_folders"], json!([]));
+    assert!(
+        client
+            .call("tray.trust_folder", json!({"path": canonical}))
+            .await
+            .is_err()
+    );
+    client
+        .call("guard.set_kill_switch", json!({"engaged": false}))
+        .await
+        .unwrap();
+    assert_eq!(snapshot(&mut stream).await["trusted_folders"], json!([]));
+    client
+        .call("tray.trust_folder", json!({"path": canonical}))
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot(&mut stream).await["trusted_folders"],
+        json!([canonical])
+    );
+    client
+        .call("guard.revoke_all_trust", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(snapshot(&mut stream).await["trusted_folders"], json!([]));
+    assert!(
+        !guard
+            .pinned_workspaces
+            .read()
+            .unwrap()
+            .contains_key(&canonical)
+    );
+    drop(stream);
+    drop(client);
+    server.shutdown().await;
+    fs::remove_dir_all(folder).unwrap();
 }
