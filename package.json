@@ -1,6 +1,6 @@
 {
   "name": "mmmux",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "mmmux (MM MUX) — Multi-Model x Multi-Machine Multiplexer",
   "private": true,
   "type": "module",
