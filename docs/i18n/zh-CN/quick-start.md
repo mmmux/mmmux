@@ -30,5 +30,5 @@ mmmuxd serve
 ## 3. 下一步
 
 - 部署你自己的免费 Cloudflare Worker：[自托管部署](self-hosting.md)
-- 接入 Claude、ChatGPT、Grok 或 Cursor：[AI 客户端接入](clients.md)
+- 接入 ChatGPT、Grok、Gemini、Perplexity、Notion AI 或 Cursor：[AI 客户端接入](clients.md)
 - 了解 3 级本地安全护栏：[安全与隐私](security-and-privacy.md)
