@@ -2,22 +2,38 @@
 
 :root {
   color-scheme: light dark;
-  --bg: #0b0f14;
-  --panel: #111820;
-  --panel-2: #151e28;
-  --border: #263240;
-  --text: #e8edf2;
-  --muted: #8fa0b2;
-  --accent: #7db7ff;
-  --ok: #57c785;
-  --work: #f0b34a;
-  --danger: #ef6b73;
-  --stale: #c989e8;
+  --bg: #0a1512;
+  --panel: #10201b;
+  --panel-2: #162a24;
+  --border: #284239;
+  --text: #edf5f1;
+  --muted: #9db4aa;
+  --accent: #2fbf8f;
+  --ok: #3ecf8e;
+  --work: #f2a33c;
+  --danger: #ff6b6b;
+  --stale: #7e968b;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f4f7f5;
+    --panel: #ffffff;
+    --panel-2: #eaf1ee;
+    --border: #cbd6d1;
+    --text: #10201b;
+    --muted: #5f716a;
+    --accent: #087f5b;
+    --ok: #16a34a;
+    --work: #b45309;
+    --danger: #dc2626;
+    --stale: #7a8b84;
+  }
 }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; min-width: 280px; background: var(--bg); color: var(--text); }
-body { font: 12px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+body { font: 12px/1.45 "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; }
 button, textarea, input { font: inherit; }
 button { color: inherit; }
 

@@ -26,6 +26,10 @@ async fn main() -> ExitCode {
     }
 
     if let Some(first) = args.first().map(String::as_str) {
+        #[cfg(target_os = "macos")]
+        if first == "__tray-bridge" {
+            return mmmux::tray_bridge::run(&args[1..]).await;
+        }
         if first == "--version" || first == "-V" || first == "version" {
             println!("mmmux {BRAND_VERSION}");
             return ExitCode::SUCCESS;

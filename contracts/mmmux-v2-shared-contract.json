@@ -1,0 +1,150 @@
+{
+  "contract_version": "2.1.0",
+  "non_goals": [
+    "agent_harness",
+    "model_aggregator",
+    "local_memory_store",
+    "embedded_browser",
+    "custom_gpu_ui_engine",
+    "five_platform_native_apps"
+  ],
+  "approval_pending_receipt": {
+    "code": "approval_pending",
+    "text_prefix": "approval_pending:",
+    "hold_window_seconds": 20,
+    "ticket_ttl_seconds": 300,
+    "deep_link_template": "mmmux://guard?approval_id={approval_id}",
+    "resume_argument_key": "approval_id",
+    "required_fields": [
+      "code",
+      "approval_id",
+      "device_id",
+      "device_name",
+      "hold_window_seconds",
+      "ticket_ttl_seconds",
+      "expires_in_seconds",
+      "guard_deeplink",
+      "guard_panel_hint",
+      "resume_hint"
+    ],
+    "semantic_aliases": {
+      "machine": "device_name",
+      "where": "guard_panel_hint",
+      "countdown": "expires_in_seconds",
+      "deep_link": "guard_deeplink"
+    }
+  },
+  "mcp_core_tools": {
+    "pro18": [
+      { "name": "mmmux_devices", "read_only": true, "required_args": [], "supports_approval_id": false },
+      { "name": "mmmux_inspect", "read_only": true, "required_args": [], "supports_approval_id": false },
+      { "name": "mmmux_methods", "read_only": true, "required_args": [], "supports_approval_id": false },
+      { "name": "mmmux_since", "read_only": true, "required_args": [], "supports_approval_id": false },
+      { "name": "mmmux_fs_list", "read_only": true, "required_args": ["path"], "supports_approval_id": false },
+      { "name": "mmmux_fs_read", "read_only": true, "required_args": ["path"], "supports_approval_id": false },
+      { "name": "mmmux_fs_grep", "read_only": true, "required_args": ["pattern"], "supports_approval_id": false },
+      { "name": "mmmux_fs_image", "read_only": true, "required_args": ["path"], "supports_approval_id": false },
+      { "name": "mmmux_skill", "read_only": true, "required_args": [], "supports_approval_id": false },
+      { "name": "mmmux_fs_write", "read_only": false, "required_args": ["path", "content"], "supports_approval_id": true },
+      { "name": "mmmux_fs_edit", "read_only": false, "required_args": ["path"], "supports_approval_id": true },
+      { "name": "mmmux_fs_patch", "read_only": false, "required_args": ["patch"], "supports_approval_id": true },
+      { "name": "mmmux_exec", "read_only": false, "required_args": ["command"], "supports_approval_id": true },
+      { "name": "mmmux_exec_start", "read_only": false, "required_args": ["command"], "supports_approval_id": true },
+      { "name": "mmmux_exec_kill", "read_only": false, "required_args": ["run_id"], "supports_approval_id": true },
+      { "name": "mmmux_prompt", "read_only": false, "required_args": ["prompt"], "supports_approval_id": true },
+      { "name": "mmmux_git", "read_only": true, "required_args": ["action"], "supports_approval_id": false },
+      { "name": "mmmux_call", "read_only": false, "required_args": ["method"], "supports_approval_id": true },
+      { "name": "task_events", "read_only": true, "required_args": [], "supports_approval_id": false },
+      { "name": "task_wait", "read_only": true, "required_args": ["task_ids"], "supports_approval_id": false }
+    ],
+    "consumer6": [
+      { "name": "list_computers", "read_only": true, "required_args": [], "supports_approval_id": false },
+      { "name": "browse_files", "read_only": true, "required_args": ["folder_or_path"], "supports_approval_id": false },
+      { "name": "read_files", "read_only": true, "required_args": ["paths"], "supports_approval_id": false },
+      { "name": "write_file", "read_only": false, "required_args": ["path", "mode"], "supports_approval_id": true },
+      { "name": "run_command", "read_only": false, "required_args": ["cwd"], "supports_approval_id": true },
+      { "name": "dispatch_agent", "read_only": false, "required_args": ["action"], "supports_approval_id": true },
+      { "name": "task_events", "read_only": true, "required_args": [], "supports_approval_id": false },
+      { "name": "task_wait", "read_only": true, "required_args": ["task_ids"], "supports_approval_id": false }
+    ]
+  },
+  "error_codes": [
+    "approval_pending",
+    "approval_timeout",
+    "automation_entitlement_inactive",
+    "invalid_grant",
+    "kill_switch_check_unavailable",
+    "kill_switch_engaged",
+    "missing_bearer_token",
+    "pat_capability_denied",
+    "pat_device_not_allowed",
+    "pat_method_not_allowed",
+    "pat_tool_not_allowed",
+    "unknown_tool",
+    "upgrade_required"
+  ],
+  "funnel": {
+    "zero_plaintext": true,
+    "total_budget_ms": 60000,
+    "onboarding_stages": [
+      { "name": "install", "budget_ms": 15000 },
+      { "name": "device_registered", "budget_ms": 10000 },
+      { "name": "folder_selected", "budget_ms": 15000 },
+      { "name": "oauth_completed", "budget_ms": 12000 },
+      { "name": "first_read_success", "budget_ms": 8000 }
+    ],
+    "approval_events": [
+      "approval_prompted",
+      "approval_approved",
+      "approval_timeout"
+    ],
+    "forbidden_plaintext_fields": [
+      "path",
+      "paths",
+      "content",
+      "email",
+      "token",
+      "secret",
+      "command",
+      "prompt",
+      "message"
+    ]
+  },
+  "motion_tokens": {
+    "paint_only_default": true,
+    "layout_animation_explicit": true,
+    "respects_reduced_motion": true,
+    "decoupled_from_approval_state_machine": true,
+    "no_fullscreen_stagger": true,
+    "tokens": {
+      "approval-enter": {
+        "css_var": "--mm-motion-approval-enter",
+        "duration_ms": 220,
+        "timing_function": "cubic-bezier(0.2, 0.9, 0.3, 1.04)",
+        "feel": "snappy",
+        "bouncy": false,
+        "properties": ["transform", "opacity"]
+      },
+      "queue-shift": {
+        "css_var": "--mm-motion-queue-shift",
+        "duration_ms": 200,
+        "timing_function": "cubic-bezier(0.2, 0.8, 0.2, 1)",
+        "layout_explicit": true,
+        "properties": ["transform"]
+      },
+      "status-color": {
+        "css_var": "--mm-motion-status-color",
+        "duration_ms": 180,
+        "timing_function": "cubic-bezier(0.2, 0.7, 0.2, 1)",
+        "color_space": "oklab",
+        "paint_only": true,
+        "properties": ["background-color", "border-color", "color"]
+      }
+    }
+  },
+  "status_groups": {
+    "order": ["needs_input", "working", "done"],
+    "needs_input_pinned_top": true,
+    "needs_input_border_color": "#f2a33c"
+  }
+}

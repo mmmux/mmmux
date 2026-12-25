@@ -477,7 +477,7 @@ test("user sees consistent wire capability boundaries without public pricing lea
 test("user reads the Golden Paradigm, 5 flagship cloud agents, and 3-tier entry ladder across README, bilingual docs, site HTML, and skill reference | Given updated brand and client docs | When required paradigm and tier markers are checked | Then both locales and built landing HTML present the unified positioning cleanly", async () => {
   ensureBuiltSite();
 
-  const flagshipAgents = ["Gemini Agent", "Claude Duet", "ChatGPT Dots", "Grokbot", "Muse"];
+  const flagshipAgents = ["Muse", "GrokBot", "ChatGPT Dot", "Gemini Agent"];
   const targets = [
     await read("README.md"),
     await read("README.zh-CN.md"),

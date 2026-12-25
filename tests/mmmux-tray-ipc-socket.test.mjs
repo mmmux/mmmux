@@ -14,9 +14,23 @@ registerHooks({
     if (specifier === "nsh") {
       return { shortCircuit: true, url: "nsh:shim" };
     }
+    if (specifier === "./native" && context.parentURL?.endsWith("/desktop/mmmux-tray/state.ts")) {
+      return { shortCircuit: true, url: "native:shim" };
+    }
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
+    if (url === "native:shim") {
+      return {
+        shortCircuit: true,
+        format: "module",
+        source: `
+          export async function callBridge() {
+            throw new Error("mmmuxd.sock native bridge not attached");
+          }
+        `,
+      };
+    }
     if (url === "nsh:shim") {
       return {
         shortCircuit: true,

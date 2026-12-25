@@ -32,6 +32,11 @@ pub(crate) struct CloudCredentials {
 }
 
 impl CloudCredentials {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn hub_url(&self) -> &str {
+        &self.hub_url
+    }
+
     pub(crate) fn path() -> Result<PathBuf, String> {
         Ok(default_mmmux_config_dir()?.join("cloud.json"))
     }
@@ -170,6 +175,17 @@ pub fn run_login(args: &[String]) -> Result<String, String> {
         return Ok(format!("Usage: {LOGIN_USAGE}"));
     };
     login(options, &CloudCredentials::path()?)
+}
+
+pub(crate) fn pair_from_tray(token: String) -> Result<(), String> {
+    login(
+        LoginOptions {
+            token: Some(token),
+            ..LoginOptions::default()
+        },
+        &CloudCredentials::path()?,
+    )
+    .map(|_| ())
 }
 
 fn login(options: LoginOptions, path: &Path) -> Result<String, String> {
@@ -384,6 +400,28 @@ fn prompt_token() -> Result<String, String> {
 // The existing Rust TLS transport is WebSocket-only. Use system curl for this
 // one HTTPS request. Supply both the PAT and JSON over stdin and disable curlrc.
 fn enroll(hub_url: &str, token: &str, body: &str) -> Result<EnrollResponse, String> {
+    let response = post_cloud_json(
+        &format!("{hub_url}/api/v2/devices/enroll"),
+        Some(token),
+        body,
+    )?;
+    serde_json::from_value(response).map_err(|_| "invalid cloud enrollment response".into())
+}
+
+pub(crate) fn post_cloud_json(
+    endpoint: &str,
+    token: Option<&str>,
+    body: &str,
+) -> Result<serde_json::Value, String> {
+    validate_hub_url(endpoint)?;
+    if token.is_some_and(|token| {
+        token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    }) {
+        return Err("invalid cloud bearer token".into());
+    }
     let mut child = Command::new("/usr/bin/curl")
         .args([
             "--disable",
@@ -402,7 +440,7 @@ fn enroll(hub_url: &str, token: &str, body: &str) -> Result<EnrollResponse, Stri
             "--config",
             "-",
             "--url",
-            &format!("{hub_url}/api/v2/devices/enroll"),
+            endpoint,
         ])
         .env_clear()
         .process_group(0)
@@ -410,10 +448,13 @@ fn enroll(hub_url: &str, token: &str, body: &str) -> Result<EnrollResponse, Stri
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("start HTTPS enrollment with curl: {e}"))?;
+        .map_err(|e| format!("start HTTPS request with curl: {e}"))?;
     let config_body = body.replace('\\', "\\\\").replace('"', "\\\"");
+    let authorization = token
+        .map(|token| format!("header = \"Authorization: Bearer {token}\"\n"))
+        .unwrap_or_default();
     let write_result = child.stdin.take().expect("curl stdin is piped").write_all(format!(
-        "header = \"Authorization: Bearer {token}\"\nheader = \"Content-Type: application/json\"\ndata-binary = \"{config_body}\"\n"
+        "{authorization}header = \"Content-Type: application/json\"\ndata-binary = \"{config_body}\"\n"
     ).as_bytes());
     let mut output = Vec::new();
     let read = child
@@ -431,7 +472,7 @@ fn enroll(hub_url: &str, token: &str, body: &str) -> Result<EnrollResponse, Stri
         .wait()
         .map_err(|e| format!("wait for cloud enrollment: {e}"))?;
     if !exit_status.success() {
-        return Err(format!("cloud enrollment request failed ({exit_status})"));
+        return Err(format!("cloud request failed ({exit_status})"));
     }
     write_result.map_err(|e| format!("send cloud enrollment request: {e}"))?;
     let split = output
@@ -444,7 +485,7 @@ fn enroll(hub_url: &str, token: &str, body: &str) -> Result<EnrollResponse, Stri
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or("invalid cloud enrollment HTTP status")?;
     if !(200..300).contains(&status) {
-        return Err(format!("cloud enrollment rejected with HTTP {status}"));
+        return Err(format!("cloud rejected request with HTTP {status}"));
     }
     serde_json::from_slice(body).map_err(|_| "invalid cloud enrollment response".into())
 }

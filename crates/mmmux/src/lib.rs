@@ -7,3 +7,5 @@ pub mod mcp_http;
 pub mod mcp_stdio;
 pub mod pool_slot;
 pub mod raw_tty;
+#[cfg(target_os = "macos")]
+pub mod tray_bridge;

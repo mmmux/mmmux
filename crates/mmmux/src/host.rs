@@ -2686,6 +2686,12 @@ impl HostV2Runtime {
                     "dispatch_agent" | "mmmux_prompt" => "Dispatch an agent",
                     _ => "Use a workstation tool",
                 };
+                let device_name = crate::cloud_client::hostname();
+                let guard_deeplink = format!("mmmux://guard?approval_id={approval_id}");
+                let guard_panel_hint =
+                    format!("Open Guard on {device_id} ({device_name}) to review this request.");
+                let resume_hint =
+                    format!("Retry with the same arguments and approval_id {approval_id}.");
                 (
                     Some(json!({
                         "jsonrpc": "2.0",
@@ -2694,17 +2700,21 @@ impl HostV2Runtime {
                             "isError": true,
                             "content": [{
                                 "type": "text",
-                                "text": format!("approval_pending: {approval_id} (expires in {expires_in_sec}s)\nOpen Guard on {device_id} to approve this request. Then retry with the same arguments and approval_id {approval_id}.")
+                                "text": format!("approval_pending: {approval_id} (expires in {expires_in_sec}s)\n{guard_panel_hint}\n{resume_hint}")
                             }],
                             "structuredContent": {
                                 "ok": false,
                                 "code": "approval_pending",
                                 "device_id": device_id,
+                                "device_name": device_name,
                                 "approval_id": approval_id,
                                 "expires_in_sec": expires_in_sec,
                                 "expires_in_seconds": expires_in_sec,
-                            "hold_window_seconds": hold_timeout.as_secs(),
-                            "ticket_ttl_seconds": mmmux_core::guard::SINGLE_USE_GRANT_TTL_SEC,
+                                "hold_window_seconds": hold_timeout.as_secs(),
+                                "ticket_ttl_seconds": mmmux_core::guard::SINGLE_USE_GRANT_TTL_SEC,
+                                "guard_deeplink": guard_deeplink,
+                                "guard_panel_hint": guard_panel_hint,
+                                "resume_hint": resume_hint,
                                 "target_folder": target_folder,
                                 "operation_summary": operation_summary,
                             }
@@ -5691,10 +5701,24 @@ where
 
     let mut session_err: Option<String> = None;
     let mut heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
+    let mut entitlement_check_ticker = tokio::time::interval(Duration::from_secs(30));
+    entitlement_check_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    entitlement_check_ticker.tick().await;
 
     // 4. Process live frames (`EntitlementPushV2`, `P2pSignalV2`, and `tool_call_v2`)
     loop {
         tokio::select! {
+            _ = entitlement_check_ticker.tick(), if tool_tasks.is_empty() => {
+                let near_expiry = v2_runtime
+                    .entitlement
+                    .read()
+                    .ok()
+                    .is_some_and(|t| unix_now() >= t.exp.saturating_sub(120));
+                if near_expiry {
+                    session_err = Some("entitlement ticket approaching expiry; reconnecting to refresh".to_owned());
+                    break;
+                }
+            }
             changed = stop_rx.changed() => {
                 if changed.is_err() || *stop_rx.borrow() {
                     break;

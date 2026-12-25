@@ -4,9 +4,9 @@
 
 ## 3-Tier Entry Ladder
 
-1. **Tier 1 (Recommended Primary) — Autonomous Cloud Agents & Bots**: `Gemini Agent`, `Claude / Claude Duet`, `ChatGPT Dots`, `Grokbot`, `Muse` via Engine 1 OAuth 2.1 MCP + signed HMAC Webhook Wake + Desktop Supervisor.
-2. **Tier 2 — Turn-Based Web Chats (No Wrapper Browser)**: `ChatGPT`, `Claude`, `Gemini`, `DeepSeek`, `Grok`, `Perplexity` via Engine 2 Chrome MV3 Extension (`SemiAutoDraft` default / idle-guarded `AutoSendWhenIdle` DOM receipt injection) + Desktop Supervisor.
-3. **Tier 3 — Local IDEs / ADEs / CLIs**: `Cursor`, `Claude Code`, `Codex`, `Antigravity`, `Trae`, `Qoder`, `Orca`, `T3 Code`, `BB` via Pro 18-Tool cross-machine P2P / Relay.
+1. **Tier 1 (Recommended Primary) — Autonomous Cloud Agents & Bots**: `Muse`, `GrokBot`, `ChatGPT Dot`, `Gemini Agent` via Engine 1 OAuth 2.1 MCP + signed HMAC Webhook Wake + Desktop Supervisor.
+2. **Tier 2 — Turn-Based Web Chats (No Wrapper Browser)**: `ChatGPT`, `Grok`, `Gemini`, `Perplexity`, `Notion AI`, `DeepSeek`, `Doubao` (plus `Mistral Le Chat`, `Manus`, `Microsoft Copilot Studio`, `Slackbot` in verification) via direct OAuth MCP or Engine 2 Chrome MV3 Extension (`SemiAutoDraft` default / idle-guarded `AutoSendWhenIdle` DOM receipt injection) + Desktop Supervisor.
+3. **Tier 3 — Local IDEs / ADEs / CLIs**: `Cursor`, `Codex`, `Antigravity`, `Trae`, `Qoder`, `Orca`, `T3 Code`, `BB` via Pro 18-Tool cross-machine P2P / Relay.
 
 ## Token-Value Maximization & User Toolchain Passthrough
 

@@ -1,4 +1,5 @@
 import { host, signal } from "nsh";
+import { callBridge } from "./native";
 
 export type NavTab = "computers" | "connect" | "guard" | "activity";
 export type ToolProfile = "consumer6" | "pro18";
@@ -36,10 +37,13 @@ export interface ActivityEntry {
 
 export interface PendingApproval {
   approvalId: string;
+  deviceId?: string;
   tool: string;
   target: string;
   targetFolder?: string | null;
   holdSeconds: number;
+  expiresAtUnix?: number;
+  holdUntilUnix?: number;
   status: ApprovalStatus;
 }
 
@@ -95,8 +99,26 @@ export interface IpcPendingApprovalRecord {
   target: string;
   target_folder?: string | null;
   hold_seconds: number;
+  hold_until_unix?: number;
   expires_at_unix: number;
   status: string;
+}
+
+export interface TrayTask {
+  task_id: string;
+  device_id?: string;
+  status: string;
+  local_seq: number;
+  target?: string;
+  summary?: string;
+}
+
+export interface TraySnapshot {
+  status: DaemonStatusResult;
+  pending: IpcPendingApprovalRecord[];
+  trusted_folders: string[];
+  authorized_folders: string[];
+  tasks: TrayTask[];
 }
 
 export interface CrossDeviceDispatchRequest {
@@ -138,9 +160,14 @@ export interface IpcMethodMap {
     params: { path: string };
     result: { added: boolean; canonical_path: string; authorized_workspaces: string[] };
   };
+  "tray.trust_folder": { params: { path: string }; result: { folder: string } };
   "guard.list_pending": {
     params: { now_unix?: number };
     result: { pending: IpcPendingApprovalRecord[] };
+  };
+  "guard.revoke_all_trust": {
+    params: Record<string, never>;
+    result: { folders: string[] };
   };
   "guard.submit_decision": {
     params: {
@@ -148,6 +175,7 @@ export interface IpcMethodMap {
       decision: ApprovalDecisionWire;
       now_unix?: number;
       trust_folder_path?: string;
+      daemon_instance_id?: string;
     };
     result: {
       approval_id: string;
@@ -216,6 +244,14 @@ function deriveTargetFolder(record: IpcPendingApprovalRecord): string | null {
     return record.target_folder.trim();
   }
   return null;
+}
+
+function toPending(record: IpcPendingApprovalRecord): PendingApproval {
+  return {
+    approvalId: record.approval_id, deviceId: record.device_id, tool: record.tool,
+    target: record.target, targetFolder: deriveTargetFolder(record), holdSeconds: record.hold_seconds,
+    expiresAtUnix: record.expires_at_unix, holdUntilUnix: record.hold_until_unix, status: "pending",
+  };
 }
 
 export function formatP2pIndicator(state: P2pMeshState, rttMs?: number | null): string {
@@ -353,6 +389,8 @@ export function createInMemoryDaemonIpcTransport(): IpcTransport {
         }
         case "guard.list_pending":
           return ok({ pending: [...pending] });
+        case "guard.revoke_all_trust":
+          return ok({ folders: [] });
         case "guard.submit_decision": {
           const approvalId = String(req.params?.approval_id ?? "");
           const decision = req.params?.decision as ApprovalDecisionWire;
@@ -497,7 +535,13 @@ export function resolveDefaultDaemonTransport(): IpcTransport {
           || msg.includes("mmmux_ipc_send_line")
           || msg.includes("not handled")
         ) {
-          throw new Error("mmmuxd.sock bridge not attached");
+          try {
+            return JSON.stringify(await callBridge("ipc", ndjsonLine));
+          } catch (nativeError) {
+            const reason = nativeError instanceof Error ? nativeError.message : "";
+            if (reason === "daemon_unreachable") throw nativeError;
+            throw new Error("mmmuxd.sock bridge not attached");
+          }
         }
         throw err;
       }
@@ -798,6 +842,20 @@ export function createTrayStore(
   const authorizedFolders = signal<string[]>(initialFixtures?.authorizedFolders ?? []);
 
   const pendingApproval = signal<PendingApproval | null>(null);
+  const approvalQueue = signal<PendingApproval[]>([]);
+  const recentApprovals = signal<PendingApproval[]>([]);
+  const trustedFolders = signal<string[]>([]);
+  const trayTasks = signal<TrayTask[]>([]);
+  let trayInstance: string | undefined;
+
+  function applyApprovals(records: IpcPendingApprovalRecord[], seq: number) {
+    if (seq < lastApprovalSeq) return;
+    const settled = new Set(recentApprovals().map((item) => item.approvalId));
+    const next = records.filter((item) => !settled.has(item.approval_id)).map(toPending);
+    approvalQueue.set(next);
+    pendingApproval.set(next[0] ?? null);
+    lastApprovalSeq = seq;
+  }
 
   const automationRules = signal<AutomationRuleEntry[]>(
     initialFixtures?.automationRules ?? [],
@@ -828,6 +886,10 @@ export function createTrayStore(
     computers,
     authorizedFolders,
     pendingApproval,
+    approvalQueue,
+    recentApprovals,
+    trustedFolders,
+    trayTasks,
     automationRules,
     activities,
     wakeEvents,
@@ -902,22 +964,7 @@ export function createTrayStore(
             online: c.online,
           })),
         );
-        if (syncSeq >= lastApprovalSeq) {
-          if (pendingRes.pending.length > 0) {
-            const first = pendingRes.pending[0];
-            pendingApproval.set({
-              approvalId: first.approval_id,
-              tool: first.tool,
-              target: first.target,
-              targetFolder: deriveTargetFolder(first),
-              holdSeconds: first.hold_seconds,
-              status: "pending",
-            });
-          } else {
-            pendingApproval.set(null);
-          }
-          lastApprovalSeq = syncSeq;
-        }
+        applyApprovals(pendingRes.pending, syncSeq);
         planTier.set(ent.tier);
         setSyncOk(
           syncSeq,
@@ -927,7 +974,49 @@ export function createTrayStore(
         setSyncDegraded(syncSeq, err instanceof Error ? err.message : String(err));
       }
     },
-    async addFolderViaIpc(path: string) {
+    applyTraySnapshot(snapshot: TraySnapshot) {
+      const seq = issueSeq();
+      const status = snapshot.status;
+      const result = reduceKillSwitchResponse({
+        kind: "ok", seq, source: "sync", rawInstanceId: status.daemon_instance_id,
+        rawEpoch: status.kill_switch_epoch, rawEngaged: status.kill_switch_engaged,
+      });
+      if (!result.accepted) return;
+      if (trayInstance !== status.daemon_instance_id) {
+        trayInstance = status.daemon_instance_id;
+        recentApprovals.set([]);
+      }
+      applyApprovals(snapshot.pending, seq);
+      authorizedFolders.set(snapshot.authorized_folders);
+      trustedFolders.set(snapshot.trusted_folders);
+      trayTasks.set(snapshot.tasks);
+      p2pMeshState.set(status.active_p2p_state);
+      p2pRttMs.set(status.p2p_rtt_ms);
+      activeRegion.set(status.active_region ?? null);
+      setSyncOk(seq, "tray.subscribe");
+    },
+    trayDisconnected() {
+      approvalQueue.set([]);
+      pendingApproval.set(null);
+      trayTasks.set([]);
+      trustedFolders.set([]);
+      killSwitchState.set("unknown");
+      setSyncErr(issueSeq(), "Local service disconnected");
+    },
+    async revokeAllTrust() {
+      try {
+        const receipt = await ipcClient.call("guard.revoke_all_trust", {});
+        trustedFolders.set(receipt.folders);
+      } catch (error) {
+        setSyncErr(issueSeq(), String(error));
+      }
+    },
+    async addFolderViaIpc(path: string, sessionTrust: boolean) {
+      if (sessionTrust) {
+        await ipcClient.call("tray.trust_folder", { path });
+        ipcLastMethod.set("tray.trust_folder");
+        return;
+      }
       const res = await ipcClient.call("workspaces.add", { path });
       authorizedFolders.set(res.authorized_workspaces);
       ipcLastMethod.set("workspaces.add");
@@ -1037,9 +1126,10 @@ export function createTrayStore(
     },
     async submitDecisionViaIpc(decision: ApprovalDecisionWire, expectedApprovalId?: string) {
       if (approvalBusy()) return false;
-      const apr = pendingApproval();
+      const apr = approvalQueue().find((item) => item.approvalId === expectedApprovalId) ?? pendingApproval();
       const targetId = expectedApprovalId ?? apr?.approvalId;
       if (!targetId) return false;
+      if (trayInstance && apr?.approvalId !== targetId) return false;
       let shouldRefresh = false;
       let decisionError: string | null = null;
       try {
@@ -1051,6 +1141,7 @@ export function createTrayStore(
         const res = await ipcClient.call("guard.submit_decision", {
           approval_id: targetId,
           decision,
+          ...(trayInstance ? { daemon_instance_id: trayInstance } : {}),
           ...(trustFolderPath ? { trust_folder_path: trustFolderPath } : {}),
         });
         if (
@@ -1104,8 +1195,14 @@ export function createTrayStore(
               }
             : cur,
         );
-        if (confirmedFolder && !authorizedFolders().includes(confirmedFolder)) {
-          authorizedFolders.update((list) => [...list, confirmedFolder]);
+        if (apr?.approvalId === targetId) {
+          recentApprovals.update((rows) => [{ ...apr, status: mapped }, ...rows.filter((r) => r.approvalId !== targetId)].slice(0, 32));
+          approvalQueue.update((rows) => rows.filter((r) => r.approvalId !== targetId));
+        }
+        if (confirmedFolder && !trustedFolders().includes(confirmedFolder)) {
+          trustedFolders.update((list) => [...list, confirmedFolder]);
+          // Older embedded IPC bridges report their legacy authorization here.
+          if (!trayInstance && !authorizedFolders().includes(confirmedFolder)) authorizedFolders.update((list) => [...list, confirmedFolder]);
         }
         ipcSyncState.set("synced");
         ipcErrorMessage.set(null);
