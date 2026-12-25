@@ -68,11 +68,12 @@
 
 ## 支持名单与实际支持面（分开标注）
 
-原生直连、扩展桥接与规划中项严格分开标注，未实测支持的条目不写成已支持；`ChatGPT Dot`、`Gemini Agent` 等名称以各厂商官方发布与品牌规划为准，不自创。
+原生直连、扩展桥接与规划中项严格分开标注，并如实注明各平台的订阅计划、工作区权限与地区限制；未实测支持的条目不写成已支持，`ChatGPT Dot`、`Gemini Agent` 等名称以各厂商官方发布与品牌规划为准。
 
-- **原生直连（OAuth MCP，已验证）**：`Claude`、`Grok`、`Perplexity`、`Notion AI`、`Gemini Enterprise`、`Cursor`
-- **扩展桥接（浏览器扩展，已验证）**：`ChatGPT`、`Gemini 网页版`、`DeepSeek`、`豆包`
-- **规划中 / 逐项核验中（未标为已支持）**：`Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent`、`Antigravity`、`Codex`（详见 [客户端与 ADE 接入](docs/i18n/zh-CN/clients.md)）
+- **原生直连（OAuth / 远程 MCP，已验证）**：`ChatGPT`（Pro/Business/Enterprise/Desktop，自定义 MCP 与写操作受计划与工作区权限限制）、`Grok`（受订阅计划与地区限制）、`Perplexity`（受计划与端侧入口限制）、`Notion AI`（受工作区套餐与管理员策略限制）、`Gemini Enterprise`（受组织计划与地区限制）、`Cursor`
+- **扩展桥接（浏览器扩展，已验证）**：`ChatGPT 网页版`（含 Free/Plus，免高阶 MCP 计划门槛）、`Gemini 网页版`、`DeepSeek`、`豆包`
+- **支持 MCP Connector · 规划中 / 逐项核验中（未标为已支持）**：`Mistral Le Chat`、`Manus`、`Microsoft Copilot Studio`、`Slackbot`（均具备或开放 MCP 连接器能力，受对应平台套餐、管理员权限与地区开放范围限制，正逐项实测核验）
+- **个人 Bot 与开发 ADE · 规划中 / 逐项核验中**：`Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent`、`Antigravity`、`Codex`（详见 [客户端与 ADE 接入](docs/i18n/zh-CN/clients.md)）
 
 ## 快速开始
 

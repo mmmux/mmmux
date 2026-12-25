@@ -68,11 +68,12 @@ The same person uses all three in one day: a **Personal Bot** checks status and 
 
 ## Supported Entries & Verification Status
 
-We separate verified support from planned/in-verification entries. Names such as `ChatGPT Dot` and `Gemini Agent` follow official brand planning and announcements; unverified items are never listed as supported.
+We separate verified support from planned/in-verification entries and note vendor plan, workspace-permission, and regional limits honestly. Names such as `ChatGPT Dot` and `Gemini Agent` follow official brand planning and announcements; unverified items are never listed as supported.
 
-- **Direct Connect (OAuth MCP — Verified)**: `Claude`, `Grok`, `Perplexity`, `Notion AI`, `Gemini Enterprise`, `Cursor`
-- **Browser Extension Bridge (Web — Verified)**: `ChatGPT`, `Gemini Web`, `DeepSeek`, `Doubao`
-- **Planned / Verification In Progress (Not Yet Marked Supported)**: `Muse`, `GrokBot`, `ChatGPT Dot`, `Gemini Agent`, `Antigravity`, `Codex` *(see [Clients & ADEs](docs/i18n/en/clients.md) for current compatibility details)*
+- **Direct Connect (OAuth / Remote MCP — Verified)**: `ChatGPT` *(Pro/Business/Enterprise/Desktop; write actions & custom MCP plugins depend on plan/workspace policy)*, `Grok` *(plan & regional limits apply)*, `Perplexity` *(plan & client limits apply)*, `Notion AI` *(workspace plan & admin policy apply)*, `Gemini Enterprise` *(org plan & regional limits apply)*, `Cursor`
+- **Browser Extension Bridge (Web — Verified)**: `ChatGPT Web` *(works on Free/Plus without enterprise MCP setup)*, `Gemini Web`, `DeepSeek`, `Doubao`
+- **MCP Connectors — Planned / Verification In Progress (Not Yet Marked Supported)**: `Mistral Le Chat`, `Manus`, `Microsoft Copilot Studio`, `Slackbot` *(all support or expose MCP connector workflows subject to vendor plan, workspace admin policy, and regional availability; currently undergoing item-by-item verification)*
+- **Personal Bots & Coding ADEs — Planned / Verification In Progress**: `Muse`, `GrokBot`, `ChatGPT Dot`, `Gemini Agent`, `Antigravity`, `Codex` *(see [Clients & ADEs](docs/i18n/en/clients.md) for current compatibility details)*
 
 ## Quick Start
 
