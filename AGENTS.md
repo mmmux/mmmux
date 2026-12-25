@@ -19,6 +19,7 @@ These rules are layered:
   - Subprocess execution must clear inherited secrets (`env_clear()`), create isolated `0700` per-run temp directories, isolate process groups (`process_group(0)`), and enforce platform sandbox containment.
   - Cross-transport mutation deduplication (`InFlight` / `UnknownPostSend`) must fail closed and never blindly replay uncertain writes.
   - Tray Kill Switch state (`desktop/mmmux-tray`) must enforce monotonic `(daemon_instance_id, kill_switch_epoch)` and `reqSeq` ordering.
+  - **Default Sandboxed vs. Consented Full Access Mode**: Default execution enforces `openat`, `sandbox-exec`, `env_clear()`, and Tier 3 holds; Full Access Mode (`Capability::FullHostAccess` / `--full-access --i-accept-full-access-risk`) requires explicit human risk consent (`Attackers may attempt to steal your data or trick the model into taking unintended actions, including destroying data.`) and is immediately revoked by Kill Switch or Trust Revocation.
 - **Platform isolation**: Isolate OS-specific behavior in dedicated platform modules instead of scattering `#[cfg(...)]` across shared logic.
 - **Open-core boundary**: This public repository must never contain closed-source cloud services (`mmmux-hub`, `mmmux-relayd`, `mmmux-cloud`), billing secrets, or private workstation identifiers.
 

@@ -1,5 +1,5 @@
 {
-  "contract_version": "2.1.0",
+  "contract_version": "2.1.1",
   "non_goals": [
     "agent_harness",
     "model_aggregator",
@@ -81,7 +81,8 @@
     "pat_method_not_allowed",
     "pat_tool_not_allowed",
     "unknown_tool",
-    "upgrade_required"
+    "upgrade_required",
+    "full_access_consent_required"
   ],
   "funnel": {
     "zero_plaintext": true,
@@ -146,5 +147,15 @@
     "order": ["needs_input", "working", "done"],
     "needs_input_pinned_top": true,
     "needs_input_border_color": "#f2a33c"
+  },
+  "full_access_consent": {
+    "capability": "full_host_access",
+    "agreement_version": "full-access-v1",
+    "confirm_phrase": "ENABLE FULL ACCESS",
+    "risk_disclosure_en": "Attackers may attempt to steal your data or trick the model into taking unintended actions, including destroying data.",
+    "console_endpoint": "/api/v2/guardrails/full-access",
+    "error_code": "full_access_consent_required",
+    "revoked_on_kill_switch": true,
+    "revoked_on_revoke_all_trust": true
   }
 }

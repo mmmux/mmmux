@@ -181,6 +181,7 @@ export function TrayApp() {
         <Button label={kill() === "engaged" ? "Resume AI access" : "Pause all AI access"}
           inactive={store.killSwitchBusy()} press={() => { void store.setKillSwitchViaIpc(kill() !== "engaged"); }} />
       </View>
+      {store.fullAccessEnabled() ? <Text class="text-xs font-medium text-destructive">Full Access (Unsandboxed) Active</Text> : null}
       {store.killSwitchMutationError() ? <Text class="text-xs text-destructive">{store.killSwitchMutationError()}</Text> : null}
       <View class="flex-row gap-2">
         <Button label="Setup" primary={section() === "setup"} press={() => section.set("setup")} />

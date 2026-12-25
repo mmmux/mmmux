@@ -36,3 +36,10 @@ The optional Chrome MV3 extension declares only the permissions needed for Side 
 | **Never retained** | File bodies, diffs, command arguments, prompts, raw terminal history | File bodies, diffs, command arguments, prompts, raw terminal history |
 | **Write & exec gate** | Read-only free; Personal/Pro ticket required for write/exec | Full write & exec free on Cloudflare Workers Free (single-tenant) |
 | **P2P & hosted push** | Multi-region relay, P2P UDP signaling, hosted SSE/WebSocket push & webhook wake | Single-tenant outbound WSS only; no multi-region managed P2P rendezvous or hosted push |
+
+## 6. Default Sandboxed Mode vs. Explicit Consented Full Access Mode
+
+- **Default Sandboxed Mode**: Active out of the box. Every filesystem and shell tool stays fenced inside authorized workspaces with `openat(O_DIRECTORY | O_NOFOLLOW)`, `SensitivePathGuard`, `env_clear()`, `/usr/bin/sandbox-exec`, and Tier 3 approval holds.
+- **Explicit Consented Full Access Mode**: Optional unsandboxed host mode unlocked only when a human explicitly acknowledges the risk disclosure in the Web Console (`ENABLE FULL ACCESS`) or passes `--full-access --i-accept-full-access-risk` locally:
+  > Attackers may attempt to steal your data or trick the model into taking unintended actions, including destroying data.
+- **Instant Revocation**: Enabling Kill Switch, revoking all trust, or downgrading to `free_starter` immediately strips `full_host_access` and pushes a downgraded `EntitlementPushV2` ticket to all online devices.

@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "skill": "mmmux",
-  "version": "2.1.0",
-  "server_version_pin": "2.1.0",
+  "version": "2.1.1",
+  "server_version_pin": "2.1.1",
   "entrypoint": "SKILL.md",
   "sha256": {
-    "SKILL.md": "dfb2c76a6b2929f844af8378c13cad6d7c45760a9453db31643c94e9104c4b16",
+    "SKILL.md": "ca67870fecfcbe21f60c09aa790d8bb50a226bd00786175f82ce56723b5aad55",
     "references/middleware-backends.md": "7060c030977fd91f01de9c5a16d867af40acaced0888970df9504abfd9a041ff",
     "references/orchestration-protocol.md": "c318848995ec2809a30846bca82dcf1a0563e481a6e88afdef77d096e00291fa",
     "references/upper-clients-and-mcp.md": "1eb5567ee1704c537c275a4d78cae3153a4155ef560de0a3169aaf9cc5cd9981"

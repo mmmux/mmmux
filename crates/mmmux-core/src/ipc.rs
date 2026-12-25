@@ -193,6 +193,7 @@ pub struct DaemonIpcState {
     pub p2p_state: RwLock<(P2pMeshState, Option<f64>)>,
     pub active_region: RwLock<Option<String>>,
     pub pty_attach: RwLock<Option<Arc<PtyAttachHostManager>>>,
+    full_access_enabled: std::sync::atomic::AtomicBool,
     pub workspace_revocation_handler: RwLock<Option<WorkspaceRevocationHandler>>,
     pub wake_events: RwLock<VecDeque<WakeEvent>>,
     pub seen_wake_event_ids: RwLock<BTreeSet<String>>,
@@ -267,6 +268,7 @@ impl DaemonIpcState {
             task_event_notify: tokio::sync::Notify::new(),
             connect_mode,
             started_at: Instant::now(),
+            full_access_enabled: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -280,6 +282,16 @@ impl DaemonIpcState {
         if let Ok(mut g) = self.pty_attach.write() {
             *g = mgr;
         }
+    }
+
+    pub fn set_full_access_enabled(&self, enabled: bool) {
+        self.full_access_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn full_access_enabled(&self) -> bool {
+        self.full_access_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn set_event_ledger_path(&self, path: &Path) -> Result<(), String> {
@@ -559,6 +571,7 @@ impl DaemonIpcState {
                 "protocol_version": PROTOCOL_VERSION_V2,
                 "kill_switch_engaged": kill_switch_engaged,
                 "kill_switch_epoch": kill_switch_epoch.to_string(),
+                "full_access_enabled": self.full_access_enabled() && !kill_switch_engaged,
                 "connect_mode": self.connect_mode,
                 "active_p2p_state": p2p_state,
                 "p2p_rtt_ms": p2p_rtt_ms,

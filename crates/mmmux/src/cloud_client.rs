@@ -177,6 +177,7 @@ pub fn run_login(args: &[String]) -> Result<String, String> {
     login(options, &CloudCredentials::path()?)
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn pair_from_tray(token: String) -> Result<(), String> {
     login(
         LoginOptions {

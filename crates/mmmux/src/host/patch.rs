@@ -123,14 +123,18 @@ pub(super) fn parse(args: &Value, runtime: &HostV2Runtime) -> Result<Vec<FilePat
             ));
         }
         let path = cwd.join(relative_path);
-        let reject_path = |message| ("path_denied", format!("{}: {message}", path.display()));
-        let (root, _) = resolve_workspace_root_and_rel_segments(&path.to_string_lossy(), runtime)
-            .map_err(reject_path)?;
-        let canonical = SensitivePathGuard::check_path(&path).map_err(reject_path)?;
-        if !canonical.starts_with(&root.canonical_path) {
-            return Err(reject_path(
-                "resolves outside authorized workspace".to_owned(),
-            ));
+        let full_access = runtime.is_full_host_access_active(super::unix_now());
+        if !full_access {
+            let reject_path = |message| ("path_denied", format!("{}: {message}", path.display()));
+            let (root, _) =
+                resolve_workspace_root_and_rel_segments(&path.to_string_lossy(), runtime)
+                    .map_err(reject_path)?;
+            let canonical = SensitivePathGuard::check_path(&path).map_err(reject_path)?;
+            if !canonical.starts_with(&root.canonical_path) {
+                return Err(reject_path(
+                    "resolves outside authorized workspace".to_owned(),
+                ));
+            }
         }
         if !seen.insert(path.clone()) || files.len() >= MAX_FILES {
             return Err((
@@ -379,6 +383,72 @@ pub(super) async fn apply(
     cancel: watch::Receiver<bool>,
 ) -> Result<Vec<PathBuf>, PatchError> {
     let files = parse(args, runtime)?;
+    if runtime.is_full_host_access_active(super::unix_now()) {
+        let mut updates = Vec::with_capacity(files.len());
+        for file in files {
+            if runtime.guard.kill_switch.is_engaged() || *cancel.borrow() {
+                return Err((
+                    "kill_switch_engaged",
+                    format!("{}: patch aborted", file.path.display()),
+                ));
+            }
+            let fail = |code, message| (code, format!("{}: {message}", file.path.display()));
+            let updated = match file.operation {
+                Operation::Delete => {
+                    if !file.path.exists() {
+                        return Err(fail("not_found", "file does not exist".into()));
+                    }
+                    let old_bytes = std::fs::read(&file.path)
+                        .map_err(|e| fail("io_error", format!("read failed: {e}")))?;
+                    let old_text = String::from_utf8(old_bytes)
+                        .map_err(|_| fail("patch_invalid", "file is not valid UTF-8".into()))?;
+                    let _ = apply_text(&file.hunks, &old_text).map_err(|m| ("patch_invalid", m))?;
+                    None
+                }
+                Operation::Create => {
+                    if file.path.exists() {
+                        return Err(fail("already_exists", "file already exists".into()));
+                    }
+                    let new_text = apply_text(&file.hunks, "").map_err(|m| ("patch_invalid", m))?;
+                    Some(new_text.into_bytes())
+                }
+                Operation::Edit => {
+                    let old_bytes = std::fs::read(&file.path)
+                        .map_err(|e| fail("io_error", format!("read failed: {e}")))?;
+                    let old_text = String::from_utf8(old_bytes)
+                        .map_err(|_| fail("patch_invalid", "file is not valid UTF-8".into()))?;
+                    let new_text =
+                        apply_text(&file.hunks, &old_text).map_err(|m| ("patch_invalid", m))?;
+                    Some(new_text.into_bytes())
+                }
+            };
+            updates.push((file.path, updated));
+        }
+        let mut paths = Vec::with_capacity(updates.len());
+        for (path, content) in updates {
+            if let Some(bytes) = content {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        (
+                            "io_error",
+                            format!("{}: create parent dir: {e}", path.display()),
+                        )
+                    })?;
+                }
+                std::fs::write(&path, &bytes)
+                    .map_err(|e| ("io_error", format!("{}: write failed: {e}", path.display())))?;
+            } else {
+                std::fs::remove_file(&path).map_err(|e| {
+                    (
+                        "io_error",
+                        format!("{}: delete failed: {e}", path.display()),
+                    )
+                })?;
+            }
+            paths.push(path);
+        }
+        return Ok(paths);
+    }
     let mut leases = BTreeMap::new();
     let mut dir_locks = BTreeMap::new();
     let mut targets = Vec::new();

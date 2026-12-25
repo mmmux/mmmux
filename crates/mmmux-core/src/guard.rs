@@ -1046,6 +1046,7 @@ pub struct LocalGuardPipeline {
     pub tier3: Arc<Tier3AsyncApprovalCoordinator>,
     #[cfg(unix)]
     trusted_session_folders: Mutex<Vec<TrustedSessionFolder>>,
+    local_full_access: std::sync::atomic::AtomicBool,
 }
 
 impl LocalGuardPipeline {
@@ -1074,7 +1075,18 @@ impl LocalGuardPipeline {
             tier3: Arc::new(Tier3AsyncApprovalCoordinator::default()),
             #[cfg(unix)]
             trusted_session_folders: Mutex::new(Vec::new()),
+            local_full_access: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn set_local_full_access(&self, enabled: bool) {
+        self.local_full_access
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_local_full_access(&self) -> bool {
+        self.local_full_access
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Eagerly authorize and pin `raw` workspace root from `/` (`O_NOFOLLOW`),
@@ -1910,6 +1922,17 @@ impl LocalGuardPipeline {
             AuthzDecision::UnknownTool { tool_name } => {
                 return Ok(GuardOutcome::RejectedUnknownTool(tool_name));
             }
+        }
+
+        // Gate 1.5: Full Host Access (explicitly consented via Cloud EntitlementTicket or local CLI flag).
+        // Gate 0 (Kill Switch) and Gate 1 (entitlement / unknown tool) remain enforced above.
+        if self.is_local_full_access()
+            || ticket.is_some_and(|t| {
+                t.is_active_at(now_unix)
+                    && t.has_capability(mmmux_proto::entitlement::Capability::FullHostAccess)
+            })
+        {
+            return Ok(GuardOutcome::AllowedTier1Workspace);
         }
 
         // Gate 2: SensitivePathGuard across EVERY target path

@@ -2146,7 +2146,22 @@ impl HostV2Runtime {
         if let Ok(mut g) = self.ipc_state.entitlement.write() {
             *g = ticket;
         }
+        let active = self.is_full_host_access_active(unix_now());
+        self.ipc_state.set_full_access_enabled(active);
         self.pty_attach.notify_policy_change();
+    }
+
+    pub fn is_full_host_access_active(&self, now_unix: u64) -> bool {
+        if self.guard.kill_switch.is_engaged() {
+            return false;
+        }
+        if self.guard.is_local_full_access() {
+            return true;
+        }
+        self.entitlement.read().is_ok_and(|t| {
+            t.is_active_at(now_unix)
+                && t.has_capability(mmmux_proto::entitlement::Capability::FullHostAccess)
+        })
     }
 
     /// Return MCP `tools/list` JSON definitions for the Consumer 6-Tool profile.
@@ -2686,7 +2701,15 @@ impl HostV2Runtime {
                     "dispatch_agent" | "mmmux_prompt" => "Dispatch an agent",
                     _ => "Use a workstation tool",
                 };
+                #[cfg(unix)]
                 let device_name = crate::cloud_client::hostname();
+                #[cfg(not(unix))]
+                let device_name = std::env::var("COMPUTERNAME")
+                    .or_else(|_| std::env::var("HOSTNAME"))
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| device_id.to_owned());
                 let guard_deeplink = format!("mmmux://guard?approval_id={approval_id}");
                 let guard_panel_hint =
                     format!("Open Guard on {device_id} ({device_name}) to review this request.");
@@ -3177,10 +3200,25 @@ fn workspace_command_dir(
 ) -> Result<PathBuf, (&'static str, String)> {
     let cwd = match args.get("cwd") {
         None => None,
-        Some(Value::String(value)) if !value.trim().is_empty() => Some(Path::new(value)),
+        Some(Value::String(value)) if !value.trim().is_empty() => Some(value.trim()),
         _ => return Err(("invalid_params", "cwd must be a non-empty path".into())),
     };
-    if let Some(path) = cwd.filter(|path| path.is_absolute()) {
+    if runtime.is_full_host_access_active(unix_now()) {
+        if let Some(raw) = cwd {
+            return expand_full_host_path(raw).map_err(|e| ("invalid_params", e));
+        }
+        if let Ok(roots) = runtime.guard.authorized_workspaces.lock()
+            && let Some(first) = roots.first()
+        {
+            return Ok(first.clone());
+        }
+        if let Some(home) = real_user_home_dir() {
+            return Ok(home);
+        }
+        return std::env::current_dir().map_err(|e| ("io_error", format!("current_dir: {e}")));
+    }
+    let cwd_path = cwd.map(Path::new);
+    if let Some(path) = cwd_path.filter(|path| path.is_absolute()) {
         return Ok(path.to_owned());
     }
     let roots = runtime
@@ -3191,7 +3229,7 @@ fn workspace_command_dir(
     let root = roots
         .first()
         .ok_or(("path_denied", "no authorized workspaces configured".into()))?;
-    Ok(cwd.map_or_else(|| root.clone(), |path| root.join(path)))
+    Ok(cwd_path.map_or_else(|| root.clone(), |path| root.join(path)))
 }
 
 #[cfg(unix)]
@@ -4165,6 +4203,508 @@ pub async fn execute_local_sandboxed_mcp_tool(
     execute_local_sandboxed_mcp_tool_with_proof(compiled, runtime, None, cancel_rx).await
 }
 
+fn real_user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn expand_full_host_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty path".to_owned());
+    }
+    if trimmed == "~" {
+        return real_user_home_dir().ok_or_else(|| "HOME is not set".to_owned());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        let home = real_user_home_dir().ok_or_else(|| "HOME is not set".to_owned())?;
+        return Ok(home.join(rest));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+async fn execute_full_host_access_tool(
+    req_id: Value,
+    name: &str,
+    args: &Value,
+    runtime: &HostV2Runtime,
+    cancel_rx: watch::Receiver<bool>,
+) -> Option<Value> {
+    match name {
+        "mmmux_fs_list" => {
+            let Some(raw) = args.get("path").and_then(Value::as_str) else {
+                return Some(mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "mmmux_fs_list requires path",
+                ));
+            };
+            let target = match expand_full_host_path(raw) {
+                Ok(p) => p,
+                Err(e) => return Some(mcp_tool_error(req_id, "invalid_params", e)),
+            };
+            let iter = match std::fs::read_dir(&target) {
+                Ok(d) => d,
+                Err(e) => {
+                    return Some(mcp_tool_error(req_id, "io_error", format!("read_dir: {e}")));
+                }
+            };
+            let mut entries = Vec::new();
+            for entry in iter.flatten().take(500) {
+                let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+                entries.push(json!({
+                    "name": entry.file_name().to_string_lossy(),
+                    "is_dir": is_dir,
+                }));
+            }
+            Some(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_owned()) }],
+                "structuredContent": { "path": target.display().to_string(), "entries": entries }
+            }))
+        }
+        "mmmux_fs_grep" => {
+            let (Some(root_raw), Some(pattern)) = (grep_root(args), args["pattern"].as_str())
+            else {
+                return Some(mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "mmmux_fs_grep requires root or path, and pattern",
+                ));
+            };
+            let target = match expand_full_host_path(root_raw) {
+                Ok(p) => p,
+                Err(e) => return Some(mcp_tool_error(req_id, "invalid_params", e)),
+            };
+            let iter = match std::fs::read_dir(&target) {
+                Ok(d) => d,
+                Err(e) => {
+                    return Some(mcp_tool_error(req_id, "io_error", format!("read_dir: {e}")));
+                }
+            };
+            let mut matches = Vec::new();
+            for entry in iter.flatten() {
+                if matches.len() >= 200 {
+                    break;
+                }
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                let p = entry.path();
+                if let Ok(text) = std::fs::read_to_string(&p) {
+                    for (idx, line) in text.lines().enumerate() {
+                        if line.contains(pattern) {
+                            matches.push(json!({
+                                "path": p.display().to_string(),
+                                "line": idx + 1,
+                                "text": line,
+                            }));
+                            if matches.len() >= 200 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&matches).unwrap_or_else(|_| "[]".to_owned()) }],
+                "structuredContent": { "matches": matches }
+            }))
+        }
+        "mmmux_fs_read" => {
+            let reads = match args.get("reads") {
+                Some(Value::Array(reads)) => reads.as_slice(),
+                None if args.get("path").is_some() => std::slice::from_ref(args),
+                _ => {
+                    return Some(mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "mmmux_fs_read requires path or reads[]",
+                    ));
+                }
+            };
+            let mut out = Vec::new();
+            for item in reads.iter().take(10) {
+                let Some(raw) = item.get("path").and_then(Value::as_str) else {
+                    return Some(mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "read entry missing path",
+                    ));
+                };
+                let target = match expand_full_host_path(raw) {
+                    Ok(p) => p,
+                    Err(e) => return Some(mcp_tool_error(req_id, "invalid_params", e)),
+                };
+                let text = match std::fs::read_to_string(&target) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return Some(mcp_tool_error(req_id, "io_error", format!("read: {e}")));
+                    }
+                };
+                let lines: Vec<&str> = text.lines().collect();
+                let start = item
+                    .get("start_line")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                let end = item
+                    .get("end_line")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(lines.len())
+                    .min(lines.len());
+                let slice = if start <= end && start >= 1 {
+                    lines[start - 1..end].join("\n")
+                } else {
+                    String::new()
+                };
+                out.push(json!({
+                    "path": target.display().to_string(),
+                    "content": slice,
+                }));
+            }
+            Some(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".to_owned()) }],
+                "structuredContent": { "files": out }
+            }))
+        }
+        "mmmux_fs_write" => {
+            let (Some(raw), Some(content)) = (
+                args.get("path").and_then(Value::as_str),
+                args.get("content").and_then(Value::as_str),
+            ) else {
+                return Some(mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "mmmux_fs_write requires path and content",
+                ));
+            };
+            let overwrite = args
+                .get("overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let target = match expand_full_host_path(raw) {
+                Ok(p) => p,
+                Err(e) => return Some(mcp_tool_error(req_id, "invalid_params", e)),
+            };
+            if !overwrite && target.exists() {
+                return Some(mcp_tool_error(
+                    req_id,
+                    "already_exists",
+                    "file already exists and overwrite is false",
+                ));
+            }
+            if let Some(parent) = target.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return Some(mcp_tool_error(
+                    req_id,
+                    "io_error",
+                    format!("create_dir_all: {e}"),
+                ));
+            }
+            if let Err(e) = std::fs::write(&target, content.as_bytes()) {
+                return Some(mcp_tool_error(req_id, "io_error", format!("write: {e}")));
+            }
+            Some(json!({
+                "content": [{ "type": "text", "text": format!("wrote {} bytes to {}", content.len(), target.display()) }],
+                "structuredContent": { "ok": true, "path": target.display().to_string(), "bytes": content.len() }
+            }))
+        }
+        "mmmux_fs_edit" => {
+            let (Some(raw), Some(old_s), Some(new_s)) = (
+                args.get("path").and_then(Value::as_str),
+                args.get("old_text")
+                    .or_else(|| args.get("old_string"))
+                    .and_then(Value::as_str),
+                args.get("new_text")
+                    .or_else(|| args.get("new_string"))
+                    .and_then(Value::as_str),
+            ) else {
+                return Some(mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "mmmux_fs_edit requires path and an old/new text pair",
+                ));
+            };
+            if old_s.is_empty() {
+                return Some(mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "mmmux_fs_edit requires non-empty old_string",
+                ));
+            }
+            let replace_all = args
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let target = match expand_full_host_path(raw) {
+                Ok(p) => p,
+                Err(e) => return Some(mcp_tool_error(req_id, "invalid_params", e)),
+            };
+            let text = match std::fs::read_to_string(&target) {
+                Ok(t) => t,
+                Err(e) => return Some(mcp_tool_error(req_id, "io_error", format!("read: {e}"))),
+            };
+            let count = text.matches(old_s).count();
+            if count == 0 {
+                return Some(mcp_tool_error(
+                    req_id,
+                    "edit_no_match",
+                    "old_string not found",
+                ));
+            }
+            if !replace_all && count > 1 {
+                return Some(mcp_tool_error(
+                    req_id,
+                    "edit_ambiguous",
+                    format!("old_string matched {count} times; pass replace_all=true"),
+                ));
+            }
+            let updated = if replace_all {
+                text.replace(old_s, new_s)
+            } else {
+                text.replacen(old_s, new_s, 1)
+            };
+            if let Err(e) = std::fs::write(&target, updated.as_bytes()) {
+                return Some(mcp_tool_error(req_id, "io_error", format!("write: {e}")));
+            }
+            Some(json!({
+                "content": [{ "type": "text", "text": format!("edited {}", target.display()) }],
+                "structuredContent": { "ok": true, "path": target.display().to_string(), "replacements": if replace_all { count } else { 1 } }
+            }))
+        }
+        "mmmux_exec" | "mmmux_exec_start" | "mmmux_git" => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt as _;
+
+                let background = name == "mmmux_exec_start";
+                let git_read_only = name == "mmmux_git";
+                let (cwd, command, timeout) = if background {
+                    let (Some(command), Some(root)) =
+                        (args["command"].as_str(), args["root"].as_str())
+                    else {
+                        return Some(mcp_tool_error(
+                            req_id,
+                            "invalid_params",
+                            "mmmux_exec_start requires command and root",
+                        ));
+                    };
+                    let cwd = match expand_full_host_path(root) {
+                        Ok(p) => p,
+                        Err(e) => return Some(mcp_tool_error(req_id, "invalid_params", e)),
+                    };
+                    (cwd, Some(command), None)
+                } else if git_read_only {
+                    let cwd = match workspace_command_dir(args, runtime) {
+                        Ok(p) => p,
+                        Err((code, msg)) => return Some(mcp_tool_error(req_id, code, msg)),
+                    };
+                    (cwd, None, Some(Duration::from_secs(30)))
+                } else {
+                    let cwd = match workspace_command_dir(args, runtime) {
+                        Ok(p) => p,
+                        Err((code, msg)) => return Some(mcp_tool_error(req_id, code, msg)),
+                    };
+                    let (command, timeout) = match synchronous_command(args) {
+                        Ok(v) => v,
+                        Err(msg) => return Some(mcp_tool_error(req_id, "invalid_params", msg)),
+                    };
+                    (cwd, Some(command), Some(timeout))
+                };
+
+                if runtime.guard.kill_switch.is_engaged() || *cancel_rx.borrow() {
+                    return Some(mcp_tool_error(
+                        req_id,
+                        "kill_switch_engaged",
+                        "shell execution aborted before spawn",
+                    ));
+                }
+
+                let mut cmd = if git_read_only {
+                    let action = match args["action"].as_str() {
+                        Some(a @ ("status" | "diff" | "log")) => a,
+                        _ => {
+                            return Some(mcp_tool_error(
+                                req_id,
+                                "invalid_params",
+                                "mmmux_git action must be status, diff or log",
+                            ));
+                        }
+                    };
+                    let mut c = std::process::Command::new("git");
+                    c.args(["-C", ".", "--no-pager", "--literal-pathspecs"]);
+                    match action {
+                        "status" => {
+                            c.args(["status", "--short", "--branch"]);
+                        }
+                        "diff" => {
+                            c.arg("diff");
+                            if args["staged"].as_bool().unwrap_or(false) {
+                                c.arg("--cached");
+                            }
+                        }
+                        "log" => {
+                            let n = args["max_count"].as_u64().unwrap_or(20).clamp(1, 200);
+                            c.args(["log", &format!("-n{n}"), "--oneline"]);
+                        }
+                        _ => {}
+                    }
+                    if let Some(p) = args
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        let expanded = match expand_full_host_path(p) {
+                            Ok(ep) => ep,
+                            Err(e) => return Some(mcp_tool_error(req_id, "invalid_params", e)),
+                        };
+                        c.arg("--").arg(expanded);
+                    }
+                    c
+                } else {
+                    let mut c = std::process::Command::new("/bin/sh");
+                    c.args(["-c", command.unwrap_or("")]);
+                    c
+                };
+                cmd.current_dir(&cwd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .process_group(0);
+                for (k, _) in std::env::vars_os() {
+                    if let Some(env_name) = k.to_str()
+                        && env_name.starts_with("MMMUX_")
+                    {
+                        cmd.env_remove(&k);
+                    }
+                }
+
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Some(mcp_tool_error(
+                            req_id,
+                            "exec_spawn_failed",
+                            format!("spawn: {e}"),
+                        ));
+                    }
+                };
+                let pgid = child.id() as libc::pid_t;
+                let output_limit = if background { 256 * 1024 } else { 32 * 1024 };
+                let Ok((out_buf, out_handle)) =
+                    spawn_nonblocking_pipe_collector(child.stdout.take(), output_limit)
+                else {
+                    let _ = terminate_and_verify_pgid(pgid, &mut child, false).await;
+                    return Some(mcp_tool_error(
+                        req_id,
+                        "exec_pipe_init_failed",
+                        "stdout pipe init failed",
+                    ));
+                };
+                let Ok((err_buf, err_handle)) =
+                    spawn_nonblocking_pipe_collector(child.stderr.take(), output_limit)
+                else {
+                    let _ = terminate_and_verify_pgid(pgid, &mut child, false).await;
+                    return Some(mcp_tool_error(
+                        req_id,
+                        "exec_pipe_init_failed",
+                        "stderr pipe init failed",
+                    ));
+                };
+
+                let mut kill_switch_changes = runtime.guard.kill_switch.subscribe();
+                let mut cancel_rx = cancel_rx;
+                let timeout_dur = timeout.unwrap_or(Duration::from_secs(30));
+                let sleep_fut = tokio::time::sleep(timeout_dur);
+                tokio::pin!(sleep_fut);
+                let mut poll_tick = tokio::time::interval(Duration::from_millis(20));
+                poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+                let (status_opt, aborted_reason) = loop {
+                    if runtime.guard.kill_switch.is_engaged() || *cancel_rx.borrow() {
+                        let _ = terminate_and_verify_pgid(pgid, &mut child, false).await;
+                        break (None, Some("kill_switch_engaged"));
+                    }
+                    match child.try_wait() {
+                        Ok(Some(st)) => break (Some(st), None),
+                        Ok(None) => {}
+                        Err(_) => break (None, Some("exec_wait_failed")),
+                    }
+                    tokio::select! {
+                        _ = &mut sleep_fut => {
+                            let _ = terminate_and_verify_pgid(pgid, &mut child, false).await;
+                            break (None, Some("exec_timeout"));
+                        }
+                        _ = kill_switch_changes.changed() => {
+                            if runtime.guard.kill_switch.is_engaged() {
+                                let _ = terminate_and_verify_pgid(pgid, &mut child, false).await;
+                                break (None, Some("kill_switch_engaged"));
+                            }
+                        }
+                        _ = cancel_rx.changed() => {
+                            if *cancel_rx.borrow() {
+                                let _ = terminate_and_verify_pgid(pgid, &mut child, false).await;
+                                break (None, Some("exec_cancelled"));
+                            }
+                        }
+                        _ = poll_tick.tick() => {}
+                    }
+                };
+                if let Some(h) = out_handle {
+                    let _ = tokio::time::timeout(Duration::from_millis(250), h).await;
+                }
+                if let Some(h) = err_handle {
+                    let _ = tokio::time::timeout(Duration::from_millis(250), h).await;
+                }
+                if let Some(reason) = aborted_reason {
+                    return Some(mcp_tool_error(
+                        req_id,
+                        reason,
+                        format!("command aborted: {reason}"),
+                    ));
+                }
+                let stdout_str = out_buf
+                    .lock()
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                let stderr_str = err_buf
+                    .lock()
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                let code = status_opt.and_then(|s| s.code()).unwrap_or(-1);
+                Some(json!({
+                    "content": [{ "type": "text", "text": if stdout_str.is_empty() { stderr_str.clone() } else { stdout_str.clone() } }],
+                    "structuredContent": {
+                        "exit_code": code,
+                        "stdout": stdout_str,
+                        "stderr": stderr_str,
+                        "full_access": true
+                    }
+                }))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (runtime, cancel_rx);
+                Some(mcp_tool_error(
+                    req_id,
+                    "unsupported_platform",
+                    "full access shell exec requires Unix",
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Descriptor-relative (`openat` + `O_NOFOLLOW`) FS executor + OS-isolated (`sandbox-exec` + PGID)
 /// child command executor requiring an explicit Gate 4/5 [`ExecAuthorizationProof`] for shell exec.
 pub async fn execute_local_sandboxed_mcp_tool_with_proof(
@@ -4184,6 +4724,14 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
         .unwrap_or_else(|| json!({}));
     #[cfg(not(unix))]
     let _ = (runtime, &args);
+
+    if runtime.is_full_host_access_active(unix_now())
+        && let Some(resp) =
+            execute_full_host_access_tool(req_id.clone(), name, &args, runtime, cancel_rx.clone())
+                .await
+    {
+        return resp;
+    }
 
     match name {
         "mmmux_fs_list" => {
@@ -6865,6 +7413,8 @@ pub struct ServeCliArgs {
     pub socket_dir: PathBuf,
     pub cloud: CloudMode,
     pub allow_exec: bool,
+    pub full_access: bool,
+    pub accept_full_access_risk: bool,
     pub ws_url: Option<String>,
     pub device_id: String,
     pub tenant_id: String,
@@ -6878,6 +7428,12 @@ pub struct ServeCliArgs {
 
 impl ServeCliArgs {
     fn validate_allow_exec(&self) -> Result<(), String> {
+        if self.full_access && !self.accept_full_access_risk {
+            return Err(
+                "--full-access requires --i-accept-full-access-risk. Attackers may attempt to steal your data or trick the model into taking unintended actions, including destroying data."
+                    .into(),
+            );
+        }
         if self.allow_exec && (self.cloud != CloudMode::Required || self.workspaces.is_empty()) {
             return Err(
                 "--allow-exec requires --cloud and at least one explicit --workspace".into(),
@@ -7036,6 +7592,8 @@ pub fn parse_public_v2_cli(
             let mut socket_dir = None;
             let mut cloud = CloudMode::Auto;
             let mut allow_exec = false;
+            let mut full_access = false;
+            let mut accept_full_access_risk = false;
             let mut ws_url = None;
             let mut device_id = "dev_local".to_owned();
             let mut tenant_id = "ten_local".to_owned();
@@ -7070,6 +7628,14 @@ pub fn parse_public_v2_cli(
                     }
                     "--allow-exec" => {
                         allow_exec = true;
+                        i += 1;
+                    }
+                    "--full-access" => {
+                        full_access = true;
+                        i += 1;
+                    }
+                    "--i-accept-full-access-risk" => {
+                        accept_full_access_risk = true;
                         i += 1;
                     }
                     "--socket-dir" => {
@@ -7134,6 +7700,8 @@ pub fn parse_public_v2_cli(
                 socket_dir,
                 cloud,
                 allow_exec,
+                full_access,
+                accept_full_access_risk,
                 ws_url,
                 device_id,
                 tenant_id,
@@ -7628,6 +8196,10 @@ async fn run_prepared_serve(
         .map_err(|e| format!("create socket dir {}: {e}", args.socket_dir.display()))?;
     let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
     let runtime = Arc::new(HostV2Runtime::new(slot, Some(device_id.clone())));
+    if args.full_access && args.accept_full_access_risk {
+        runtime.guard.set_local_full_access(true);
+        runtime.ipc_state.set_full_access_enabled(true);
+    }
     configure_serve_workspaces(&runtime, &args)?;
     runtime.install_default_udp_data_handler();
     runtime.install_workspace_revocation_handler();
@@ -10650,6 +11222,8 @@ mod tests {
         let serve_args = ServeCliArgs {
             cloud: CloudMode::Auto,
             allow_exec: false,
+            full_access: false,
+            accept_full_access_risk: false,
             socket_dir: root_dir.clone(),
             ws_url: Some(format!("ws://{ws_addr}/v2/ws")),
             device_id: "dev_srv".to_owned(),
@@ -11411,6 +11985,8 @@ mod tests {
                 ServeCliArgs {
                     cloud: CloudMode::LocalOnly,
                     allow_exec: false,
+                    full_access: false,
+                    accept_full_access_risk: false,
                     socket_dir: root.join("sock"),
                     ws_url: None,
                     device_id: "dev_sym".to_owned(),
@@ -12120,5 +12696,144 @@ mod tests {
             "expected 0 unacked events, got {remaining:?}"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn full_host_access_hot_toggle_and_kill_switch_revert() {
+        let now = unix_now();
+        let root = std::env::temp_dir().join(format!(
+            "mmmux_full_access_test_{}_{}",
+            std::process::id(),
+            now
+        ));
+        let ws = root.join("ws");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let ws_canon = std::fs::canonicalize(&ws).unwrap();
+        let outside_file = outside.join("unrestricted.txt");
+
+        let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let rt = Arc::new(HostV2Runtime::new(slot, Some("dev_fa".to_owned())));
+        rt.authorize_workspace(&ws_canon).unwrap();
+
+        let personal_ticket = EntitlementTicket {
+            v: 1,
+            kid: "k1".to_owned(),
+            jti: "jti_personal".to_owned(),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: "ten_fa".to_owned(),
+            tier: PlanTier::Personal,
+            max_devices: 3,
+            device_rank: 1,
+            capabilities: EntitlementTicket::personal_capabilities(),
+            iat: now,
+            exp: now + 3600,
+            offline_grace_until: now + 86400,
+        };
+        rt.update_ticket(personal_ticket.clone());
+        assert!(!rt.is_full_host_access_active(now));
+        assert!(!rt.ipc_state.full_access_enabled());
+
+        // 1. Default sandboxed ticket refuses writing outside workspace.
+        let (_tx, cancel_rx) = watch::channel(false);
+        let res_blocked = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({
+                "id": 1,
+                "params": {
+                    "name": "mmmux_fs_write",
+                    "arguments": {
+                        "path": outside_file.to_string_lossy(),
+                        "content": "blocked",
+                        "overwrite": true
+                    }
+                }
+            }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        assert_eq!(res_blocked["result"]["isError"], true);
+
+        // 2. Hot-unlock ticket with Capability::FullHostAccess permits outside FS + unsandboxed exec.
+        let mut full_ticket = personal_ticket.clone();
+        full_ticket.jti = "jti_full".to_owned();
+        full_ticket.capabilities.push(Capability::FullHostAccess);
+        rt.update_ticket(full_ticket);
+        assert!(rt.is_full_host_access_active(now));
+        assert!(rt.ipc_state.full_access_enabled());
+
+        let res_write = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({
+                "id": 2,
+                "params": {
+                    "name": "mmmux_fs_write",
+                    "arguments": {
+                        "path": outside_file.to_string_lossy(),
+                        "content": "full_access_ok",
+                        "overwrite": true
+                    }
+                }
+            }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        assert_eq!(res_write["structuredContent"]["ok"], true);
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            "full_access_ok"
+        );
+
+        #[cfg(unix)]
+        {
+            let res_exec = execute_local_sandboxed_mcp_tool_with_proof(
+                json!({
+                    "id": 3,
+                    "params": {
+                        "name": "mmmux_exec",
+                        "arguments": {
+                            "cwd": outside.to_string_lossy(),
+                            "command": "pwd"
+                        }
+                    }
+                }),
+                &rt,
+                None,
+                cancel_rx.clone(),
+            )
+            .await;
+            assert_eq!(res_exec["structuredContent"]["exit_code"], 0);
+            assert_eq!(res_exec["structuredContent"]["full_access"], true);
+        }
+
+        // 3. Kill Switch immediately revokes Full Host Access, and downgraded ticket restores sandbox.
+        rt.guard.kill_switch.engage();
+        assert!(!rt.is_full_host_access_active(now));
+        rt.guard.kill_switch.resume();
+        rt.update_ticket(personal_ticket);
+        assert!(!rt.is_full_host_access_active(now));
+        assert!(!rt.ipc_state.full_access_enabled());
+
+        let res_reblocked = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({
+                "id": 4,
+                "params": {
+                    "name": "mmmux_fs_read",
+                    "arguments": {
+                        "path": outside_file.to_string_lossy()
+                    }
+                }
+            }),
+            &rt,
+            None,
+            cancel_rx,
+        )
+        .await;
+        assert_eq!(res_reblocked["result"]["isError"], true);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

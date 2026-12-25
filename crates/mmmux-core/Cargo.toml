@@ -1,6 +1,6 @@
 [package]
 name = "mmmux-core"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 license = "MIT"
 description = "mmmux v2.0 core engine: brand manifest, v1-to-v2 atomic migrator, consumer facade, 3-tier guard, and v1.7.1 direct pool port"
