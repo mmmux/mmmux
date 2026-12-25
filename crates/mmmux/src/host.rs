@@ -65,7 +65,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -3701,7 +3701,7 @@ fn commit_atomic_temp_in_dir(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn pgid_is_alive(pgid: libc::pid_t) -> bool {
     if pgid <= 1 {
         return false;
@@ -3713,10 +3713,10 @@ fn pgid_is_alive(pgid: libc::pid_t) -> bool {
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 type PipeCollector = (Arc<Mutex<Vec<u8>>>, Option<tokio::task::JoinHandle<()>>);
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn spawn_nonblocking_pipe_collector(
     pipe: Option<impl Into<std::os::unix::io::OwnedFd>>,
     limit: usize,
@@ -3785,7 +3785,7 @@ fn spawn_nonblocking_pipe_collector(
     Ok((buf, Some(handle)))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 async fn terminate_and_verify_pgid(
     pgid: libc::pid_t,
     child: &mut std::process::Child,

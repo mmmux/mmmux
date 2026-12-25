@@ -1,6 +1,6 @@
 [package]
 name = "mmmux-proto"
-version = "2.1.1"
+version = "2.1.2"
 edition = "2024"
 license = "MIT"
 description = "mmmux v2 wire protocol extensions, Ed25519 entitlement tickets, and dual-point tool authorizer"
