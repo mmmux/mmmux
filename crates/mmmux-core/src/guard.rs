@@ -1976,10 +1976,16 @@ impl LocalGuardPipeline {
             );
 
         // Gate 3: Tier 1 Workspace Fast-Pass
-        let is_pathless_discovery = matches!(
+        let skill_is_readonly = tool_name == "mmmux_skill"
+            && matches!(
+                args.get("action").and_then(Value::as_str),
+                None | Some("read" | "list" | "manifest")
+            );
+        let is_pathless_discovery = (matches!(
             tool_name,
             "list_computers" | "mmmux_devices" | "mmmux_methods" | "mmmux_inspect" | "mmmux_since"
-        ) && canonical_paths.is_empty();
+        ) || skill_is_readonly)
+            && canonical_paths.is_empty();
 
         let all_inside_workspace = {
             let roots = self

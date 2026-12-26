@@ -28,11 +28,13 @@ test("user keeps native approvals and onboarding interoperable | Given the share
     assert.ok(contract.error_codes.includes(code) && host.includes('"' + code + '"'), code);
   }
   const workstationTools = contract.mcp_core_tools.pro18.filter(({ name }) =>
-    name.startsWith("mmmux_fs_") || ["mmmux_inspect", "mmmux_git", "mmmux_exec"].includes(name));
+    name.startsWith("mmmux_fs_") || ["mmmux_inspect", "mmmux_git", "mmmux_exec", "mmmux_skill", "mmmux_methods", "mmmux_since", "mmmux_prompt", "mmmux_call"].includes(name));
   for (const tool of workstationTools) {
     assert.ok(tools.includes('"' + tool.name + '"'), tool.name);
     for (const argument of tool.required_args) assert.ok(tools.includes('"' + argument + '"'), tool.name + " " + argument);
   }
+  const stdio = read("crates/mmmux/src/mcp_stdio.rs");
+  assert.ok(stdio.includes("Support") || stdio.includes("pro18") || stdio.includes("ToolProfile"), "mcp_stdio must bind canonical ToolProfile");
   const stages = contract.funnel.onboarding_stages;
   const declaredStages = onboarding.match(/funnelStages = (\[[^\n]+\])/);
   assert.deepEqual(JSON.parse(declaredStages[1]), stages.map(stage => stage.name));

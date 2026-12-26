@@ -11,6 +11,9 @@ use futures_util::{SinkExt as _, StreamExt as _};
 #[cfg(unix)]
 use mmmux_core::brand::BRAND_IPC_SOCKET_NAME;
 use mmmux_core::brand::{BRAND_CLI_ALIAS, BRAND_CLI_PRIMARY, BRAND_DAEMON};
+use mmmux_core::channel_adapter::{
+    ChannelAdapter as _, HcCliAdapter, HcTerminalInfo, TransitionMonitor,
+};
 use mmmux_core::consumer_facade::{
     AdaptiveCommandOutcome, DEFAULT_SYNC_COMMAND_BUDGET, ToolProfile, consumer_tool_definitions,
     execute_adaptive_command,
@@ -1627,6 +1630,8 @@ pub struct HostV2Runtime {
     pub pty_backend: Arc<LocalPtySessionRegistry>,
     pub pty_attach: Arc<PtyAttachHostManager>,
     pub bg_commands: Mutex<BTreeMap<String, BackgroundCommandEntry>>,
+    pub hc_monitor: Mutex<TransitionMonitor>,
+    pub hc_bin_override: RwLock<Option<String>>,
     #[cfg(unix)]
     active_exec_commands: Arc<Mutex<BTreeMap<u64, ActiveExecHandle>>>,
     #[cfg(target_os = "macos")]
@@ -1687,6 +1692,15 @@ impl HostV2Runtime {
             Arc::clone(&pty_backend) as Arc<dyn PtyTerminalBackend>,
         ));
         ipc_state.set_pty_attach(Some(Arc::clone(&pty_attach)));
+        let hc_monitor = Mutex::new(TransitionMonitor::new(
+            local_device_id
+                .clone()
+                .unwrap_or_else(|| "dev_local".to_owned()),
+            5_000,
+            15_000,
+            mmmux_proto::orchestration::TaskEventPayloadMode::CompactSummaryRedacted,
+            1,
+        ));
         Self {
             guard,
             entitlement,
@@ -1699,6 +1713,8 @@ impl HostV2Runtime {
             pty_backend,
             pty_attach,
             bg_commands: Mutex::new(BTreeMap::new()),
+            hc_monitor,
+            hc_bin_override: RwLock::new(None),
             #[cfg(unix)]
             active_exec_commands: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(target_os = "macos")]
@@ -3124,13 +3140,27 @@ pub fn compile_consumer_tool_request(
                         }
                     }
                 }),
-                "reply" | "stop" => {
-                    return Err(mcp_tool_error(
-                        req_id,
-                        "unsupported_action",
-                        format!("dispatch_agent action '{action}' is not supported yet"),
-                    ));
-                }
+                "reply" => json!({
+                    "name": "mmmux_call",
+                    "arguments": {
+                        "method": "mmmux.agent.task.reply",
+                        "params": {
+                            "task_id": args.get("task_id").cloned().unwrap_or(Value::Null),
+                            "target": args.get("target").cloned().unwrap_or(Value::Null),
+                            "message": args.get("message").or_else(|| args.get("instruction")).cloned().unwrap_or(Value::Null)
+                        }
+                    }
+                }),
+                "stop" => json!({
+                    "name": "mmmux_call",
+                    "arguments": {
+                        "method": "mmmux.agent.task.stop",
+                        "params": {
+                            "task_id": args.get("task_id").cloned().unwrap_or(Value::Null),
+                            "target": args.get("target").cloned().unwrap_or(Value::Null)
+                        }
+                    }
+                }),
                 _ => {
                     return Err(mcp_tool_error(
                         req_id,
@@ -4203,11 +4233,578 @@ pub async fn execute_local_sandboxed_mcp_tool(
     execute_local_sandboxed_mcp_tool_with_proof(compiled, runtime, None, cancel_rx).await
 }
 
+const EMBEDDED_SKILL_MD: &str = include_str!("../../../assets/mmmux-skill/SKILL.md");
+const EMBEDDED_SKILL_MANIFEST: &str = include_str!("../../../assets/mmmux-skill/manifest.json");
+const EMBEDDED_SKILL_REF_BACKENDS: &str =
+    include_str!("../../../assets/mmmux-skill/references/middleware-backends.md");
+const EMBEDDED_SKILL_REF_PROTOCOL: &str =
+    include_str!("../../../assets/mmmux-skill/references/orchestration-protocol.md");
+const EMBEDDED_SKILL_REF_CLIENTS: &str =
+    include_str!("../../../assets/mmmux-skill/references/upper-clients-and-mcp.md");
+
+fn discover_hc_adapter(runtime: &HostV2Runtime) -> Result<HcCliAdapter, String> {
+    if let Ok(g) = runtime.hc_bin_override.read()
+        && let Some(ref explicit) = *g
+    {
+        return Ok(HcCliAdapter {
+            binary: explicit.clone(),
+        });
+    }
+    if cfg!(test) {
+        return Err("hc disabled in unit tests unless hc_bin_override is set".to_owned());
+    }
+    HcCliAdapter::with_discovered()
+}
+
+fn hc_terminal_public_json(t: &HcTerminalInfo) -> Value {
+    let redacted_where = HcCliAdapter::redacted_where(t.where_label.as_deref());
+    json!({
+        "address": t.address,
+        "name": t.name,
+        "agent": t.agent,
+        "status": t.status,
+        "state": t.state,
+        "turn": t.turn,
+        "cwd": t.cwd,
+        "where": redacted_where,
+    })
+}
+
+fn resolve_hc_terminal_address(snap: &[HcTerminalInfo], query: &str) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    snap.iter()
+        .find(|t| t.address.eq_ignore_ascii_case(q))
+        .or_else(|| {
+            snap.iter()
+                .find(|t| t.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(q)))
+        })
+        .map(|t| t.address.clone())
+}
+
+fn is_shell_agent(agent: Option<&str>) -> bool {
+    matches!(agent, Some("zsh" | "bash" | "sh" | "fish" | "nu"))
+}
+
+fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Value> {
+    let Ok(snap) = hc.ls_json() else {
+        return Vec::new();
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let mut emitted = Vec::new();
+    if let Ok(mut mon) = runtime.hc_monitor.lock() {
+        for t in &snap.terminals {
+            let (status, confidence) = HcCliAdapter::map_status(t.status.as_deref());
+            let sample = mmmux_core::channel_adapter::ChannelSample {
+                task_id: format!("task_{}", t.address),
+                parent_session: t.parent.clone(),
+                turn_id: t.turn.map(|n| format!("turn_{n}")),
+                dispatch_id: None,
+                status,
+                confidence,
+                foreground_is_shell: is_shell_agent(t.agent.as_deref()),
+                prompt_visible: matches!(t.status.as_deref(), Some("idle" | "done")),
+                last_activity_ms: now_ms,
+                session_file_mtime_ms: None,
+                raw_summary: HcCliAdapter::redacted_where(t.where_label.as_deref())
+                    .or_else(|| t.status.clone()),
+            };
+            let addr_hash = t
+                .address
+                .bytes()
+                .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
+            let event_id = format!(
+                "01944200-0000-7000-8000-{:012x}",
+                (now_ms ^ addr_hash ^ (t.turn.unwrap_or(0).wrapping_mul(131))) & 0xffff_ffff_ffff
+            );
+            if let Some(ev) = mon.observe(
+                mmmux_proto::orchestration::TaskChannelKind::Hc,
+                &t.address,
+                &sample,
+                now_ms,
+                event_id,
+            ) {
+                let _ = runtime.ipc_state.publish_local_task_event(ev);
+            }
+            emitted.push(hc_terminal_public_json(t));
+        }
+    }
+    emitted
+}
+
+fn execute_mmmux_skill_tool(req_id: Value, args: &Value) -> Value {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("read")
+        .trim();
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let manifest: Value =
+        serde_json::from_str(EMBEDDED_SKILL_MANIFEST).unwrap_or_else(|_| json!({}));
+    let refs = [
+        "references/middleware-backends.md",
+        "references/orchestration-protocol.md",
+        "references/upper-clients-and-mcp.md",
+    ];
+    if action == "list" || action == "manifest" {
+        return json!({
+            "content": [{ "type": "text", "text": EMBEDDED_SKILL_MANIFEST }],
+            "structuredContent": {
+                "skill": "mmmux",
+                "manifest": manifest,
+                "references": refs,
+            }
+        });
+    }
+    let (file_name, body) = match name {
+        None | Some("SKILL.md") | Some("mmmux") => ("SKILL.md", EMBEDDED_SKILL_MD),
+        Some("manifest.json") => ("manifest.json", EMBEDDED_SKILL_MANIFEST),
+        Some("references/middleware-backends.md") | Some("middleware-backends") => (
+            "references/middleware-backends.md",
+            EMBEDDED_SKILL_REF_BACKENDS,
+        ),
+        Some("references/orchestration-protocol.md") | Some("orchestration-protocol") => (
+            "references/orchestration-protocol.md",
+            EMBEDDED_SKILL_REF_PROTOCOL,
+        ),
+        Some("references/upper-clients-and-mcp.md") | Some("upper-clients-and-mcp") => (
+            "references/upper-clients-and-mcp.md",
+            EMBEDDED_SKILL_REF_CLIENTS,
+        ),
+        Some(other) => {
+            return mcp_tool_error(
+                req_id,
+                "skill_not_found",
+                format!(
+                    "unknown mmmux_skill asset '{other}'; available: SKILL.md, manifest.json, {}",
+                    refs.join(", ")
+                ),
+            );
+        }
+    };
+    json!({
+        "content": [{ "type": "text", "text": body }],
+        "structuredContent": {
+            "skill": "mmmux",
+            "file": file_name,
+            "manifest": manifest,
+            "references": refs,
+            "content": body,
+        }
+    })
+}
+
+fn execute_mmmux_methods_tool() -> Value {
+    let methods = json!([
+        { "method": "mmmux.terminals.list", "params": {}, "description": "List live hc terminals and machines." },
+        { "method": "mmmux.terminals.get", "params": { "terminal": "string" }, "description": "Get live status of one hc terminal by address or name." },
+        { "method": "mmmux.terminals.read", "params": { "terminal": "string", "lines": "number?" }, "description": "Read recent terminal output tail." },
+        { "method": "mmmux.terminals.send", "params": { "terminal": "string", "text": "string" }, "description": "Send prompt/input to a terminal." },
+        { "method": "mmmux.terminals.interrupt", "params": { "terminal": "string" }, "description": "Interrupt active run in a terminal." },
+        { "method": "mmmux.agent.task.dispatch", "params": { "target": "string?", "agent": "string?", "instruction": "string" }, "description": "Dispatch task instruction to a local agent." },
+        { "method": "mmmux.agent.task.status", "params": { "task_id": "string?", "terminal": "string?" }, "description": "Inspect task or agent terminal status." },
+        { "method": "mmmux.agent.task.reply", "params": { "task_id": "string?", "target": "string?", "message": "string" }, "description": "Reply to a blocked or waiting agent." },
+        { "method": "mmmux.agent.task.stop", "params": { "task_id": "string?", "target": "string?" }, "description": "Interrupt/stop an agent task." }
+    ]);
+    json!({
+        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&methods).unwrap_or_default() }],
+        "structuredContent": { "methods": methods }
+    })
+}
+
+fn execute_mmmux_since_tool(args: &Value, runtime: &HostV2Runtime) -> Value {
+    let since = args.get("since").and_then(Value::as_u64).unwrap_or(0);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+    let agents = discover_hc_adapter(runtime)
+        .map(|hc| refresh_hc_transitions(runtime, &hc))
+        .unwrap_or_default();
+    let (cursor, has_more, events) = runtime
+        .ipc_state
+        .query_local_task_events(since, true, None, limit);
+    let payload = json!({
+        "cursor": cursor,
+        "has_more": has_more,
+        "events": events,
+        "agents": agents,
+    });
+    json!({
+        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
+        "structuredContent": payload,
+    })
+}
+
+fn dispatch_hc_prompt(
+    req_id: Value,
+    runtime: &HostV2Runtime,
+    hc: &HcCliAdapter,
+    target_hint: Option<&str>,
+    prompt: &str,
+) -> Value {
+    let snap = match hc.ls_json() {
+        Ok(s) => s,
+        Err(e) => return mcp_tool_error(req_id, "backend_unavailable", e),
+    };
+    let terminal = if let Some(hint) = target_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        match resolve_hc_terminal_address(&snap.terminals, hint) {
+            Some(addr) => addr,
+            None => {
+                let choices: Vec<String> = snap
+                    .terminals
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "{} ({})",
+                            t.address,
+                            t.name
+                                .as_deref()
+                                .unwrap_or(t.agent.as_deref().unwrap_or("unknown"))
+                        )
+                    })
+                    .collect();
+                return mcp_tool_error(
+                    req_id,
+                    "target_not_found",
+                    format!(
+                        "terminal '{hint}' not found; available hc terminals: {}",
+                        if choices.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            choices.join(", ")
+                        }
+                    ),
+                );
+            }
+        }
+    } else {
+        let ready: Vec<&HcTerminalInfo> = snap
+            .terminals
+            .iter()
+            .filter(|t| {
+                !is_shell_agent(t.agent.as_deref())
+                    && matches!(t.status.as_deref(), Some("idle" | "done"))
+            })
+            .collect();
+        if ready.len() == 1 {
+            ready[0].address.clone()
+        } else {
+            let choices: Vec<String> = snap
+                .terminals
+                .iter()
+                .filter(|t| !is_shell_agent(t.agent.as_deref()))
+                .map(|t| {
+                    format!(
+                        "{} [{} / {}]",
+                        t.address,
+                        t.name.as_deref().unwrap_or("-"),
+                        t.status.as_deref().unwrap_or("unknown")
+                    )
+                })
+                .collect();
+            return mcp_tool_error(
+                req_id,
+                "target_ambiguous",
+                format!(
+                    "specify 'target' (terminal address or agent name); idle/done candidates={} | agents: {}",
+                    ready.len(),
+                    if choices.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        choices.join(", ")
+                    }
+                ),
+            );
+        }
+    };
+
+    if let Err(e) = hc.dispatch(&terminal, prompt) {
+        return mcp_tool_error(req_id, "dispatch_failed", e);
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    if let Ok(mut mon) = runtime.hc_monitor.lock() {
+        let (summary, sha) = mmmux_core::secret_redactor::redact_and_truncate_summary(prompt);
+        let sample = mmmux_core::channel_adapter::ChannelSample {
+            task_id: format!("task_{terminal}"),
+            parent_session: None,
+            turn_id: None,
+            dispatch_id: Some(format!("disp_{now_ms}")),
+            status: mmmux_proto::orchestration::TaskExecutionStatus::Working,
+            confidence: mmmux_proto::orchestration::StatusConfidence::Exact,
+            foreground_is_shell: false,
+            prompt_visible: false,
+            last_activity_ms: now_ms,
+            session_file_mtime_ms: None,
+            raw_summary: Some(summary),
+        };
+        let _ = sha;
+        let event_id = format!(
+            "01944200-0000-7000-8000-{:012x}",
+            (now_ms.wrapping_add(1)) & 0xffff_ffff_ffff
+        );
+        if let Some(ev) = mon.observe(
+            mmmux_proto::orchestration::TaskChannelKind::Hc,
+            &terminal,
+            &sample,
+            now_ms,
+            event_id,
+        ) {
+            let _ = runtime.ipc_state.publish_local_task_event(ev);
+        }
+    }
+
+    let payload = json!({
+        "ok": true,
+        "terminal": terminal,
+        "delivery_state": "submitted",
+    });
+    json!({
+        "content": [{ "type": "text", "text": format!("submitted prompt to {terminal}") }],
+        "structuredContent": payload,
+    })
+}
+
+fn execute_mmmux_prompt_tool(req_id: Value, args: &Value, runtime: &HostV2Runtime) -> Value {
+    let Some(prompt) = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return mcp_tool_error(
+            req_id,
+            "invalid_params",
+            "mmmux_prompt requires non-empty prompt",
+        );
+    };
+    let hc = match discover_hc_adapter(runtime) {
+        Ok(h) => h,
+        Err(e) => return mcp_tool_error(req_id, "backend_unavailable", e),
+    };
+    let target_hint = args
+        .get("target")
+        .or_else(|| args.get("terminal"))
+        .and_then(Value::as_str);
+    dispatch_hc_prompt(req_id, runtime, &hc, target_hint, prompt)
+}
+
+fn execute_mmmux_call_tool(req_id: Value, args: &Value, runtime: &HostV2Runtime) -> Value {
+    let Some(method) = args
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return mcp_tool_error(req_id, "invalid_params", "mmmux_call requires method");
+    };
+    let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+    let hc = match discover_hc_adapter(runtime) {
+        Ok(h) => h,
+        Err(e) => return mcp_tool_error(req_id, "backend_unavailable", e),
+    };
+    let resolve_target = || -> Result<String, Value> {
+        let hint = params
+            .get("terminal")
+            .or_else(|| params.get("target"))
+            .or_else(|| params.get("task_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("task_").unwrap_or(s))
+            .ok_or_else(|| {
+                mcp_tool_error(
+                    req_id.clone(),
+                    "invalid_params",
+                    format!("{method} requires terminal or target"),
+                )
+            })?;
+        let snap = hc
+            .ls_json()
+            .map_err(|e| mcp_tool_error(req_id.clone(), "backend_unavailable", e))?;
+        resolve_hc_terminal_address(&snap.terminals, hint).ok_or_else(|| {
+            mcp_tool_error(
+                req_id.clone(),
+                "target_not_found",
+                format!("terminal '{hint}' not found"),
+            )
+        })
+    };
+
+    match method {
+        "mmmux.terminals.list" => match hc.ls_json() {
+            Ok(snap) => {
+                let machines: Vec<Value> = snap
+                    .machines
+                    .iter()
+                    .map(|m| json!({ "name": m.name, "state": m.state }))
+                    .collect();
+                let terminals: Vec<Value> =
+                    snap.terminals.iter().map(hc_terminal_public_json).collect();
+                let payload = json!({ "machines": machines, "terminals": terminals });
+                json!({
+                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
+                    "structuredContent": payload,
+                })
+            }
+            Err(e) => mcp_tool_error(req_id, "backend_unavailable", e),
+        },
+        "mmmux.terminals.get" | "mmmux.agent.task.status" => {
+            if method == "mmmux.agent.task.status"
+                && params.get("terminal").is_none()
+                && params.get("target").is_none()
+                && params.get("task_id").and_then(Value::as_str).is_none()
+            {
+                return match hc.ls_json() {
+                    Ok(snap) => {
+                        let terminals: Vec<Value> =
+                            snap.terminals.iter().map(hc_terminal_public_json).collect();
+                        let payload = json!({ "terminals": terminals });
+                        json!({
+                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
+                            "structuredContent": payload,
+                        })
+                    }
+                    Err(e) => mcp_tool_error(req_id, "backend_unavailable", e),
+                };
+            }
+            let addr = match resolve_target() {
+                Ok(a) => a,
+                Err(resp) => return resp,
+            };
+            match hc.get_json(&addr) {
+                Ok(info) => {
+                    let payload = hc_terminal_public_json(&info);
+                    json!({
+                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
+                        "structuredContent": payload,
+                    })
+                }
+                Err(e) => mcp_tool_error(req_id, "backend_unavailable", e),
+            }
+        }
+        "mmmux.terminals.read" => {
+            let addr = match resolve_target() {
+                Ok(a) => a,
+                Err(resp) => return resp,
+            };
+            let lines = params.get("lines").and_then(Value::as_u64).unwrap_or(80) as usize;
+            match hc.read_tail(&addr, lines) {
+                Ok(output) => json!({
+                    "content": [{ "type": "text", "text": output }],
+                    "structuredContent": { "terminal": addr, "output": output },
+                }),
+                Err(e) => mcp_tool_error(req_id, "backend_unavailable", e),
+            }
+        }
+        "mmmux.terminals.send" | "mmmux.agent.task.reply" => {
+            let addr = match resolve_target() {
+                Ok(a) => a,
+                Err(resp) => return resp,
+            };
+            let Some(text) = params
+                .get("text")
+                .or_else(|| params.get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    format!("{method} requires text or message"),
+                );
+            };
+            dispatch_hc_prompt(req_id, runtime, &hc, Some(&addr), text)
+        }
+        "mmmux.agent.task.dispatch" => {
+            let Some(instr) = params
+                .get("instruction")
+                .or_else(|| params.get("prompt"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "mmmux.agent.task.dispatch requires instruction",
+                );
+            };
+            let target_hint = params
+                .get("target")
+                .or_else(|| params.get("terminal"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    params
+                        .get("agent")
+                        .and_then(Value::as_str)
+                        .filter(|a| *a != "auto")
+                });
+            dispatch_hc_prompt(req_id, runtime, &hc, target_hint, instr)
+        }
+        "mmmux.terminals.interrupt" | "mmmux.agent.task.stop" => {
+            let addr = match resolve_target() {
+                Ok(a) => a,
+                Err(resp) => return resp,
+            };
+            match hc.interrupt(&addr) {
+                Ok(()) => json!({
+                    "content": [{ "type": "text", "text": format!("interrupted {addr}") }],
+                    "structuredContent": { "ok": true, "terminal": addr, "interrupted": true },
+                }),
+                Err(e) => mcp_tool_error(req_id, "backend_unavailable", e),
+            }
+        }
+        other => mcp_tool_error(
+            req_id,
+            "unknown_method",
+            format!(
+                "unsupported mmmux_call method '{other}'; call mmmux_methods to list supported methods"
+            ),
+        ),
+    }
+}
+
 fn real_user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+#[cfg(unix)]
+fn augmented_full_access_path() -> std::ffi::OsString {
+    let mut entries: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|raw| std::env::split_paths(&raw).collect())
+        .unwrap_or_default();
+    let mut extras = Vec::new();
+    if let Some(home) = real_user_home_dir() {
+        extras.push(home.join(".local").join("bin"));
+        extras.push(home.join(".cargo").join("bin"));
+    }
+    extras.push(PathBuf::from("/opt/homebrew/bin"));
+    extras.push(PathBuf::from("/usr/local/bin"));
+    for dir in extras {
+        if dir.is_dir() && !entries.contains(&dir) {
+            entries.push(dir);
+        }
+    }
+    std::env::join_paths(entries).unwrap_or_else(|_| std::ffi::OsString::from("/usr/bin:/bin"))
 }
 
 fn expand_full_host_path(raw: &str) -> Result<PathBuf, String> {
@@ -4574,6 +5171,7 @@ async fn execute_full_host_access_tool(
                     c
                 };
                 cmd.current_dir(&cwd)
+                    .env("PATH", augmented_full_access_path())
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -5247,19 +5845,40 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
             };
             #[cfg(not(unix))]
             let running_tasks = 0;
-            let status = json!({
+            let mut status = json!({
                 "device_id": runtime.local_device_id.as_deref().unwrap_or("dev_local"),
                 "hostname": hostname,
                 "os_arch": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
                 "version": mmmux_core::brand::BRAND_VERSION,
                 "authorized_workspaces": authorized_workspaces,
                 "running_tasks": running_tasks,
+                "full_access_enabled": runtime.is_full_host_access_active(unix_now()),
             });
+            if let Ok(hc) = discover_hc_adapter(runtime)
+                && let Ok(snap) = hc.ls_json()
+                && let Some(obj) = status.as_object_mut()
+            {
+                obj.insert("local_backends".to_owned(), json!(["hc"]));
+                let machines: Vec<Value> = snap
+                    .machines
+                    .iter()
+                    .map(|m| json!({ "name": m.name, "state": m.state }))
+                    .collect();
+                let terminals: Vec<Value> =
+                    snap.terminals.iter().map(hc_terminal_public_json).collect();
+                obj.insert("hc_machines".to_owned(), Value::Array(machines));
+                obj.insert("hc_terminals".to_owned(), Value::Array(terminals));
+            }
             json!({
                 "content": [{ "type": "text", "text": serde_json::to_string_pretty(&status).unwrap_or_default() }],
                 "structuredContent": status,
             })
         }
+        "mmmux_skill" => execute_mmmux_skill_tool(req_id, &args),
+        "mmmux_methods" => execute_mmmux_methods_tool(),
+        "mmmux_since" => execute_mmmux_since_tool(&args, runtime),
+        "mmmux_prompt" => execute_mmmux_prompt_tool(req_id, &args, runtime),
+        "mmmux_call" => execute_mmmux_call_tool(req_id, &args, runtime),
         "mmmux_fs_patch" => {
             #[cfg(unix)]
             {
@@ -9300,8 +9919,21 @@ mod tests {
             "mmmux.agent.task.dispatch"
         );
 
+        let stop_compiled = compile_consumer_tool_request(
+            &json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "dispatch_agent", "arguments": { "action": "stop", "target": "t1" } } }),
+            &runtime,
+        )
+        .unwrap();
+        let ConsumerCompiledAction::DispatchMcp(stop_rpc) = stop_compiled else {
+            panic!("expected DispatchMcp for dispatch_agent stop");
+        };
+        assert_eq!(
+            stop_rpc["params"]["arguments"]["method"],
+            "mmmux.agent.task.stop"
+        );
+
         let unsupported = compile_consumer_tool_request(
-            &json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "dispatch_agent", "arguments": { "action": "stop" } } }),
+            &json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": { "name": "dispatch_agent", "arguments": { "action": "invalid_action" } } }),
             &runtime,
         );
         assert!(unsupported.is_err());
@@ -12796,7 +13428,7 @@ mod tests {
                         "name": "mmmux_exec",
                         "arguments": {
                             "cwd": outside.to_string_lossy(),
-                            "command": "pwd"
+                            "command": "printf '%s' \"$PATH\""
                         }
                     }
                 }),
@@ -12807,6 +13439,14 @@ mod tests {
             .await;
             assert_eq!(res_exec["structuredContent"]["exit_code"], 0);
             assert_eq!(res_exec["structuredContent"]["full_access"], true);
+            let exec_path = res_exec["structuredContent"]["stdout"].as_str().unwrap();
+            assert!(!exec_path.trim().is_empty());
+            if std::path::Path::new("/usr/local/bin").is_dir() {
+                assert!(exec_path.contains("/usr/local/bin"));
+            }
+            if std::path::Path::new("/opt/homebrew/bin").is_dir() {
+                assert!(exec_path.contains("/opt/homebrew/bin"));
+            }
         }
 
         // 3. Kill Switch immediately revokes Full Host Access, and downgraded ticket restores sandbox.
@@ -12835,5 +13475,234 @@ mod tests {
         assert_eq!(res_reblocked["result"]["isError"], true);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn standalone_hc_backend_skill_inspect_methods_since_prompt_and_call_e2e() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _env_guard = ENV_LOCK.lock().await;
+
+        let now = unix_now();
+        let dir = std::env::temp_dir().join(format!(
+            "mmmux_hc_parity_e2e_{}_{}",
+            std::process::id(),
+            now
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("hc_invocations.log");
+        let state_file = dir.join("hc_status.txt");
+        std::fs::write(&state_file, "idle").unwrap();
+
+        let fake_hc = dir.join("hc");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+echo "CMD:$* HC_TID:${{HC_TERMINAL_ID:-}}" >> "{log}"
+STATUS=$(cat "{state}")
+case "${{1:-}}" in
+  ls)
+    cat <<EOF
+{{"machines":[{{"name":"local-box","state":"connected"}}],"terminals":[{{"address":"t901","agent":"codex","name":"worker-a","state":"live","status":"$STATUS","turn":3,"cwd":"/tmp/ws","where":"token=ghp_CanarySecret1234567890abcdef"}}]}}
+EOF
+    ;;
+  get)
+    cat <<EOF
+{{"address":"t901","agent":"codex","name":"worker-a","state":"live","status":"$STATUS","turn":3,"cwd":"/tmp/ws","where":"worker-a idle"}}
+EOF
+    ;;
+  read)
+    echo "line1"
+    echo "line2 ready"
+    ;;
+  send)
+    echo "working" > "{state}"
+    echo "sent"
+    ;;
+  interrupt)
+    echo "idle" > "{state}"
+    echo "interrupted"
+    ;;
+  *)
+    echo "unknown" >&2
+    exit 1
+    ;;
+esac
+"#,
+            log = log_file.display(),
+            state = state_file.display()
+        );
+        std::fs::write(&fake_hc, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_hc).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_hc, perms).unwrap();
+
+        let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let rt = Arc::new(HostV2Runtime::new(slot, Some("dev_hc_e2e".to_owned())));
+        *rt.hc_bin_override.write().unwrap() = Some(fake_hc.to_string_lossy().into_owned());
+        let auth = IngressAuthority::LocalLoopbackOrIpc;
+        let (_tx, cancel_rx) = watch::channel(false);
+
+        // 1. mmmux_skill fast-passes guard (no approval_pending) and returns embedded SKILL.md.
+        let skill_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "mmmux_skill", "arguments": {} }
+        });
+        assert!(
+            rt.guard_mcp_tool_call_with_ingress(&auth, &skill_req, None, "local", "dev_hc_e2e")
+                .await
+                .is_none()
+        );
+        let skill_res =
+            execute_local_sandboxed_mcp_tool_with_proof(skill_req, &rt, None, cancel_rx.clone())
+                .await;
+        assert_eq!(skill_res["structuredContent"]["skill"], "mmmux");
+        assert!(
+            skill_res["structuredContent"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Middleware")
+        );
+
+        // 2. mmmux_inspect includes live hc machines & redacted terminals.
+        let inspect_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({ "id": 2, "params": { "name": "mmmux_inspect", "arguments": {} } }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        assert_eq!(
+            inspect_res["structuredContent"]["local_backends"],
+            json!(["hc"])
+        );
+        assert_eq!(
+            inspect_res["structuredContent"]["hc_terminals"][0]["address"],
+            "t901"
+        );
+        let where_str = inspect_res["structuredContent"]["hc_terminals"][0]["where"]
+            .as_str()
+            .unwrap();
+        assert!(!where_str.contains("ghp_CanarySecret1234567890abcdef"));
+
+        // 3. mmmux_methods lists supported methods.
+        let methods_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({ "id": 3, "params": { "name": "mmmux_methods", "arguments": {} } }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        assert!(
+            methods_res["structuredContent"]["methods"]
+                .as_array()
+                .unwrap()
+                .len()
+                >= 9
+        );
+
+        // 4. mmmux_prompt dispatches with HC_TERMINAL_ID=mmmux and records transition.
+        let prompt_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({
+                "id": 4,
+                "params": {
+                    "name": "mmmux_prompt",
+                    "arguments": { "target": "worker-a", "prompt": "run unit tests" }
+                }
+            }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        assert_eq!(prompt_res["structuredContent"]["ok"], true);
+        assert_eq!(prompt_res["structuredContent"]["terminal"], "t901");
+        assert_eq!(
+            prompt_res["structuredContent"]["delivery_state"],
+            "submitted"
+        );
+
+        // 5. mmmux_since captures transition and returns incremental events.
+        let since_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({ "id": 5, "params": { "name": "mmmux_since", "arguments": { "since": 0 } } }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        assert!(
+            !since_res["structuredContent"]["events"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 6. mmmux_call (terminals.read + interrupt) and dispatch_agent (reply + stop).
+        let read_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({
+                "id": 6,
+                "params": {
+                    "name": "mmmux_call",
+                    "arguments": { "method": "mmmux.terminals.read", "params": { "terminal": "t901", "lines": 5 } }
+                }
+            }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        assert!(
+            read_res["structuredContent"]["output"]
+                .as_str()
+                .unwrap()
+                .contains("line2 ready")
+        );
+
+        let reply_compiled = compile_consumer_tool_request(
+            &json!({
+                "id": 7,
+                "params": {
+                    "name": "dispatch_agent",
+                    "arguments": { "action": "reply", "target": "t901", "message": "proceed" }
+                }
+            }),
+            &rt,
+        )
+        .unwrap();
+        let ConsumerCompiledAction::DispatchMcp(reply_req) = reply_compiled else {
+            panic!("expected DispatchMcp for dispatch_agent reply");
+        };
+        let reply_res =
+            execute_local_sandboxed_mcp_tool_with_proof(reply_req, &rt, None, cancel_rx.clone())
+                .await;
+        assert_eq!(reply_res["structuredContent"]["ok"], true);
+
+        let stop_compiled = compile_consumer_tool_request(
+            &json!({
+                "id": 8,
+                "params": {
+                    "name": "dispatch_agent",
+                    "arguments": { "action": "stop", "target": "t901" }
+                }
+            }),
+            &rt,
+        )
+        .unwrap();
+        let ConsumerCompiledAction::DispatchMcp(stop_req) = stop_compiled else {
+            panic!("expected DispatchMcp for dispatch_agent stop");
+        };
+        let stop_res =
+            execute_local_sandboxed_mcp_tool_with_proof(stop_req, &rt, None, cancel_rx).await;
+        assert_eq!(stop_res["structuredContent"]["interrupted"], true);
+
+        let log_txt = std::fs::read_to_string(&log_file).unwrap();
+        assert!(log_txt.contains("HC_TID:mmmux"));
+        assert!(log_txt.contains("CMD:interrupt t901"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
