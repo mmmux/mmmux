@@ -284,6 +284,37 @@ impl DaemonIpcState {
         }
     }
 
+    /// Record a [`TaskStatusEvent`] into the local SQLite ledger (if configured)
+    /// or in-memory ring buffer and wake any `uplift_task` waiters.
+    /// Returns `Ok(true)` when newly inserted, `Ok(false)` when deduplicated.
+    pub fn publish_local_task_event(&self, ev: TaskStatusEvent) -> Result<bool, String> {
+        if let Ok(mut ledger_guard) = self.event_ledger.lock()
+            && let Some(ref mut ledger) = *ledger_guard
+        {
+            let inserted = ledger.append_event(&ev)?;
+            if inserted {
+                self.task_event_notify.notify_waiters();
+            }
+            return Ok(inserted);
+        }
+        let mut queue = self
+            .task_events
+            .write()
+            .map_err(|_| "task_events poisoned".to_owned())?;
+        if queue
+            .iter()
+            .any(|existing| existing.event_id == ev.event_id)
+        {
+            return Ok(false);
+        }
+        while queue.len() >= 256 {
+            queue.pop_front();
+        }
+        queue.push_back(ev);
+        self.task_event_notify.notify_waiters();
+        Ok(true)
+    }
+
     pub fn set_full_access_enabled(&self, enabled: bool) {
         self.full_access_enabled
             .store(enabled, std::sync::atomic::Ordering::Release);

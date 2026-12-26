@@ -6,6 +6,7 @@ use crate::secret_redactor::redact_and_truncate_summary;
 use mmmux_proto::orchestration::{
     StatusConfidence, TaskChannelKind, TaskEventPayloadMode, TaskExecutionStatus, TaskStatusEvent,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
@@ -86,7 +87,86 @@ impl ChannelAdapter for HerdrSocketAdapter {
     }
 }
 
-/// `hc` CLI / API adapter (`hc`).
+/// Discover an installed `hc` binary (`MMMUX_HC_BIN` -> `PATH` -> `~/.local/bin/hc` -> `/opt/homebrew/bin/hc`).
+pub fn discover_hc_binary() -> Option<String> {
+    if let Ok(explicit) = std::env::var("MMMUX_HC_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let bin_name = if cfg!(windows) { "hc.exe" } else { "hc" };
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(bin_name);
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let candidate = std::path::PathBuf::from(home)
+                .join(".local")
+                .join("bin")
+                .join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+        let homebrew = std::path::PathBuf::from("/opt/homebrew/bin").join(bin_name);
+        if homebrew.is_file() {
+            return Some(homebrew.to_string_lossy().into_owned());
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HcMachineInfo {
+    pub name: String,
+    pub state: String,
+    #[serde(default)]
+    pub since_ms: Option<u64>,
+    #[serde(default)]
+    pub why: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HcTerminalInfo {
+    pub address: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub turn: Option<u64>,
+    #[serde(default, rename = "where")]
+    pub where_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HcLsSnapshot {
+    #[serde(default)]
+    pub machines: Vec<HcMachineInfo>,
+    #[serde(default)]
+    pub terminals: Vec<HcTerminalInfo>,
+}
+
+/// `hc` CLI / API adapter (`hc` >= `0.1.23`).
 pub struct HcCliAdapter {
     pub binary: String,
 }
@@ -94,8 +174,52 @@ pub struct HcCliAdapter {
 impl Default for HcCliAdapter {
     fn default() -> Self {
         Self {
-            binary: "hc".to_owned(),
+            binary: discover_hc_binary().unwrap_or_else(|| "hc".to_owned()),
         }
+    }
+}
+
+impl HcCliAdapter {
+    pub fn with_discovered() -> Result<Self, String> {
+        let binary = discover_hc_binary()
+            .ok_or_else(|| "hc binary not found (set MMMUX_HC_BIN or install hc)".to_owned())?;
+        Ok(Self { binary })
+    }
+
+    pub fn ls_json(&self) -> Result<HcLsSnapshot, String> {
+        let raw = run_cli_argv_with_env(&self.binary, &["ls", "--json"], &[])?;
+        serde_json::from_str::<HcLsSnapshot>(&raw).map_err(|e| format!("parse hc ls --json: {e}"))
+    }
+
+    pub fn get_json(&self, target: &str) -> Result<HcTerminalInfo, String> {
+        let raw = run_cli_argv_with_env(&self.binary, &["get", target, "--json"], &[])?;
+        serde_json::from_str::<HcTerminalInfo>(&raw)
+            .map_err(|e| format!("parse hc get {target} --json: {e}"))
+    }
+
+    pub fn interrupt(&self, target: &str) -> Result<(), String> {
+        run_cli_argv_with_env(&self.binary, &["interrupt", target], &[]).map(|_| ())
+    }
+
+    pub fn map_status(raw: Option<&str>) -> (TaskExecutionStatus, StatusConfidence) {
+        match raw.map(str::trim) {
+            Some("working") | Some("running") => {
+                (TaskExecutionStatus::Working, StatusConfidence::Exact)
+            }
+            Some("blocked") | Some("needs_input") | Some("waiting_approval") => {
+                (TaskExecutionStatus::Blocked, StatusConfidence::Exact)
+            }
+            Some("failed") | Some("error") => {
+                (TaskExecutionStatus::Failed, StatusConfidence::Exact)
+            }
+            Some("done") => (TaskExecutionStatus::Done, StatusConfidence::Exact),
+            Some("idle") => (TaskExecutionStatus::Idle, StatusConfidence::Exact),
+            _ => (TaskExecutionStatus::Working, StatusConfidence::Inferred),
+        }
+    }
+
+    pub fn redacted_where(raw: Option<&str>) -> Option<String> {
+        raw.map(|w| redact_and_truncate_summary(w).0)
     }
 }
 
@@ -105,10 +229,39 @@ impl ChannelAdapter for HcCliAdapter {
     }
 
     fn dispatch(&self, target: &str, text: &str) -> Result<(), String> {
-        run_cli_argv(&self.binary, &["pane", "send", target, text]).map(|_| ())
+        run_cli_argv_with_env(
+            &self.binary,
+            &["send", target, text],
+            &[("HC_TERMINAL_ID", "mmmux")],
+        )
+        .map(|_| ())
     }
 
     fn poll_status(&self, target: &str) -> Result<ChannelSample, String> {
+        if let Ok(info) = self.get_json(target) {
+            let (status, confidence) = Self::map_status(info.status.as_deref());
+            let raw_summary = info
+                .where_label
+                .as_deref()
+                .map(|w| redact_and_truncate_summary(w).0)
+                .or_else(|| info.status.clone());
+            return Ok(ChannelSample {
+                task_id: format!("task_{}", info.address),
+                parent_session: info.parent,
+                turn_id: info.turn.map(|t| format!("turn_{t}")),
+                dispatch_id: None,
+                status,
+                confidence,
+                foreground_is_shell: matches!(
+                    info.agent.as_deref(),
+                    Some("zsh" | "bash" | "sh" | "fish" | "nu")
+                ),
+                prompt_visible: matches!(info.status.as_deref(), Some("idle" | "done")),
+                last_activity_ms: 0,
+                session_file_mtime_ms: None,
+                raw_summary,
+            });
+        }
         let tail = self.read_tail(target, 20)?;
         let (status, confidence) = infer_status_from_output(&tail);
         Ok(ChannelSample {
@@ -122,13 +275,19 @@ impl ChannelAdapter for HcCliAdapter {
             prompt_visible: false,
             last_activity_ms: 0,
             session_file_mtime_ms: None,
-            raw_summary: Some(tail),
+            raw_summary: Some(redact_and_truncate_summary(&tail).0),
         })
     }
 
     fn read_tail(&self, target: &str, lines: usize) -> Result<String, String> {
-        let n = lines.clamp(1, 200).to_string();
-        run_cli_argv(&self.binary, &["pane", "read", target, "--lines", &n])
+        let raw = run_cli_argv_with_env(&self.binary, &["read", target], &[])?;
+        let cap = lines.clamp(1, 200);
+        let all: Vec<&str> = raw.lines().collect();
+        if all.len() <= cap {
+            Ok(raw)
+        } else {
+            Ok(all[all.len() - cap..].join("\n"))
+        }
     }
 }
 
@@ -276,13 +435,29 @@ fn infer_status_from_output(output: &str) -> (TaskExecutionStatus, StatusConfide
 }
 
 fn run_cli_argv(binary: &str, args: &[&str]) -> Result<String, String> {
+    run_cli_argv_with_env(binary, args, &[])
+}
+
+fn run_cli_argv_with_env(
+    binary: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<String, String> {
     let mut cmd = Command::new(binary);
     cmd.env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        cmd.env("PATH", path);
+    for key in [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "HC_SOCKET",
+        "XDG_RUNTIME_DIR",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        cmd.env("HOME", home);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
     }
     cmd.args(args);
     cmd.stdout(std::process::Stdio::piped());
