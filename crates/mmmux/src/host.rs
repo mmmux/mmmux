@@ -1631,6 +1631,7 @@ pub struct HostV2Runtime {
     pub pty_attach: Arc<PtyAttachHostManager>,
     pub bg_commands: Mutex<BTreeMap<String, BackgroundCommandEntry>>,
     pub hc_monitor: Mutex<TransitionMonitor>,
+    pub hc_bin_override: RwLock<Option<String>>,
     #[cfg(unix)]
     active_exec_commands: Arc<Mutex<BTreeMap<u64, ActiveExecHandle>>>,
     #[cfg(target_os = "macos")]
@@ -1713,6 +1714,7 @@ impl HostV2Runtime {
             pty_attach,
             bg_commands: Mutex::new(BTreeMap::new()),
             hc_monitor,
+            hc_bin_override: RwLock::new(None),
             #[cfg(unix)]
             active_exec_commands: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(target_os = "macos")]
@@ -4240,9 +4242,16 @@ const EMBEDDED_SKILL_REF_PROTOCOL: &str =
 const EMBEDDED_SKILL_REF_CLIENTS: &str =
     include_str!("../../../assets/mmmux-skill/references/upper-clients-and-mcp.md");
 
-fn discover_hc_adapter() -> Result<HcCliAdapter, String> {
-    if cfg!(test) && std::env::var_os("MMMUX_HC_BIN").is_none() {
-        return Err("hc disabled in unit tests unless MMMUX_HC_BIN is set".to_owned());
+fn discover_hc_adapter(runtime: &HostV2Runtime) -> Result<HcCliAdapter, String> {
+    if let Ok(g) = runtime.hc_bin_override.read()
+        && let Some(ref explicit) = *g
+    {
+        return Ok(HcCliAdapter {
+            binary: explicit.clone(),
+        });
+    }
+    if cfg!(test) {
+        return Err("hc disabled in unit tests unless hc_bin_override is set".to_owned());
     }
     HcCliAdapter::with_discovered()
 }
@@ -4419,7 +4428,7 @@ fn execute_mmmux_since_tool(args: &Value, runtime: &HostV2Runtime) -> Value {
         .and_then(Value::as_u64)
         .unwrap_or(50)
         .clamp(1, 200) as usize;
-    let agents = discover_hc_adapter()
+    let agents = discover_hc_adapter(runtime)
         .map(|hc| refresh_hc_transitions(runtime, &hc))
         .unwrap_or_default();
     let (cursor, has_more, events) = runtime
@@ -4583,7 +4592,7 @@ fn execute_mmmux_prompt_tool(req_id: Value, args: &Value, runtime: &HostV2Runtim
             "mmmux_prompt requires non-empty prompt",
         );
     };
-    let hc = match discover_hc_adapter() {
+    let hc = match discover_hc_adapter(runtime) {
         Ok(h) => h,
         Err(e) => return mcp_tool_error(req_id, "backend_unavailable", e),
     };
@@ -4604,7 +4613,7 @@ fn execute_mmmux_call_tool(req_id: Value, args: &Value, runtime: &HostV2Runtime)
         return mcp_tool_error(req_id, "invalid_params", "mmmux_call requires method");
     };
     let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
-    let hc = match discover_hc_adapter() {
+    let hc = match discover_hc_adapter(runtime) {
         Ok(h) => h,
         Err(e) => return mcp_tool_error(req_id, "backend_unavailable", e),
     };
@@ -4776,6 +4785,26 @@ fn real_user_home_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+#[cfg(unix)]
+fn augmented_full_access_path() -> std::ffi::OsString {
+    let mut entries: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|raw| std::env::split_paths(&raw).collect())
+        .unwrap_or_default();
+    let mut extras = Vec::new();
+    if let Some(home) = real_user_home_dir() {
+        extras.push(home.join(".local").join("bin"));
+        extras.push(home.join(".cargo").join("bin"));
+    }
+    extras.push(PathBuf::from("/opt/homebrew/bin"));
+    extras.push(PathBuf::from("/usr/local/bin"));
+    for dir in extras {
+        if dir.is_dir() && !entries.contains(&dir) {
+            entries.push(dir);
+        }
+    }
+    std::env::join_paths(entries).unwrap_or_else(|_| std::ffi::OsString::from("/usr/bin:/bin"))
 }
 
 fn expand_full_host_path(raw: &str) -> Result<PathBuf, String> {
@@ -5142,6 +5171,7 @@ async fn execute_full_host_access_tool(
                     c
                 };
                 cmd.current_dir(&cwd)
+                    .env("PATH", augmented_full_access_path())
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -5824,7 +5854,7 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 "running_tasks": running_tasks,
                 "full_access_enabled": runtime.is_full_host_access_active(unix_now()),
             });
-            if let Ok(hc) = discover_hc_adapter()
+            if let Ok(hc) = discover_hc_adapter(runtime)
                 && let Ok(snap) = hc.ls_json()
                 && let Some(obj) = status.as_object_mut()
             {
@@ -13398,7 +13428,7 @@ mod tests {
                         "name": "mmmux_exec",
                         "arguments": {
                             "cwd": outside.to_string_lossy(),
-                            "command": "pwd"
+                            "command": "printf '%s' \"$PATH\""
                         }
                     }
                 }),
@@ -13409,6 +13439,14 @@ mod tests {
             .await;
             assert_eq!(res_exec["structuredContent"]["exit_code"], 0);
             assert_eq!(res_exec["structuredContent"]["full_access"], true);
+            let exec_path = res_exec["structuredContent"]["stdout"].as_str().unwrap();
+            assert!(!exec_path.trim().is_empty());
+            if std::path::Path::new("/usr/local/bin").is_dir() {
+                assert!(exec_path.contains("/usr/local/bin"));
+            }
+            if std::path::Path::new("/opt/homebrew/bin").is_dir() {
+                assert!(exec_path.contains("/opt/homebrew/bin"));
+            }
         }
 
         // 3. Kill Switch immediately revokes Full Host Access, and downgraded ticket restores sandbox.
@@ -13501,12 +13539,9 @@ esac
         perms.set_mode(0o755);
         std::fs::set_permissions(&fake_hc, perms).unwrap();
 
-        unsafe {
-            std::env::set_var("MMMUX_HC_BIN", &fake_hc);
-        }
-
         let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
         let rt = Arc::new(HostV2Runtime::new(slot, Some("dev_hc_e2e".to_owned())));
+        *rt.hc_bin_override.write().unwrap() = Some(fake_hc.to_string_lossy().into_owned());
         let auth = IngressAuthority::LocalLoopbackOrIpc;
         let (_tx, cancel_rx) = watch::channel(false);
 
@@ -13668,9 +13703,6 @@ esac
         assert!(log_txt.contains("HC_TID:mmmux"));
         assert!(log_txt.contains("CMD:interrupt t901"));
 
-        unsafe {
-            std::env::remove_var("MMMUX_HC_BIN");
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
