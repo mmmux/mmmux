@@ -5853,6 +5853,7 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 "authorized_workspaces": authorized_workspaces,
                 "running_tasks": running_tasks,
                 "full_access_enabled": runtime.is_full_host_access_active(unix_now()),
+                "relay_rtt_ms": runtime.ipc_state.relay_rtt_ms(),
             });
             if let Ok(hc) = discover_hc_adapter(runtime)
                 && let Ok(snap) = hc.ls_json()
@@ -6631,7 +6632,7 @@ where
 {
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
     const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
-    const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
+    const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
     const MAX_CONCURRENT_TOOL_TASKS: usize = 32;
     const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -6786,6 +6787,8 @@ where
     }
 
     // 3. Dedicated bounded outbound writer task + session epoch + independent P2P heartbeat task
+    let last_hb_sent_at: Arc<Mutex<Option<tokio::time::Instant>>> = Arc::new(Mutex::new(None));
+    let last_hb_writer = Arc::clone(&last_hb_sent_at);
     let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
     let mut writer_task = tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval_at(
@@ -6795,7 +6798,12 @@ where
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let encoded = tokio::select! {
-                _ = heartbeat.tick() => json!({ "kind": "heartbeat_v2" }).to_string(),
+                _ = heartbeat.tick() => {
+                    if let Ok(mut g) = last_hb_writer.lock() {
+                        *g = Some(tokio::time::Instant::now());
+                    }
+                    json!({ "kind": "heartbeat_v2" }).to_string()
+                }
                 frame = out_rx.recv() => {
                     let Some(frame) = frame else { return Ok(()) };
                     encode_relay_outbound(frame, conn_epoch, paired)
@@ -6881,6 +6889,38 @@ where
     let task_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_TASKS));
     let exec_fn = Arc::new(execute_compiled);
     let hold_timeout = cfg.approval_hold_timeout;
+    let hc_sampler_task = {
+        let rt_hc = Arc::clone(&v2_runtime);
+        let mut hc_alive = session_alive_rx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(8));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    changed = hc_alive.changed() => {
+                        if changed.is_err() || !*hc_alive.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        if !*hc_alive.borrow() {
+                            break;
+                        }
+                        if rt_hc.guard.kill_switch.is_engaged() {
+                            continue;
+                        }
+                        if let Ok(hc) = discover_hc_adapter(&rt_hc) {
+                            let rt_bg = Arc::clone(&rt_hc);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = refresh_hc_transitions(&rt_bg, &hc);
+                            })
+                            .await;
+                        }
+                    }
+                }
+            }
+        })
+    };
     let hb_interval = cfg.approval_heartbeat_interval;
     let sync_budget = cfg.sync_command_budget;
     let local_device_id = cfg.device_id.clone();
@@ -6973,9 +7013,13 @@ where
                     break;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
                 if val.get("kind").and_then(Value::as_str) == Some("heartbeat_ack_v2") {
-                    if val["conn_epoch"].as_u64() == Some(conn_epoch) {
-                        heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
+                    if val["conn_epoch"].as_u64() == Some(conn_epoch)
+                        && let Some(sent_at) = last_hb_sent_at.lock().ok().and_then(|mut g| g.take())
+                    {
+                        let rtt = sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                        v2_runtime.ipc_state.set_relay_rtt_ms(Some(rtt));
                     }
                 } else if val.get("kind").and_then(Value::as_str) == Some("task_events_ack_v2") {
                     if let Ok(ack) =
@@ -7901,6 +7945,9 @@ where
     drop(pty_out_tx);
     pty_fwd_task.abort();
     let _ = pty_fwd_task.await;
+    v2_runtime.ipc_state.set_relay_rtt_ms(None);
+    hc_sampler_task.abort();
+    let _ = hc_sampler_task.await;
     uplift_task.abort();
     let _ = uplift_task.await;
     drop(out_tx);
@@ -8956,11 +9003,20 @@ pub async fn execute_public_v2_cli_command(cmd: PublicV2Command) -> Result<Strin
                 .daemon_status()
                 .await
                 .map_err(|e| format!("daemon.status failed ({}): {}", e.code, e.message))?;
+            let rtt_str = val["relay_rtt_ms"]
+                .as_u64()
+                .map_or_else(|| "--".to_owned(), |ms| ms.to_string());
+            let ver = val["version"].as_str().unwrap_or("?");
+            let date_suffix = mmmux_core::brand::parse_calver_date(ver)
+                .map_or_else(String::new, |(y, m, d)| format!(" ({y:04}-{m:02}-{d:02})"));
             let human = format!(
-                "{} v{} | p2p={} | kill_switch={} | region={} | pending={} | workspaces={}",
+                "{} v{}{} | p2p={} | rtt={}ms | full_access={} | kill_switch={} | region={} | pending={} | workspaces={}",
                 val["daemon_name"].as_str().unwrap_or(BRAND_DAEMON),
-                val["version"].as_str().unwrap_or("?"),
+                ver,
+                date_suffix,
                 val["active_p2p_state"].as_str().unwrap_or("?"),
+                rtt_str,
+                val["full_access_enabled"].as_bool().unwrap_or(false),
                 val["kill_switch_engaged"].as_bool().unwrap_or(false),
                 val["active_region"].as_str().unwrap_or("none"),
                 val["pending_approvals_count"].as_u64().unwrap_or(0),
@@ -13556,6 +13612,40 @@ esac
             rt.guard_mcp_tool_call_with_ingress(&auth, &skill_req, None, "local", "dev_hc_e2e")
                 .await
                 .is_none()
+        );
+        // 1b. Read-only plural mmmux_call (`mmmux.terminals.get`) fast-passes FreeStarter without approval.
+        let ro_call_req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "mmmux_call", "arguments": { "method": "mmmux.terminals.get", "params": { "terminal": "t901" } } }
+        });
+        assert!(
+            rt.guard_mcp_tool_call_with_ingress(&auth, &ro_call_req, None, "local", "dev_hc_e2e")
+                .await
+                .is_none()
+        );
+        // Mutating mmmux_call (`mmmux.terminals.send`) under HostedCloudRelay FreeStarter still blocks with UpgradeRequired.
+        let cloud_auth = IngressAuthority::HostedCloudRelay {
+            tenant_id: "ten_hc_e2e".to_owned(),
+            session_epoch: 1,
+        };
+        let mut_call_req = json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "mmmux_call", "arguments": { "method": "mmmux.terminals.send", "params": { "terminal": "t901", "text": "hi" } } }
+        });
+        assert!(
+            rt.guard_mcp_tool_call_with_ingress(
+                &cloud_auth,
+                &mut_call_req,
+                None,
+                "user",
+                "dev_hc_e2e"
+            )
+            .await
+            .is_some()
         );
         let skill_res =
             execute_local_sandboxed_mcp_tool_with_proof(skill_req, &rt, None, cancel_rx.clone())

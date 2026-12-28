@@ -308,6 +308,9 @@ fn classify_call_capability(args: &Value) -> Option<Capability> {
             | "mmmux.core.terminals.list"
             | "mmmux.core.terminals.get"
             | "mmmux.core.terminals.read"
+            | "mmmux.terminals.list"
+            | "mmmux.terminals.get"
+            | "mmmux.terminals.read"
             | "mmmux.terminal.list"
             | "mmmux.terminal.get"
             | "mmmux.terminal.read"
@@ -346,6 +349,11 @@ fn classify_call_capability(args: &Value) -> Option<Capability> {
             | "mmmux.terminal.send"
             | "mmmux.terminal.keys"
             | "mmmux.terminal.kill"
+            | "mmmux.terminals.run"
+            | "mmmux.terminals.send"
+            | "mmmux.terminals.keys"
+            | "mmmux.terminals.kill"
+            | "mmmux.terminals.interrupt"
             | "mmmux.machine.exec"
             | "mmmux.exec.wait"
     ) {
@@ -375,4 +383,43 @@ fn classify_call_capability(args: &Value) -> Option<Capability> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_call_covers_all_nine_mmmux_methods() {
+        for ro in [
+            "mmmux.terminals.list",
+            "mmmux.terminals.get",
+            "mmmux.terminals.read",
+        ] {
+            assert_eq!(
+                classify_call_capability(&serde_json::json!({ "method": ro })),
+                Some(Capability::ReadFs),
+                "expected ReadFs for {ro}"
+            );
+        }
+        for exec in ["mmmux.terminals.send", "mmmux.terminals.interrupt"] {
+            assert_eq!(
+                classify_call_capability(&serde_json::json!({ "method": exec })),
+                Some(Capability::ExecCmd),
+                "expected ExecCmd for {exec}"
+            );
+        }
+        for agent in [
+            "mmmux.agent.task.dispatch",
+            "mmmux.agent.task.status",
+            "mmmux.agent.task.reply",
+            "mmmux.agent.task.stop",
+        ] {
+            assert_eq!(
+                classify_call_capability(&serde_json::json!({ "method": agent })),
+                Some(Capability::DispatchAgent),
+                "expected DispatchAgent for {agent}"
+            );
+        }
+    }
 }

@@ -194,6 +194,7 @@ pub struct DaemonIpcState {
     pub active_region: RwLock<Option<String>>,
     pub pty_attach: RwLock<Option<Arc<PtyAttachHostManager>>>,
     full_access_enabled: std::sync::atomic::AtomicBool,
+    last_relay_rtt_ms: std::sync::atomic::AtomicU64,
     pub workspace_revocation_handler: RwLock<Option<WorkspaceRevocationHandler>>,
     pub wake_events: RwLock<VecDeque<WakeEvent>>,
     pub seen_wake_event_ids: RwLock<BTreeSet<String>>,
@@ -269,6 +270,7 @@ impl DaemonIpcState {
             connect_mode,
             started_at: Instant::now(),
             full_access_enabled: std::sync::atomic::AtomicBool::new(false),
+            last_relay_rtt_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 
@@ -323,6 +325,19 @@ impl DaemonIpcState {
     pub fn full_access_enabled(&self) -> bool {
         self.full_access_enabled
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_relay_rtt_ms(&self, rtt_ms: Option<u32>) {
+        let encoded = rtt_ms.map_or(u64::MAX, u64::from);
+        self.last_relay_rtt_ms
+            .store(encoded, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn relay_rtt_ms(&self) -> Option<u32> {
+        let raw = self
+            .last_relay_rtt_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        u32::try_from(raw).ok()
     }
 
     pub fn set_event_ledger_path(&self, path: &Path) -> Result<(), String> {
@@ -603,6 +618,7 @@ impl DaemonIpcState {
                 "kill_switch_engaged": kill_switch_engaged,
                 "kill_switch_epoch": kill_switch_epoch.to_string(),
                 "full_access_enabled": self.full_access_enabled() && !kill_switch_engaged,
+                "relay_rtt_ms": self.relay_rtt_ms(),
                 "connect_mode": self.connect_mode,
                 "active_p2p_state": p2p_state,
                 "p2p_rtt_ms": p2p_rtt_ms,
