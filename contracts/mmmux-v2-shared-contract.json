@@ -1,5 +1,5 @@
 {
-  "contract_version": "26.1228.6",
+  "contract_version": "26.1228.7",
   "non_goals": [
     "agent_harness",
     "model_aggregator",

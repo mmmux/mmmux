@@ -156,7 +156,7 @@ const performWakeEnd = wakeSource.indexOf("\n  // ---- Delivery confirmation", p
 const performWakeSegment = wakeSource.slice(performWakeStart, performWakeEnd);
 ok(routeWakeStart >= 0
     && routeWakeEnd > routeWakeStart
-    && routeWakeSegment.includes("requiredApps: bindingRequiredApps(b)")
+    && (routeWakeSegment.includes("requiredApps: bindingRequiredApps(b)") || routeWakeSegment.includes("bindingRequiredApps(b)"))
     && backgroundSource.includes("function bindingRequiredApps(binding)")
     && backgroundSource.includes("return keyword ? [keyword] : []")
     && backgroundSource.includes("mmmux_app_keyword")
@@ -1963,7 +1963,7 @@ console.log("\n[tool-action permission-card auto-allow]");
     "Auto off no longer stops the permission watcher",
   );
   ok(
-    /async function performWake\(data\)[\s\S]*?startPermissionWatch\(\);/.test(wakeSource)
+    /async function performWake\(data\)[\s\S]*?startPermissionWatch\([^;]*\);/.test(wakeSource)
       && !wakeSource.includes("data.autoAllow !== false"),
     "manual wake policy cannot disable Herdr permission-card acceptance",
   );

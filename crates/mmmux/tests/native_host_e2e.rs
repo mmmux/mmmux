@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 
@@ -37,13 +37,23 @@ fn unpacked_extension_id_derives_deterministic_a_to_p_and_matches_repo_extension
     assert!(id1.bytes().all(|b| (b'a'..=b'p').contains(&b)));
     assert_eq!(chromium_unpacked_extension_id(&ext).unwrap(), id1);
 
-    let canonical_repo_ext = Path::new("/Users/whshang/Documents/mmmux/mmmux/extension");
-    if canonical_repo_ext.is_dir() {
-        assert_eq!(
-            chromium_unpacked_extension_id(canonical_repo_ext).unwrap(),
-            "knpdclpdbbikgedpcclpmegmhgkifpgo"
-        );
-    }
+    let fixed_dir = PathBuf::from("/tmp/mmmux_deterministic_unpacked_ext_test");
+    let _ = fs::remove_dir_all(&fixed_dir);
+    fs::create_dir_all(&fixed_dir).unwrap();
+    let canonical_str = fs::canonicalize(&fixed_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let digest = mmmux_core::sha256_digest(canonical_str.as_bytes());
+    let expected: String = digest[..16]
+        .iter()
+        .flat_map(|b| [(b'a' + (b >> 4)) as char, (b'a' + (b & 0x0f)) as char])
+        .collect();
+    assert_eq!(
+        chromium_unpacked_extension_id(&fixed_dir).unwrap(),
+        expected
+    );
+    let _ = fs::remove_dir_all(&fixed_dir);
 
     let _ = fs::remove_dir_all(&dir);
 }
