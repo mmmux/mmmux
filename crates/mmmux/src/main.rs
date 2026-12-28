@@ -51,6 +51,27 @@ async fn main() -> ExitCode {
                 }
             };
         }
+        if first == "native-host" {
+            return match mmmux::native_host_install::run_native_host_cli(&args[1..]) {
+                Ok(output) => {
+                    println!("{output}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("mm native-host: {err}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        if first == "extension-host" {
+            return match mmmux::native_host::run_extension_host(&args[1..]).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("mm extension-host: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         if first == "mcp" || first == "mcp-stdio" {
             let opts = match mcp_stdio::parse_stdio_args(&args[1..]) {
                 Ok(o) => o,
@@ -115,6 +136,7 @@ fn print_help() {
          \tmm computers [--json]\n\
          \tmm attach <terminal_id> [--device <id>] [--write|--read-only]\n\
          \tmm pause | mm resume | mm guard <list|approve|deny>\n\
+         \tmm native-host <install|status|uninstall> [--json]\n\
          \tmmmuxd serve [--local-only] [--socket-dir <dir>] [--workspace <path>]\n\
          \tmmmuxd serve --cloud [--socket-dir <dir>] [--workspace <path>] [--allow-exec]\n\
          \t--allow-exec enables unattended mmmux_exec in explicit workspaces with Cloud automation entitlement.\n"

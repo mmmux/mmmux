@@ -7,6 +7,7 @@ export const WAKE_SUPPORTED_PROVIDERS = Object.freeze([
   "gemini",
   "chatgpt",
   "claude",
+  "grok",
   "deepseek",
 ]);
 
@@ -30,6 +31,7 @@ export function detectWebChatProvider(urlRaw) {
   if (host === "gemini.google.com") return "gemini";
   if (host === "chatgpt.com" || host === "chat.openai.com") return "chatgpt";
   if (host === "claude.ai") return "claude";
+  if (host === "grok.com") return "grok";
   if (host === "chat.deepseek.com") return "deepseek";
   return null;
 }

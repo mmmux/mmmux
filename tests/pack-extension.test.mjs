@@ -187,3 +187,34 @@ test("standalone packaging refuses an unsupported channel and a key that does no
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("user gets official 4-arch Porcelain marks without legacy H icon or glassmorphism | Given extension UI files and manifest icons | When inspected | Then all surfaces embed the 4-arch SVG mark, drop backdrop-filter, and promote Gemini to static content_scripts", async () => {
+  const repoRoot = new URL("../", import.meta.url).pathname;
+  const manifest = JSON.parse(await readFile(join(repoRoot, "extension", "manifest.json"), "utf8"));
+  const ccHtml = await readFile(join(repoRoot, "extension", "control-center.html"), "utf8");
+  const ccCss = await readFile(join(repoRoot, "extension", "control-center.css"), "utf8");
+  const optHtml = await readFile(join(repoRoot, "extension", "options.html"), "utf8");
+  const wakeJs = await readFile(join(repoRoot, "extension", "content", "wake.js"), "utf8");
+
+  assert.equal(
+    manifest.content_scripts.some((entry) => entry.matches.includes("https://gemini.google.com/*")),
+    true,
+  );
+  assert.equal(
+    manifest.web_accessible_resources[0].matches.some((m) => /z\.ai|deepseek/.test(m)),
+    false,
+  );
+  for (const [label, content] of [
+    ["control-center.html", ccHtml],
+    ["options.html", optHtml],
+    ["wake.js", wakeJs],
+  ]) {
+    assert.match(content, /viewBox="4 0 92 32"/, `${label} must embed 4-arch SVG mark`);
+  }
+  assert.doesNotMatch(wakeJs, /M4 3\.5v13M16 3\.5v13M4 10h12/, "legacy 1.x H icon must be removed");
+  assert.doesNotMatch(ccCss, /backdrop-filter/, "Porcelain CSS must omit decorative backdrop-filter");
+  assert.doesNotMatch(optHtml, /backdrop-filter/, "Porcelain Options CSS must omit decorative backdrop-filter");
+  assert.match(ccHtml, /id="nativeHostSetupCard"/);
+  assert.match(ccHtml, /id="copyNativeHostCmdButton"/);
+  assert.match(ccHtml, /id="themeToggleButton"/);
+});

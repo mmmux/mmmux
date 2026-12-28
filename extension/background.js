@@ -73,7 +73,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.6";
+const H2W_SCRIPT_VERSION = "26.1228.7";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -196,68 +196,13 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
     },
     isHome: isRootSiteHomeUrl,
   }),
-  "z.ai": Object.freeze({
-    site: "z.ai",
-    tier: "experimental",
-    origin: "https://chat.z.ai",
-    tabPattern: "*://chat.z.ai/*",
-    permPattern: "https://chat.z.ai/*",
-    experimentalFlag: "experimentalZAiEnabled",
-    scriptSpec: Object.freeze({
-      id: "mmmux-experimental-zai",
-      matches: ["https://chat.z.ai/*"],
-      js: [
-        "content/base.js", "content/injector/zai.js", "content/webmcp/speaks-json.js",
-        "content/webmcp/json-bridge-core.js", "content/webmcp/json-bridge.js", "performance-core.js",
-        "content/hud/state-view.js", "content/hud/tooltip.js", "content/hud/renderer.js",
-        "content/hud/hud.js", "content/wake.js",
-      ],
-      runAt: "document_idle",
-      persistAcrossSessions: true,
-    }),
-    parseConversation: null,
-    isHome: null,
-  }),
-  deepseek: Object.freeze({
-    site: "deepseek",
-    tier: "experimental",
-    origin: "https://chat.deepseek.com",
-    tabPattern: "*://chat.deepseek.com/*",
-    permPattern: "https://chat.deepseek.com/*",
-    experimentalFlag: "experimentalDeepSeekEnabled",
-    scriptSpec: Object.freeze({
-      id: "mmmux-experimental-deepseek",
-      matches: ["https://chat.deepseek.com/*"],
-      js: [
-        "content/base.js", "content/injector/deepseek.js", "content/webmcp/speaks-json.js",
-        "content/webmcp/json-bridge-core.js", "content/webmcp/json-bridge.js", "performance-core.js",
-        "content/hud/state-view.js", "content/hud/tooltip.js", "content/hud/renderer.js",
-        "content/hud/hud.js", "content/wake.js",
-      ],
-      runAt: "document_idle",
-      persistAcrossSessions: true,
-    }),
-    parseConversation: null,
-    isHome: null,
-  }),
   gemini: Object.freeze({
     site: "gemini",
-    tier: "experimental",
+    tier: "core",
     origin: "https://gemini.google.com",
     tabPattern: "*://gemini.google.com/*",
-    permPattern: "https://gemini.google.com/*",
-    experimentalFlag: "experimentalGeminiEnabled",
-    scriptSpec: Object.freeze({
-      id: "mmmux-experimental-gemini",
-      matches: ["https://gemini.google.com/*"],
-      js: [
-        "content/base.js", "content/injector/gemini.js", "performance-core.js",
-        "content/hud/state-view.js", "content/hud/tooltip.js", "content/hud/renderer.js",
-        "content/hud/hud.js", "content/wake.js",
-      ],
-      runAt: "document_idle",
-      persistAcrossSessions: true,
-    }),
+    experimentalFlag: null,
+    scriptSpec: null,
     parseConversation(rawUrl) {
       try {
         const url = new URL(String(rawUrl || ""));
@@ -291,7 +236,7 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
 }));
 const PROVIDER_ENTRIES = Object.freeze(Object.values(PROVIDER_REGISTRY));
 const PROVIDER_BY_ORIGIN = new Map(PROVIDER_ENTRIES.map((entry) => [entry.origin, entry]));
-const CORE_TAB_PROVIDER_ORDER = Object.freeze(["claude", "chatgpt"]);
+const CORE_TAB_PROVIDER_ORDER = Object.freeze(["claude", "chatgpt", "gemini"]);
 // The tab-pattern lookups used to be plain site-keyed tables. Keeping that shape
 // is what makes an untyped provider argument behave exactly as before: JavaScript
 // performs the property-key conversion itself (symbols stay symbols, a boxed
@@ -319,7 +264,12 @@ function supportedBrowserRegistryProviders() {
       && typeof entry.parseConversation === "function",
   );
 }
-const RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS = ["mmmux-experimental-grok"];
+const RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS = [
+  "mmmux-experimental-grok",
+  "mmmux-experimental-gemini",
+  "mmmux-experimental-zai",
+  "mmmux-experimental-deepseek",
+];
 const PUSH_CONNECT_MS = 5000;
 // The Rust push endpoint emits an SSE heartbeat every 15s. A Native Messaging
 // stream that stays open but delivers no bytes across this wider window is
@@ -510,12 +460,10 @@ let CFG = {
   progressTemplate: "",
   manualContinueMessage: "",
   idleNudgeEnabled: true,
-  // Experimental Web AI origins stay opt-in until their compatibility/UAT gate
-  // passes. Grok is a supported 1.0 WebChat surface whose authority is the
-  // revocable Chrome site permission, not extension configuration.
-  experimentalZAiEnabled: false,
-  experimentalDeepSeekEnabled: false,
-  experimentalGeminiEnabled: false,
+  // Core WebChat surfaces (chatgpt, claude, gemini) are manifest-managed and
+  // work out of the box. Grok is a supported dynamic surface governed by
+  // Chrome site access. Non-MCP prompt-injection experimental sites (z.ai,
+  // deepseek) are retired.
 };
 let PROJECT_AUTOMATION = {};
 let CONVERSATION_AUTOMATION = {};
@@ -543,8 +491,9 @@ function isJsonBridgeConversation(convKey) {
 }
 
 function experimentalSiteEnabled(site) {
-  const flag = getProviderEntry(site)?.experimentalFlag;
-  return flag ? CFG[flag] === true : true;
+  const entry = getProviderEntry(site);
+  if (!entry) return false;
+  return entry.experimentalFlag ? CFG[entry.experimentalFlag] === true : true;
 }
 
 async function activeH2WTabUrls() {
@@ -584,7 +533,9 @@ async function activeH2WTabUrlsForProvider(provider) {
     ? getProviderEntry("chatgpt")?.tabPattern
     : provider === "claude"
       ? getProviderEntry("claude")?.tabPattern
-      : EXPERIMENTAL_TAB_PATTERNS[provider] || SUPPORTED_DYNAMIC_TAB_PATTERNS[provider] || null;
+      : provider === "gemini"
+        ? getProviderEntry("gemini")?.tabPattern
+        : EXPERIMENTAL_TAB_PATTERNS[provider] || SUPPORTED_DYNAMIC_TAB_PATTERNS[provider] || null;
   if (!pattern) return urls;
   return urls.includes(pattern) ? [pattern] : [];
 }
@@ -692,10 +643,12 @@ function conversationAutomationSiteForConversation(convKey) {
   const chatgpt = chatGptConversationInfo(convKey);
   if (chatgpt?.site === "chatgpt" && !chatgpt.project_id && chatgpt.conversation_id) return "chatgpt";
   const gemini = PROVIDER_REGISTRY.gemini?.parseConversation?.(convKey);
-  if (gemini?.site === "gemini" && gemini.conversation_id) {
-    return experimentalSiteEnabled("gemini") ? "gemini" : null;
-  }
-  return jsonBridgeSiteForConversation(convKey);
+  if (gemini?.site === "gemini" && gemini.conversation_id) return "gemini";
+  const claude = PROVIDER_REGISTRY.claude?.parseConversation?.(convKey);
+  if (claude?.site === "claude" && claude.conversation_id) return "claude";
+  const grok = PROVIDER_REGISTRY.grok?.parseConversation?.(convKey);
+  if (grok?.site === "grok" && grok.conversation_id) return "grok";
+  return null;
 }
 
 function isConversationAutomationConversation(convKey) {
@@ -768,9 +721,6 @@ function validateJsonBridgeSender(msg, sender) {
 async function authorizeConversationAutomation(msg, sender) {
   const convKey = String(msg?.convKey || "").trim();
   const site = String(msg?.site || "").trim();
-  if (["z.ai", "deepseek", "gemini"].includes(site) && !experimentalSiteEnabled(site)) {
-    return { ok: false, error: "experimental-site-disabled" };
-  }
   const expectedSite = conversationAutomationSiteForConversation(convKey);
   if (!expectedSite || site !== expectedSite) {
     return { ok: false, error: "conversation-automation-site-mismatch" };
@@ -782,8 +732,8 @@ async function authorizeConversationAutomation(msg, sender) {
       if (!senderInfo || senderInfo.project_id || senderInfo.convKey !== convKey) {
         return { ok: false, error: "conversation-automation-sender-mismatch" };
       }
-    } else if (expectedSite === "gemini") {
-      const senderInfo = PROVIDER_REGISTRY.gemini?.parseConversation?.(senderUrl);
+    } else if (["gemini", "claude", "grok"].includes(expectedSite)) {
+      const senderInfo = PROVIDER_REGISTRY[expectedSite]?.parseConversation?.(senderUrl);
       if (!senderInfo || senderInfo.convKey !== convKey) {
         return { ok: false, error: "conversation-automation-sender-mismatch" };
       }
@@ -3381,9 +3331,18 @@ function bumpExperimentalSiteEpoch(site) {
   return next;
 }
 
+const RETIRED_EXPERIMENTAL_ORIGINS = new Set([
+  "https://chat.z.ai",
+  "https://chat.deepseek.com",
+]);
+
 function experimentalSiteForUrl(rawUrl) {
   try {
-    const entry = PROVIDER_BY_ORIGIN.get(new URL(String(rawUrl || "")).origin);
+    const origin = new URL(String(rawUrl || "")).origin;
+    if (RETIRED_EXPERIMENTAL_ORIGINS.has(origin)) {
+      return origin === "https://chat.z.ai" ? "z.ai" : "deepseek";
+    }
+    const entry = PROVIDER_BY_ORIGIN.get(origin);
     return entry?.tier === "experimental" ? entry.site : null;
   } catch (_) {
     return null;
@@ -3393,6 +3352,7 @@ function experimentalSiteForUrl(rawUrl) {
 function experimentalSiteForRequest({ site = null, url = null, convKey = null, tabId = null, sender = null } = {}) {
   const rawSite = typeof site === "string" ? site.trim() : "";
   const normalizedSite = rawSite === "claude.ai" ? "claude" : rawSite;
+  if (normalizedSite === "z.ai" || normalizedSite === "deepseek") return normalizedSite;
   const direct = getProviderEntry(normalizedSite);
   if (direct) return direct.tier === "experimental" ? direct.site : null;
   for (const candidate of [convKey, url, sender?.tab?.url, sender?.url]) {
@@ -3415,6 +3375,9 @@ function experimentalSiteForRequest({ site = null, url = null, convKey = null, t
 
 function snapshotExperimentalSiteEpochs() {
   const out = {};
+  for (const retired of ["z.ai", "deepseek"]) {
+    out[retired] = { enabled: false, epoch: 0 };
+  }
   for (const entry of PROVIDER_ENTRIES) {
     if (entry.tier === "experimental") {
       out[entry.site] = {
@@ -3427,6 +3390,7 @@ function snapshotExperimentalSiteEpochs() {
 }
 
 function isExperimentalSiteSnapshotCurrent(site, snapshots) {
+  if (site === "z.ai" || site === "deepseek") return false;
   const entry = getProviderEntry(site);
   if (!entry || entry.tier !== "experimental") return true;
   const snap = snapshots?.[entry.site];
@@ -3435,6 +3399,9 @@ function isExperimentalSiteSnapshotCurrent(site, snapshots) {
 }
 
 function captureExperimentalSiteToken(site) {
+  if (site === "z.ai" || site === "deepseek") {
+    return { site, enabled: false, epoch: 0 };
+  }
   const entry = getProviderEntry(site);
   if (!entry || entry.tier !== "experimental") return null;
   return {
@@ -15982,7 +15949,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const rawRegisteringSite = String(msg.site || "").trim();
       const registeringSite = rawRegisteringSite === "claude.ai" ? "claude" : rawRegisteringSite;
       const registeringProvider = getProviderEntry(registeringSite);
-      if (registeringProvider?.tier === "experimental" && !experimentalSiteEnabled(registeringSite)) {
+      if (["z.ai", "deepseek"].includes(registeringSite)
+          || (registeringProvider?.tier === "experimental" && !experimentalSiteEnabled(registeringSite))) {
         sendResponse({ ok: false, error: "experimental-site-disabled" });
         return;
       }
@@ -16548,8 +16516,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           || sender?.frameId !== 0
           || (lifecycle && lifecycle !== "active")
           || !documentId
-          || tabOrigin !== "https://gemini.google.com"
-          || !experimentalSiteEnabled("gemini")) {
+          || tabOrigin !== "https://gemini.google.com") {
         sendResponse({ ok: false, error: "gemini-wiz-unavailable" });
         return;
       }
@@ -16946,6 +16913,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       delete incoming.jevJudgeApiKey;
       delete incoming.jevJudgeModel;
       delete incoming.experimentalGrokEnabled;
+      delete incoming.experimentalZAiEnabled;
+      delete incoming.experimentalDeepSeekEnabled;
+      delete incoming.experimentalGeminiEnabled;
       delete incoming.enabled;
       delete incoming.idleNudgeEnabled;
       const prevExperimental = typeof experimentalSiteStatesSnapshot === "function"
@@ -16986,6 +16956,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           "autoAllow",
           "token",
           "experimentalGrokEnabled",
+          "experimentalZAiEnabled",
+          "experimentalDeepSeekEnabled",
+          "experimentalGeminiEnabled",
           "jevJudgeMode",
           "jevJudgeThreshold",
           "llmJudgePromptTemplate",

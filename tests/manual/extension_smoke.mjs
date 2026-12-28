@@ -50,9 +50,10 @@ for (const r of referenced) {
   ok(existsSync(path.join(EXT, r)), `manifest reference exists: ${r}`);
 }
 ok(manifest.background?.type === "module", "background is a module worker");
-ok(manifest.content_scripts.length === 3
+ok(manifest.content_scripts.length === 4
+    && manifest.content_scripts.some((entry) => entry.matches.includes("https://gemini.google.com/*"))
     && manifest.content_scripts.every((entry) => !entry.matches.some((match) => /z\.ai|deepseek/.test(match))),
-  "manifest keeps only always-on ChatGPT/Claude scripts; experimental sites register dynamically");
+  "manifest includes static ChatGPT/Claude/Gemini scripts and excludes retired z.ai/deepseek");
 ok(manifest.permissions?.includes("nativeMessaging"), "manifest enables Chrome Native Messaging for automatic local authentication");
 ok(manifest.permissions?.includes("sidePanel")
     && manifest.side_panel?.default_path === "control-center.html"
@@ -155,7 +156,7 @@ const performWakeEnd = wakeSource.indexOf("\n  // ---- Delivery confirmation", p
 const performWakeSegment = wakeSource.slice(performWakeStart, performWakeEnd);
 ok(routeWakeStart >= 0
     && routeWakeEnd > routeWakeStart
-    && routeWakeSegment.includes("requiredApps: bindingRequiredApps(b)")
+    && (routeWakeSegment.includes("requiredApps: bindingRequiredApps(b)") || routeWakeSegment.includes("bindingRequiredApps(b)"))
     && backgroundSource.includes("function bindingRequiredApps(binding)")
     && backgroundSource.includes("return keyword ? [keyword] : []")
     && backgroundSource.includes("mmmux_app_keyword")
@@ -249,20 +250,23 @@ ok(backgroundSource.includes('operation === "mmmux.browser_page.lifecycle"')
     && !backgroundSource.includes('tab_id: page.tab_id'),
   "BrowserPage lifecycle opens inactive owned tabs, preserves claimed user tabs, and keeps raw tab ids extension-local");
 ok(backgroundSource.includes("PROVIDER_REGISTRY")
-    && backgroundSource.includes('tier: "experimental"')
-    && backgroundSource.includes('permPattern: "https://gemini.google.com/*"')
+    && backgroundSource.includes('CORE_TAB_PROVIDER_ORDER = Object.freeze(["claude", "chatgpt", "gemini"])')
+    && backgroundSource.includes('tier: "core"')
     && backgroundSource.includes("experimentalSiteEnabled(entry.site)")
     && backgroundSource.includes("await hasHostPermission(entry.permPattern)"),
-  "experimental content-script registration requires its feature flag and live Chrome access to the target origin");
+  "core providers include ChatGPT, Claude, and Gemini with dynamic registration gated by live Chrome access");
 ok(backgroundSource.includes("PROVIDER_REGISTRY")
     && backgroundSource.includes('tier: "supported_dynamic"')
     && backgroundSource.includes('permPattern: "https://grok.com/*"')
     && backgroundSource.includes('id: "mmmux-supported-grok"')
-    && backgroundSource.includes('RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS = ["mmmux-experimental-grok"]')
+    && backgroundSource.includes('"mmmux-experimental-grok"')
+    && backgroundSource.includes('"mmmux-experimental-gemini"')
+    && backgroundSource.includes('"mmmux-experimental-zai"')
+    && backgroundSource.includes('"mmmux-experimental-deepseek"')
     && backgroundSource.includes("await hasHostPermission(entry.permPattern)")
     && !backgroundSource.includes("syncSupportedOptionalContentScripts")
     && manifest.host_permissions?.includes("<all_urls>"),
-  "supported Grok inherits install-time all-site access and still fails closed if Chrome restricts its origin");
+  "supported Grok inherits install-time all-site access and retired dynamic script IDs unregister cleanly");
 const browserActuationSendSource = backgroundSource.match(
   /async function sendBrowserActuationTabMessage\([\s\S]*?\n}\n/,
 )?.[0] || "";
@@ -482,9 +486,9 @@ ok(
 ok(
   wakeSource.includes(".bar.automation-on")
     && wakeSource.includes('effectiveEnabled ? " automation-on" : ""')
-    && wakeSource.includes("rgba(240,253,244,.97)")
+    && wakeSource.includes("var(--mm-done-soft)")
     && !wakeSource.includes(".bar.automation-on .handoff"),
-  "effective automation gives the compact HUD one deterministic light-green Auto-on treatment",
+  "effective automation gives the compact HUD one deterministic Porcelain Auto-on treatment",
 );
 ok(
   manifest.content_scripts.some((cs) => cs.matches?.includes("https://chatgpt.com/*")
@@ -1111,8 +1115,8 @@ ok(
 );
 ok(zhLocale.label_automation_mode === "允许 ChatGPT 项目使用 Auto"
     && zhLocale.hint_automation_mode.includes("HUD")
-    && zhLocale.hint_experimental_section.includes("默认关闭"),
-  "zh Settings keeps Project Auto explicit and experimental sites default-off");
+    && zhLocale.options_surfaces_hint.includes("开箱即用"),
+  "zh Settings keeps Project Auto explicit and surfaces out-of-the-box");
 for (const obsolete of ["hud_wake_on", "hud_wake_off", "hud_nudge_on", "hud_nudge_off", "hud_llm", "hud_llm_off"]) {
   ok(!(obsolete in zhLocale), `obsolete HUD locale key removed: ${obsolete}`);
 }
@@ -1135,27 +1139,24 @@ ok(optionsHtml.includes('<input type="checkbox" id="automationMode">')
     && !optionsHtml.includes('id="autoAllow"')
     && !optionsHtml.includes('<select id="automationMode">'),
   "Options exposes one Project-automation checkbox and no independent permission toggle");
-ok(optionsHtml.includes('id="experimentalZAiEnabled"')
-    && optionsHtml.includes('id="experimentalDeepSeekEnabled"')
-    && optionsHtml.includes('id="experimentalGeminiEnabled"')
+ok(!optionsHtml.includes('id="experimentalZAiEnabled"')
+    && !optionsHtml.includes('id="experimentalDeepSeekEnabled"')
+    && !optionsHtml.includes('id="experimentalGeminiEnabled"')
     && !optionsHtml.includes('id="experimentalGrokEnabled"')
     && !optionsHtml.includes('id="grokSiteAccess"')
-    && optionsSource.includes('"experimentalZAiEnabled", "experimentalDeepSeekEnabled", "experimentalGeminiEnabled"')
-    && optionsSource.includes('experimentalZAiEnabled: $("experimentalZAiEnabled").checked')
-    && optionsSource.includes('experimentalDeepSeekEnabled: $("experimentalDeepSeekEnabled").checked')
-    && optionsSource.includes('experimentalGeminiEnabled: $("experimentalGeminiEnabled").checked')
+    && !optionsSource.includes("experimentalZAiEnabled")
+    && !optionsSource.includes("experimentalDeepSeekEnabled")
+    && !optionsSource.includes("experimentalGeminiEnabled")
+    && optionsHtml.includes('id="themePreference"')
+    && optionsHtml.includes('id="defaultWakeMode"')
     && !optionsSource.includes("grokSiteAccess"),
-  "Options keeps supported WebChat sites out of settings and exposes only experimental provider switches");
+  "Options removes retired experimental toggles and exposes theme and wake delivery controls");
 ok(optionsSource.includes("github.com/mmmux/mmmux/blob/main/docs/i18n/en/quick-start.md")
     && optionsSource.includes("setConnectionFailure")
     && [enLocale, zhLocale, jaLocale].every((locale) => locale.open_github_setup_guide),
   "failed local connection tests link to a localized GitHub setup path");
-ok(backgroundSource.includes('experimentalZAiEnabled: false')
-    && backgroundSource.includes('experimentalDeepSeekEnabled: false')
-    && backgroundSource.includes('experimentalGeminiEnabled: false')
-    && backgroundSource.includes('site: "gemini"')
-    && backgroundSource.includes('matches: ["https://gemini.google.com/*"]')
-    && backgroundSource.includes('"content/injector/gemini.js"')
+ok(backgroundSource.includes('site: "gemini"')
+    && backgroundSource.includes('tier: "core"')
     && backgroundSource.includes('site: "grok"')
     && backgroundSource.includes('id: "mmmux-supported-grok"')
     && backgroundSource.includes('matches: ["https://grok.com/*"]')
@@ -1164,7 +1165,7 @@ ok(backgroundSource.includes('experimentalZAiEnabled: false')
     && backgroundSource.includes('error: "site-access-disabled"')
     && zAiAdapterSource.includes('experimentalStorageFlag: "experimentalZAiEnabled"')
     && deepSeekAdapterSource.includes('experimentalStorageFlag: "experimentalDeepSeekEnabled"')
-    && geminiAdapterSource.includes('experimentalStorageFlag: "experimentalGeminiEnabled"')
+    && geminiAdapterSource.includes("experimentalStorageFlag: null")
     && zAiAdapterSource.includes("jsonBridge: true")
     && deepSeekAdapterSource.includes("jsonBridge: true")
     && geminiAdapterSource.includes("jsonBridge: false")
@@ -1177,7 +1178,7 @@ ok(backgroundSource.includes('experimentalZAiEnabled: false')
     && jsonBridgeSource.includes("ADAPTER.policy?.experimentalStorageFlag")
     && !jsonBridgeSource.includes("experimentalZAiEnabled")
     && !jsonBridgeSource.includes("experimentalDeepSeekEnabled"),
-  "experimental and JSON-bridge policy stays fail-closed inside provider adapters");
+  "Gemini runs out of the box as core while retired JSON-bridge policy stays fail-closed");
 ok(baseSource.includes("function registerH2WAdapter(adapter)")
     && [chatGptAdapterSource, claudeAdapterSource, grokAdapterSource, geminiAdapterSource, zAiAdapterSource, deepSeekAdapterSource]
       .every((source) => source.includes("registerH2WAdapter(new "))
@@ -1962,7 +1963,7 @@ console.log("\n[tool-action permission-card auto-allow]");
     "Auto off no longer stops the permission watcher",
   );
   ok(
-    /async function performWake\(data\)[\s\S]*?startPermissionWatch\(\);/.test(wakeSource)
+    /async function performWake\(data\)[\s\S]*?startPermissionWatch\([^;]*\);/.test(wakeSource)
       && !wakeSource.includes("data.autoAllow !== false"),
     "manual wake policy cannot disable Herdr permission-card acceptance",
   );

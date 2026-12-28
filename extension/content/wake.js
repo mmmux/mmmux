@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.6";
+const H2W_CONTENT_VERSION = "26.1228.7";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -11530,81 +11530,138 @@ function normalizeHerdrMentionAlias(value) {
           position: fixed; z-index: 2147483645; right: max(8px, env(safe-area-inset-right));
           top: 24dvh; transform: translateY(-50%);
           display: flex; flex-direction: row-reverse; align-items: center; gap: 6px;
-          font: 12px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-          --accent: #88919d;
+          font: 12px/1.35 "Geist",-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
+          --mm-panel: #ffffff;
+          --mm-surface: #f4f7f5;
+          --mm-raised: #eaf1ee;
+          --mm-border: #cbd6d1;
+          --mm-text: #10201b;
+          --mm-muted: #5f716a;
+          --mm-dim: #7a8b84;
+          --mm-primary: #087f5b;
+          --mm-working: #087f5b;
+          --mm-working-soft: #e3f4ee;
+          --mm-done: #16a34a;
+          --mm-done-soft: #e5f6eb;
+          --mm-blocked: #b45309;
+          --mm-blocked-soft: #fef3e2;
+          --mm-alert: #dc2626;
+          --mm-alert-soft: #fdeaea;
+          --mm-float-shadow: 0 4px 16px rgba(16, 32, 27, 0.12);
+          --logo-1: #2563eb;
+          --logo-2: #0891b2;
+          --logo-3: #0d9488;
+          --logo-4: #16a34a;
+          --accent: var(--mm-dim);
         }
         .handle, .bar {
-          box-sizing: border-box; color: #252525; background: rgba(255,255,255,.98);
-          border: 1px solid #dedede; border-radius: 13px; box-shadow: 0 4px 18px rgba(0,0,0,.11);
+          box-sizing: border-box; color: var(--mm-text); background: var(--mm-panel);
+          border: 1px solid var(--mm-border); border-radius: 12px; box-shadow: var(--mm-float-shadow);
+          transition: background-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1),
+            border-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1),
+            color 120ms ease-out;
         }
         .handle {
-          position: relative; width: 36px; height: 36px; flex: none; padding: 0;
+          position: relative; width: 38px; height: 38px; flex: none; padding: 0;
           display: grid; place-items: center; cursor: pointer;
         }
+        .handle svg { width: 24px; height: 9px; display: block; }
         .handle::after {
           content: ""; position: absolute; right: -1px; bottom: -1px;
-          width: 8px; height: 8px; border: 2px solid white; border-radius: 50%; background: var(--accent);
+          width: 9px; height: 9px; border: 2px solid var(--mm-panel); border-radius: 999px;
+          background: var(--accent);
+          transition: background-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1);
         }
-        .dock:has(.automation-on, .done) { --accent: #16a36d; }
-        .dock:has(.working, .waiting) { --accent: #3882ee; }
-        .dock:has(.blocked, .recovering) { --accent: #d97706; }
-        .dock:has(.failed) { --accent: #dc4545; }
+        .dock:has(.automation-on, .done) { --accent: var(--mm-done); }
+        .dock:has(.working, .waiting) { --accent: var(--mm-working); }
+        .dock:has(.blocked, .recovering) { --accent: var(--mm-blocked); }
+        .dock:has(.failed) { --accent: var(--mm-alert); }
         .bar {
-          width: min(260px, calc(100vw - 60px)); max-height: 36dvh; overflow: auto;
-          display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 9px;
+          width: min(264px, calc(100vw - 60px)); max-height: 38dvh; overflow: auto;
+          display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 10px;
         }
         [hidden] { display: none !important; }
-        .bar.automation-on { color: #14532d; background: rgba(240,253,244,.97); border-color: #86d49f; }
+        .bar.automation-on { color: var(--mm-done); background: var(--mm-done-soft); border-color: var(--mm-done); }
         .summary {
           grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap;
           gap: 3px 7px; padding: 2px 3px 5px; overflow-wrap: anywhere; cursor: pointer;
+          color: var(--mm-text);
         }
         .web-status, .status { font-weight: 600; }
-        .scope-counts { color: #686868; font-size: 11px; }
-        .divider { color: #aaa; }
+        .scope-counts { color: var(--mm-muted); font-size: 11px; }
+        .divider { color: var(--mm-dim); }
         button { font: inherit; color: inherit; }
-        button:focus-visible { outline: 2px solid #4386e7; outline-offset: 1px; }
+        button:focus-visible { outline: 2px solid var(--mm-primary); outline-offset: 2px; }
         .quick, .manual {
-          min-width: 0; min-height: 31px; border: 1px solid #dedede; background: #fafafa;
-          border-radius: 8px; cursor: pointer; padding: 4px 6px; overflow-wrap: anywhere;
+          min-width: 0; min-height: 31px; border: 1px solid var(--mm-border); background: var(--mm-surface);
+          color: var(--mm-text); border-radius: 6px; cursor: pointer; padding: 4px 6px; overflow-wrap: anywhere;
+          transition: background-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1),
+            border-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1),
+            color 120ms ease-out;
         }
         .manual-handoff:not([hidden]) + .quick { grid-column: 1 / -1; }
-        button:enabled:hover { border-color: #8a98ad; }
-        .quick.on { color: #166534; background: #f0fdf4; border-color: #bbf7d0; }
-        .quick.off { color: #6b7280; background: #f5f5f5; }
-        .quick.decision-warn { color: #92400e; border-color: #f0c36d; }
-        .quick.decision-error { color: #991b1b; border-color: #e49a9a; }
+        button:enabled:hover { border-color: var(--mm-primary); background: var(--mm-raised); }
+        .quick.on { color: var(--mm-done); background: var(--mm-done-soft); border-color: var(--mm-done); }
+        .quick.off { color: var(--mm-muted); background: var(--mm-surface); }
+        .quick.decision-warn { color: var(--mm-blocked); background: var(--mm-blocked-soft); border-color: var(--mm-blocked); }
+        .quick.decision-error { color: var(--mm-alert); background: var(--mm-alert-soft); border-color: var(--mm-alert); }
         .manual.locked { opacity: .45; cursor: not-allowed; }
         .toast {
           position: fixed; z-index: 2147483646; right: 8px; top: 8px; pointer-events: none;
-          max-width: min(420px, calc(100vw - 40px)); overflow-wrap: anywhere; padding: 6px 9px; border: 1px solid #d7d7d7;
-          border-radius: 8px; background: rgba(255,255,255,.98); color: #333;
-          box-shadow: 0 4px 16px rgba(0,0,0,.12); font: 11px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+          max-width: min(420px, calc(100vw - 40px)); overflow-wrap: anywhere; padding: 6px 10px;
+          border: 1px solid #cbd6d1; border-radius: 6px; background: #ffffff; color: #10201b;
+          box-shadow: 0 4px 16px rgba(16, 32, 27, 0.12);
+          font: 11.5px/1.35 "Geist",-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
         }
-        .toast.ok { border-color: #86d49f; }
-        .toast.warn { border-color: #f0c36d; color: #92400e; }
-        .toast.err { border-color: #e49a9a; color: #991b1b; }
+        .toast.ok { border-color: #16a34a; background: #e5f6eb; color: #16a34a; }
+        .toast.warn { border-color: #b45309; background: #fef3e2; color: #b45309; }
+        .toast.err { border-color: #dc2626; background: #fdeaea; color: #dc2626; }
         @media (prefers-color-scheme: dark) {
-          .bar, .handle { color: #eee; background: rgba(30,30,30,.98); border-color: #454545; box-shadow: 0 4px 18px rgba(0,0,0,.32); }
-          .handle::after { border-color: #1e1e1e; }
-          .bar.automation-on { color: #b8efc8; background: rgba(29,64,43,.96); border-color: #477b59; }
-          .scope-counts { color: #aaa; }
-          .divider { color: #666; }
-          .quick, .manual { background: #292929; border-color: #454545; }
-          .quick.on { color: #bbf7d0; background: #1d5130; border-color: #5aa773; }
-          .quick.off { color: #bbb; background: #292929; }
-          .quick.decision-warn { color: #fde68a; border-color: #a16207; }
-          .quick.decision-error { color: #fecaca; border-color: #7f1d1d; }
-          .toast { color: #eee; background: rgba(30,30,30,.98); border-color: #555; }
-          .toast.warn { color: #fde68a; border-color: #a16207; }
-          .toast.err { color: #fecaca; border-color: #7f1d1d; }
+          .dock {
+            --mm-panel: #10201b;
+            --mm-surface: #162a24;
+            --mm-raised: #1d362e;
+            --mm-border: #284239;
+            --mm-text: #edf5f1;
+            --mm-muted: #9db4aa;
+            --mm-dim: #7e968b;
+            --mm-primary: #2fbf8f;
+            --mm-working: #2fbf8f;
+            --mm-working-soft: #122d24;
+            --mm-done: #3ecf8e;
+            --mm-done-soft: #122f22;
+            --mm-blocked: #f2a33c;
+            --mm-blocked-soft: #2e2212;
+            --mm-alert: #ff6b6b;
+            --mm-alert-soft: #311717;
+            --mm-float-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+            --logo-1: #6ea8ff;
+            --logo-2: #38bdf8;
+            --logo-3: #2dd4bf;
+            --logo-4: #3ecf8e;
+          }
+          .toast { color: #edf5f1; background: #10201b; border-color: #284239; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42); }
+          .toast.ok { border-color: #3ecf8e; background: #122f22; color: #3ecf8e; }
+          .toast.warn { border-color: #f2a33c; background: #2e2212; color: #f2a33c; }
+          .toast.err { border-color: #ff6b6b; background: #311717; color: #ff6b6b; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .handle, .bar, .handle::after, .quick, .manual { transition-duration: 0.01ms !important; }
         }
       </style>
       <div class="toast" role="status" hidden></div>
       <div class="dock">
         <button type="button" class="handle" aria-expanded="false" aria-controls="actions" aria-label="mmmux">
-          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
-            <path d="M4 3.5v13M16 3.5v13M4 10h12"/>
+          <svg aria-hidden="true" viewBox="4 0 92 32" fill="none">
+            <defs>
+              <linearGradient id="mmHudLogoGrad" x1="10" y1="16" x2="90" y2="16" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="var(--logo-1)" />
+                <stop offset="33.3%" stop-color="var(--logo-2)" />
+                <stop offset="66.7%" stop-color="var(--logo-3)" />
+                <stop offset="100%" stop-color="var(--logo-4)" />
+              </linearGradient>
+            </defs>
+            <path d="M10 27V15a10 10 0 0 1 20 0v12M30 15a10 10 0 0 1 20 0v12M50 15a10 10 0 0 1 20 0v12M70 15a10 10 0 0 1 20 0v12" stroke="url(#mmHudLogoGrad)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </button>
         <div class="bar" id="actions" part="bar" hidden>

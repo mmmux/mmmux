@@ -12,6 +12,12 @@ pub mod p2p_mesh;
 pub mod pty_attach_host;
 pub mod secret_redactor;
 
+/// Raw SHA-256 digest of `bytes`.
+pub fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(bytes).into()
+}
+
 /// The RFC 7636 S256 challenge for a native OAuth client's random verifier.
 pub fn oauth_pkce_s256(verifier: &str) -> String {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
