@@ -1,7 +1,8 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use mmmux::host::HostV2Runtime;
 use mmmux::native_host::{
-    NativeHostContext, dispatch_native_message, read_native_frame, write_native_frame,
+    NativeHostContext, dispatch_native_message, poll_and_emit_sse_transitions, read_native_frame,
+    write_native_frame,
 };
 use mmmux::native_host_install::{
     NATIVE_HOST_NAME, NativeHostInstallOptions, chromium_unpacked_extension_id,
@@ -156,11 +157,16 @@ async fn extension_host_native_messaging_round_trip_and_sse_stream() {
     fs::create_dir_all(&config_dir).unwrap();
     let sock_path = dir.join("mmmuxd.sock");
 
-    // Fake `hc` binary returning JSON for `ls --json` and tail for `read`.
+    // Fake `hc` binary returning JSON for `ls --json` (including machines) and tail for `read`.
     let fake_hc = dir.join("hc");
+    let state_flag = dir.join("hc_state");
+    fs::write(&state_flag, "working").unwrap();
     fs::write(
         &fake_hc,
-        "#!/bin/sh\nif [ \"$1\" = \"ls\" ]; then\n  echo '{\"terminals\":[{\"address\":\"t2c9\",\"agent\":\"codex\",\"status\":\"working\",\"where\":\"implementing\",\"cwd\":\"/tmp/ws_demo\"}]}'\n  exit 0\nfi\nif [ \"$1\" = \"read\" ]; then\n  echo 'tail line 1'\n  exit 0\nfi\nexit 0\n",
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"ls\" ]; then\n  ST=$(cat \"{}\" 2>/dev/null || echo working)\n  echo '{{\"machines\":[{{\"name\":\"macmini\",\"state\":\"connected\"}},{{\"name\":\"r5c\",\"state\":\"disconnected\"}}],\"terminals\":[{{\"address\":\"t2c9\",\"agent\":\"codex\",\"status\":\"'\"$ST\"'\",\"where\":\"implementing\",\"cwd\":\"/tmp/ws_demo\"}}]}}'\n  exit 0\nfi\nif [ \"$1\" = \"read\" ]; then\n  echo 'tail line 1'\n  exit 0\nfi\nexit 0\n",
+            state_flag.display()
+        ),
     )
     .unwrap();
     #[cfg(unix)]
@@ -213,7 +219,7 @@ async fn extension_host_native_messaging_round_trip_and_sse_stream() {
     assert_eq!(cap_resp["ok"], true);
     assert_eq!(cap_resp["capabilities"]["mmmux_v2_ipc"], true);
 
-    // 3. GET /push/state
+    // 3. GET /push/state (verifies pane, workspace, boot_id, endpoint_registered)
     dispatch_native_message(
         &ctx,
         &streams,
@@ -226,9 +232,20 @@ async fn extension_host_native_messaging_round_trip_and_sse_stream() {
     let state_body: Value = serde_json::from_str(state_resp["body"].as_str().unwrap()).unwrap();
     assert_eq!(state_body["ok"], true);
     assert_eq!(state_body["daemon_online"], true);
+    assert_eq!(state_body["endpoint_registered"], true);
+    assert!(
+        state_body["boot_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("boot_"))
+    );
     assert_eq!(state_body["agents"][0]["id"], "t2c9");
+    assert_eq!(state_body["agents"][0]["pane"], "t2c9");
+    assert_eq!(
+        state_body["agents"][0]["workspace"],
+        state_body["agents"][0]["workspace_id"]
+    );
 
-    // 4. GET /extension/fleet
+    // 4. GET /extension/fleet (verifies local, observed_at_ms, authorization/connection/health, machines merge)
     dispatch_native_message(
         &ctx,
         &streams,
@@ -238,8 +255,95 @@ async fn extension_host_native_messaging_round_trip_and_sse_stream() {
     .await;
     let fleet_resp = out_rx.recv().await.unwrap();
     let fleet_body: Value = serde_json::from_str(fleet_resp["body"].as_str().unwrap()).unwrap();
+    assert!(fleet_body["observed_at_ms"].as_u64().is_some());
+    assert_eq!(fleet_body["local"]["device_id"], "dev_test1");
+    assert_eq!(fleet_body["local"]["link_generation_stale"], false);
     assert_eq!(fleet_body["devices"][0]["device_id"], "dev_test1");
     assert_eq!(fleet_body["devices"][0]["this_device"], true);
+    assert_eq!(fleet_body["devices"][0]["authorization"], "active");
+    assert_eq!(fleet_body["devices"][0]["connection"], "online");
+    assert_eq!(fleet_body["devices"][0]["health"], "ok");
+    assert_eq!(fleet_body["devices"][0]["last_seen_ago_ms"], 0);
+    assert_ne!(fleet_body["devices"][0]["name"], "local-workstation");
+    let devices_arr = fleet_body["devices"].as_array().unwrap();
+    let macmini = devices_arr
+        .iter()
+        .find(|d| d["device_id"] == "macmini")
+        .expect("macmini machine merged");
+    assert_eq!(macmini["connection"], "online");
+    assert_eq!(macmini["health"], "ok");
+    let r5c = devices_arr
+        .iter()
+        .find(|d| d["device_id"] == "r5c")
+        .expect("r5c machine merged");
+    assert_eq!(r5c["connection"], "offline");
+
+    // 4b. POST /extension/browser/registry (endpoint.register, resource.observe, source_turn.observe)
+    dispatch_native_message(
+        &ctx,
+        &streams,
+        &out_tx,
+        json!({
+            "type": "request",
+            "request_id": "req_reg1",
+            "method": "POST",
+            "path": "/extension/browser/registry",
+            "body": json!({
+                "operation": "endpoint.register",
+                "profile_seed": "seed_demo_profile"
+            }).to_string()
+        }),
+    )
+    .await;
+    let reg1_resp = out_rx.recv().await.unwrap();
+    let reg1_body: Value = serde_json::from_str(reg1_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(reg1_body["ok"], true);
+    let ep_ref = reg1_body["endpoint"]["endpoint_ref"].as_str().unwrap();
+    assert!(ep_ref.starts_with("be_") && ep_ref.len() == 67);
+    assert_eq!(reg1_body["endpoint"]["consent"]["webchat_control"], true);
+
+    dispatch_native_message(
+        &ctx,
+        &streams,
+        &out_tx,
+        json!({
+            "type": "request",
+            "request_id": "req_reg2",
+            "method": "POST",
+            "path": "/extension/browser/registry",
+            "body": json!({
+                "operation": "resource.observe",
+                "kind": "account",
+                "provider": "gemini",
+                "native_identity": "google-account-sha256:abcd",
+                "observation_generation": 3
+            }).to_string()
+        }),
+    )
+    .await;
+    let reg2_resp = out_rx.recv().await.unwrap();
+    let reg2_body: Value = serde_json::from_str(reg2_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(reg2_body["ok"], true);
+    let res_ref = reg2_body["resource"]["resource_ref"].as_str().unwrap();
+    assert!(res_ref.starts_with("br_") && res_ref.len() == 67);
+    assert_eq!(reg2_body["observation_generation"], 3);
+
+    dispatch_native_message(
+        &ctx,
+        &streams,
+        &out_tx,
+        json!({
+            "type": "request",
+            "request_id": "req_reg3",
+            "method": "POST",
+            "path": "/extension/browser/registry",
+            "body": json!({ "operation": "source_turn.observe" }).to_string()
+        }),
+    )
+    .await;
+    let reg3_resp = out_rx.recv().await.unwrap();
+    let reg3_body: Value = serde_json::from_str(reg3_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(reg3_body["ok"], true);
 
     // 5. POST /mcp (mmmux_call pane.read)
     dispatch_native_message(
@@ -292,6 +396,45 @@ async fn extension_host_native_messaging_round_trip_and_sse_stream() {
             .unwrap()
             .contains("event: hello")
     );
+
+    // 6b. SSE incremental transition: working -> done emits agent_output + agent_settled
+    let mut prev_panes = HashMap::new();
+    let ws_id = state_body["agents"][0]["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    prev_panes.insert(
+        "t2c9".to_owned(),
+        (ws_id.clone(), "codex".to_owned(), "working".to_owned()),
+    );
+    let mut prev_ws = std::collections::HashSet::new();
+    let mut seq = 0u64;
+    fs::write(&state_flag, "done").unwrap();
+    assert!(
+        poll_and_emit_sse_transitions(
+            &ctx,
+            "s_1",
+            &out_tx,
+            &mut prev_panes,
+            &mut prev_ws,
+            &mut seq
+        )
+        .await
+    );
+    let mut emitted_sse = String::new();
+    while let Ok(frame) = out_rx.try_recv() {
+        if frame["type"] == "stream_chunk" {
+            let decoded = BASE64_STANDARD
+                .decode(frame["chunk_b64"].as_str().unwrap())
+                .unwrap();
+            emitted_sse.push_str(&String::from_utf8(decoded).unwrap());
+        }
+    }
+    assert!(emitted_sse.contains("event: workspace_upsert"));
+    assert!(emitted_sse.contains("event: agent_output"));
+    assert!(emitted_sse.contains("tail line 1"));
+    assert!(emitted_sse.contains("event: agent_settled"));
+    assert_eq!(seq, 1);
 
     dispatch_native_message(
         &ctx,
