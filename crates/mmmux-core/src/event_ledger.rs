@@ -389,6 +389,10 @@ mod sqlite_ffi {
             Ok(true)
         }
 
+        pub fn checkpoint_wal_truncate(&self) {
+            let _ = self.exec_sql_rc_pragma_busy_check("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+
         fn last_err(&self) -> String {
             unsafe { CStr::from_ptr(sqlite3_errmsg(self.db)) }
                 .to_string_lossy()
@@ -718,6 +722,8 @@ mod sqlite_ffi {
             self.last_maintenance_ms = Some(now_ms);
             Ok(true)
         }
+
+        pub fn checkpoint_wal_truncate(&self) {}
 
         pub fn append_event(&mut self, event: &TaskStatusEvent) -> Result<bool, String> {
             event.validate()?;

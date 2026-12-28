@@ -1632,8 +1632,6 @@ pub struct HostV2Runtime {
     pub bg_commands: Mutex<BTreeMap<String, BackgroundCommandEntry>>,
     pub hc_monitor: Mutex<TransitionMonitor>,
     pub hc_bin_override: RwLock<Option<String>>,
-    pub local_audit_queue:
-        Mutex<std::collections::VecDeque<mmmux_proto::orchestration::LocalAuditEventV2>>,
     #[cfg(unix)]
     active_exec_commands: Arc<Mutex<BTreeMap<u64, ActiveExecHandle>>>,
     #[cfg(target_os = "macos")]
@@ -1717,7 +1715,6 @@ impl HostV2Runtime {
             bg_commands: Mutex::new(BTreeMap::new()),
             hc_monitor,
             hc_bin_override: RwLock::new(None),
-            local_audit_queue: Mutex::new(std::collections::VecDeque::with_capacity(64)),
             #[cfg(unix)]
             active_exec_commands: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(target_os = "macos")]
@@ -1898,29 +1895,14 @@ impl HostV2Runtime {
     /// canonical dedupe digests, enforces `SharedMutationDedupeRegistry` + Gates 0–5,
     /// and returns the **bare tool result `Value`** (never wrapped in a JSON-RPC envelope).
     pub fn push_local_audit_event(&self, ev: mmmux_proto::orchestration::LocalAuditEventV2) {
-        if let Ok(mut q) = self.local_audit_queue.lock() {
-            while q.len() >= 256 {
-                q.pop_front();
-            }
-            q.push_back(ev);
-        }
+        self.ipc_state.push_local_audit_event(ev);
     }
 
     pub fn drain_local_audit_events(
         &self,
         max: usize,
     ) -> Vec<mmmux_proto::orchestration::LocalAuditEventV2> {
-        let mut out = Vec::new();
-        if let Ok(mut q) = self.local_audit_queue.lock() {
-            for _ in 0..max {
-                if let Some(ev) = q.pop_front() {
-                    out.push(ev);
-                } else {
-                    break;
-                }
-            }
-        }
-        out
+        self.ipc_state.drain_local_audit_events(max)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7142,6 +7124,81 @@ pub fn validate_managed_cloud_ws_url(ws_url: &str) -> Result<(), String> {
     }
 }
 
+fn format_utc_iso_millis(now: std::time::SystemTime) -> String {
+    let dur = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+pub fn log_daemon_line(config_dir: Option<&Path>, msg: &str) {
+    let ts = format_utc_iso_millis(std::time::SystemTime::now());
+    let line = format!("{ts} [mmmuxd] {msg}");
+    eprintln!("{line}");
+    let Some(dir) = config_dir else {
+        return;
+    };
+    let logs_dir = dir.join("logs");
+    if std::fs::create_dir_all(&logs_dir).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&logs_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let log_path = logs_dir.join("mmmuxd.log");
+    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(&log_path)
+        && meta.len() >= MAX_LOG_BYTES
+    {
+        let backup = logs_dir.join("mmmuxd.log.1");
+        let _ = std::fs::rename(&log_path, &backup);
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&log_path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
 /// Same as [`run_managed_cloud_v2_session`] but passes a per-task cancellation
 /// `watch::Receiver<bool>` to the executor so `stop_run_id` / session shutdown
 /// can terminate real child processes and await clean exit.
@@ -7378,7 +7435,10 @@ where
     v2_runtime.update_ticket(initial_ticket.clone());
     let paired = cfg.paired;
     if paired {
-        eprintln!("mmmuxd cloud: relay connected for {}", cfg.device_id);
+        log_daemon_line(
+            None,
+            &format!("relay connected for {}", cfg.device_id),
+        );
     }
 
     // 3. Dedicated bounded outbound writer task + session epoch + independent P2P heartbeat task
@@ -7638,18 +7698,29 @@ where
     entitlement_check_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     entitlement_check_ticker.tick().await;
 
+    let mut last_ticket_refresh_req: u64 = 0;
+
     // 4. Process live frames (`EntitlementPushV2`, `P2pSignalV2`, and `tool_call_v2`)
     loop {
         tokio::select! {
             _ = entitlement_check_ticker.tick(), if tool_tasks.is_empty() => {
-                let near_expiry = v2_runtime
-                    .entitlement
-                    .read()
-                    .ok()
-                    .is_some_and(|t| unix_now() >= t.exp.saturating_sub(120));
-                if near_expiry {
-                    session_err = Some("entitlement ticket approaching expiry; reconnecting to refresh".to_owned());
-                    break;
+                let now_u = unix_now();
+                let ticket_exp = v2_runtime.entitlement.read().ok().map(|t| t.exp);
+                if let Some(exp) = ticket_exp {
+                    if now_u >= exp.saturating_sub(30) {
+                        session_err = Some("entitlement ticket expired without push; reconnecting to refresh".to_owned());
+                        break;
+                    }
+                    if now_u >= exp.saturating_sub(300)
+                        && now_u.saturating_sub(last_ticket_refresh_req) >= 45
+                    {
+                        last_ticket_refresh_req = now_u;
+                        let _ = out_tx.try_send(json!({
+                            "kind": "heartbeat_v2",
+                            "conn_epoch": conn_epoch,
+                            "refresh_ticket": true,
+                        }));
+                    }
                 }
             }
             changed = stop_rx.changed() => {
@@ -9664,15 +9735,21 @@ async fn run_prepared_serve(
                 .as_ref()
                 .err()
                 .map_or("connection closed", String::as_str);
-            eprintln!(
-                "mmmuxd cloud: {reason}; retrying in {}s",
-                retry_delay.as_secs()
+            if reason.contains("backend_unavailable") && retry_delay > Duration::from_secs(2) {
+                retry_delay = Duration::from_secs(2);
+            }
+            log_daemon_line(
+                Some(&args.socket_dir),
+                &format!("{reason}; retrying in {}s", retry_delay.as_secs()),
             );
             tokio::select! {
                 _ = stop_rx.changed() => break Ok(()),
                 _ = tokio::time::sleep(retry_delay) => {}
             }
             retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
+            if reason.contains("backend_unavailable") && retry_delay > Duration::from_secs(2) {
+                retry_delay = Duration::from_secs(2);
+            }
         }
     } else {
         while !*stop_rx.borrow() {
@@ -9685,6 +9762,7 @@ async fn run_prepared_serve(
 
     maint_task.abort();
     let _ = tokio::time::timeout(Duration::from_secs(2), maint_task).await;
+    runtime.ipc_state.checkpoint_event_ledger_wal();
     ipc_handle.shutdown().await;
     session_res
 }

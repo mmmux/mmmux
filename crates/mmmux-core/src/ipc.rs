@@ -202,6 +202,7 @@ pub struct DaemonIpcState {
     pub acked_wake_event_ids: RwLock<BTreeSet<String>>,
     pub task_events: RwLock<VecDeque<TaskStatusEvent>>,
     pub acked_task_event_ids: RwLock<BTreeSet<String>>,
+    pub local_audit_queue: std::sync::Mutex<VecDeque<mmmux_proto::orchestration::LocalAuditEventV2>>,
     pub event_ledger: std::sync::Mutex<Option<SqliteEventLedger>>,
     pub event_ledger_path: std::sync::Mutex<Option<std::path::PathBuf>>,
     pub task_event_notify: tokio::sync::Notify,
@@ -264,6 +265,7 @@ impl DaemonIpcState {
             acked_wake_event_ids: RwLock::new(BTreeSet::new()),
             task_events: RwLock::new(VecDeque::new()),
             acked_task_event_ids: RwLock::new(BTreeSet::new()),
+            local_audit_queue: std::sync::Mutex::new(VecDeque::with_capacity(64)),
             event_ledger: std::sync::Mutex::new(None),
             event_ledger_path: std::sync::Mutex::new(None),
             task_event_notify: tokio::sync::Notify::new(),
@@ -325,6 +327,40 @@ impl DaemonIpcState {
     pub fn full_access_enabled(&self) -> bool {
         self.full_access_enabled
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn push_local_audit_event(&self, ev: mmmux_proto::orchestration::LocalAuditEventV2) {
+        if let Ok(mut q) = self.local_audit_queue.lock() {
+            while q.len() >= 256 {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+    }
+
+    pub fn drain_local_audit_events(
+        &self,
+        max: usize,
+    ) -> Vec<mmmux_proto::orchestration::LocalAuditEventV2> {
+        let mut out = Vec::new();
+        if let Ok(mut q) = self.local_audit_queue.lock() {
+            for _ in 0..max {
+                if let Some(ev) = q.pop_front() {
+                    out.push(ev);
+                } else {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn checkpoint_event_ledger_wal(&self) {
+        if let Ok(ledger_guard) = self.event_ledger.lock()
+            && let Some(ref ledger) = *ledger_guard
+        {
+            ledger.checkpoint_wal_truncate();
+        }
     }
 
     pub fn set_relay_rtt_ms(&self, rtt_ms: Option<u32>) {
@@ -581,6 +617,7 @@ impl DaemonIpcState {
             "events.publish" => self.handle_events_publish(id, req.params),
             "events.list" => self.handle_events_list(id, req.params),
             "events.ack" => self.handle_events_ack(id, req.params),
+            "audit.ingest_local" => self.handle_audit_ingest_local(id, req.params),
             other => JsonRpcResponse::err(
                 id,
                 JsonRpcError::new(ERR_METHOD_NOT_FOUND, format!("unknown method '{other}'")),
@@ -1296,6 +1333,30 @@ impl DaemonIpcState {
             false
         };
         JsonRpcResponse::ok(id, json!({ "acked": ok, "event_id": event_id }))
+    }
+
+    fn handle_audit_ingest_local(&self, id: Value, params: Value) -> JsonRpcResponse {
+        let uplift: mmmux_proto::orchestration::DeviceAuditUpliftV2 =
+            match serde_json::from_value(params) {
+                Ok(u) => u,
+                Err(err) => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::new(
+                            ERR_INVALID_PARAMS,
+                            format!("invalid audit.ingest_local params: {err}"),
+                        ),
+                    );
+                }
+            };
+        if let Err(err) = uplift.validate() {
+            return JsonRpcResponse::err(id, JsonRpcError::new(ERR_INVALID_PARAMS, err));
+        }
+        let count = uplift.events.len();
+        for ev in uplift.events {
+            self.push_local_audit_event(ev);
+        }
+        JsonRpcResponse::ok(id, json!({ "ingested": count }))
     }
 }
 
