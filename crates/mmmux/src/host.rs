@@ -1632,7 +1632,8 @@ pub struct HostV2Runtime {
     pub bg_commands: Mutex<BTreeMap<String, BackgroundCommandEntry>>,
     pub hc_monitor: Mutex<TransitionMonitor>,
     pub hc_bin_override: RwLock<Option<String>>,
-    pub local_audit_queue: Mutex<std::collections::VecDeque<mmmux_proto::orchestration::LocalAuditEventV2>>,
+    pub local_audit_queue:
+        Mutex<std::collections::VecDeque<mmmux_proto::orchestration::LocalAuditEventV2>>,
     #[cfg(unix)]
     active_exec_commands: Arc<Mutex<BTreeMap<u64, ActiveExecHandle>>>,
     #[cfg(target_os = "macos")]
@@ -5473,7 +5474,7 @@ async fn execute_full_host_access_tool(
                 }
             };
             let mut out = Vec::new();
-            for item in reads.iter().take(10) {
+            for item in reads.iter().take(32) {
                 let Some(raw) = item.get("path").and_then(Value::as_str) else {
                     return Some(mcp_tool_error(
                         req_id,
@@ -6080,7 +6081,7 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                     }
                 };
                 let mut out = Vec::new();
-                for item in reads.iter().take(10) {
+                for item in reads.iter().take(32) {
                     let Some(raw) = item.get("path").and_then(Value::as_str) else {
                         return mcp_tool_error(req_id, "invalid_params", "read entry missing path");
                     };

@@ -71,9 +71,7 @@
       {
         "name": "mmmux_fs_read",
         "read_only": true,
-        "required_args": [
-          "path"
-        ],
+        "required_args": [],
         "supports_approval_id": false
       },
       {

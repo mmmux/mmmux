@@ -330,8 +330,8 @@ impl WakeDeliveryReceipt {
 pub const MAX_EXTERNAL_AI_SUMMARY_BYTES: usize = 280;
 /// Default `task_wait` long-poll timeout (`35s`, inside 25–45s recommendation).
 pub const DEFAULT_TASK_WAIT_TIMEOUT_MS: u64 = 35_000;
-/// Maximum `task_wait` long-poll timeout (`60s`).
-pub const MAX_TASK_WAIT_TIMEOUT_MS: u64 = 60_000;
+/// Maximum `task_wait` long-poll timeout (`45s`, safely below 60s client MCP HTTP ceilings).
+pub const MAX_TASK_WAIT_TIMEOUT_MS: u64 = 45_000;
 /// Durable incremental `cloud_cursor` event stream retention (`7 days`).
 pub const TASK_EVENT_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
