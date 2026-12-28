@@ -84,7 +84,8 @@ const skillMdPath = path.join(root, "assets/mmmux-skill/SKILL.md");
 const skillBefore = readFileSync(skillMdPath, "utf8");
 const skillAfter = skillBefore
   .replace(/^version: .+$/m, `version: ${versionArg}`)
-  .replace(/^# mmmux Orchestration Skill \(`[^`]+`\)$/m, `# mmmux Orchestration Skill (\`${versionArg}\`)`);
+  .replace(/^# mmmux Orchestration Skill \(`[^`]+`\)$/m, `# mmmux Orchestration Skill (\`${versionArg}\`)`)
+  .replace(/\(Server `[^`]+`\)/g, `(Server \`${versionArg}\`)`);
 writeFileSync(skillMdPath, skillAfter, "utf8");
 
 replaceOrThrow("assets/mmmux-skill/manifest.json", (s) => {
@@ -95,12 +96,18 @@ replaceOrThrow("assets/mmmux-skill/manifest.json", (s) => {
   return JSON.stringify(j, null, 2) + "\n";
 });
 
-if (bumpExtension && existsSync(path.join(root, "extension/manifest.json"))) {
+if (bumpExtension || existsSync(path.join(root, "extension/manifest.json"))) {
   replaceOrThrow("extension/manifest.json", (s) => {
     const j = JSON.parse(s);
     j.version = versionArg;
     return JSON.stringify(j, null, 2) + "\n";
   });
+  replaceOrThrow("extension/background.js", (s) =>
+    s.replace(/const H2W_SCRIPT_VERSION = "[^"]+";/, `const H2W_SCRIPT_VERSION = "${versionArg}";`),
+  );
+  replaceOrThrow("extension/content/wake.js", (s) =>
+    s.replace(/const H2W_CONTENT_VERSION = "[^"]+";/, `const H2W_CONTENT_VERSION = "${versionArg}";`),
+  );
 }
 
 console.log(JSON.stringify({ ok: true, version: versionArg, extension: bumpExtension }));
