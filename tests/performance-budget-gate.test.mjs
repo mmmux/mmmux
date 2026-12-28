@@ -45,9 +45,14 @@ test("user sees responsive low-overhead tray, extension, site, and motion budget
 
   const siteCss = read("site/style.css");
   assert.ok(!siteCss.includes("fonts.googleapis.com"), "site/style.css must not import external Google Fonts");
+  const siteSrcFiles = collectFiles(path.join(root, "site"));
+  const siteSrcBytes = siteSrcFiles.reduce((acc, f) => acc + statSync(f).size, 0);
+  assert.ok(siteSrcBytes <= 2 * 1024 * 1024, `site/ source size ${siteSrcBytes}B exceeds 2 MiB budget`);
   if (existsSync(path.join(root, "site-dist"))) {
     const siteFiles = collectFiles(path.join(root, "site-dist"));
-    const siteTotalBytes = siteFiles.reduce((acc, f) => acc + statSync(f).size, 0);
+    const siteTotalBytes = siteFiles.reduce((acc, f) => {
+      try { return acc + statSync(f).size; } catch { return acc; }
+    }, 0);
     assert.ok(siteTotalBytes <= 5 * 1024 * 1024, `site-dist size ${siteTotalBytes}B exceeds 5 MiB budget`);
   }
 

@@ -25,8 +25,8 @@ Platform service identifiers use `dev.mmmux.mmmuxd` (macOS LaunchAgent & Keychai
 
 ## 3. Adaptive Tool Profiles
 
-- **Consumer 6-Tool Profile**: `list_computers`, `browse_files`, `read_files`, `write_file`, `run_command` (`12s` foreground wait before async handoff), `dispatch_agent` (requires an attached agent host; headless `mmmuxd serve` returns `backend_unavailable`).
-- **Pro 18-Tool Profile (`?profile=pro`)**: Full deterministic filesystem, Git, execution, and terminal primitives (`mmmux_*` / `herdr_*` aliases) for coding clients.
+- **Consumer 8-Tool Profile**: `list_computers`, `browse_files`, `read_files`, `task_events`, `task_wait`, `write_file`, `run_command` (`12s` foreground wait before async handoff), `dispatch_agent` (bridges native `hc`; returns `backend_unavailable` when no local execution backend is installed).
+- **Pro 20-Tool Profile (`?profile=pro`)**: Full deterministic filesystem, Git, execution, task-event (`task_events`, `task_wait`), and terminal primitives (`mmmux_*` / `herdr_*` aliases) for coding clients.
 
 ## 4. Middleware Orchestration Layer & Backend Matrix
 
@@ -39,7 +39,7 @@ Platform service identifiers use `dev.mmmux.mmmuxd` (macOS LaunchAgent & Keychai
 | `tmux` | Ubiquitous headless Unix panes & attach/capture | ANSI-stripped structured event stream, queued follow-ups, remote MCP dispatch |
 | `direct_model_future` | Future BYOK / subscription-credit streaming | Reuses identical `SessionStream` & Decision Gate UI |
 
-- **Built-in Orchestration Skill (`assets/mmmux-skill/`)**: Lightweight entrypoint (`<= 150` lines, `< 12 KiB`) pinned to server version `2.0.0`, enforcing `worker_done`, structured `ask`, `Settled / Ended / Destroyed` terminal states, `final_excerpt`-first compact inbox, and zero spin-polling.
+- **Built-in Orchestration Skill (`assets/mmmux-skill/`)**: Lightweight entrypoint (`<= 150` lines, `< 12 KiB`) pinned to server version `26.1228.2`, enforcing `worker_done`, structured `ask`, `Settled / Ended / Destroyed` terminal states, `final_excerpt`-first compact inbox, and zero spin-polling.
 - **Harness / Loop / Graph Invariants**: Externalized contracts & DAG state, bounded repair loops terminating strictly as `accepted | blocked | exhausted` (`LoopTerminalOutcome`), incremental downstream invalidation, and `HEAD SHA`-bound verification receipts (`ArtifactVerificationReceipt`).
 - **3-Channel Wake Router (`WakeEvent`)**: Pushes `[mmmux wake]` completion/blocker receipts without polling via (1) Engine 2 Browser Extension DOM (`SemiAutoDraft` default + idle-guarded `AutoSendWhenIdle`), (2) Desktop NSH Tray + `mmmuxd.sock` (`wake.publish`/`wake.list`/`wake.ack`), and (3) Cloud Hub headless HMAC-SHA256 Webhooks with strict SSRF, `event_id` idempotency, and Kill Switch fail-closed gating.
 
@@ -49,7 +49,7 @@ The recommended production architecture pairs **Cloud Primary Agent (Orchestrato
 
 1. **Tier 1 — Autonomous Cloud Agents & Bots (Recommended Primary)**: `Muse`, `GrokBot`, `ChatGPT Dot`, and `Gemini Agent` connect via Engine 1 OAuth 2.1 MCP + signed Webhook Wake + Desktop Supervisor so users can orchestrate parallel multi-machine builds from mobile or web with an automatic wake loop.
 2. **Tier 2 — Standard Turn-Based Web Chat**: `ChatGPT`, `Grok`, `Gemini`, `Perplexity`, `Notion AI`, `DeepSeek`, and `Doubao` (plus `Mistral Le Chat`, `Manus`, `Microsoft Copilot Studio`, and `Slackbot` in verification) use the Engine 2 Chrome MV3 Extension (`SemiAutoDraft` default / idle-guarded `AutoSendWhenIdle` DOM receipt injection) + Desktop Supervisor — explicitly avoiding the wrapper-browser route.
-3. **Tier 3 — Local IDEs, ADEs & CLIs**: `Cursor`, `Codex`, `Antigravity`, `Trae`, `Qoder`, `Orca`, `T3 Code`, and `BB` connect to the Pro 18-Tool profile across local loopback, tun-less UDP P2P, and outbound WSS relay.
+3. **Tier 3 — Local IDEs, ADEs & CLIs**: `Cursor`, `Codex`, `Antigravity`, `Trae`, `Qoder`, `Orca`, `T3 Code`, and `BB` connect to the Pro 20-Tool profile across local loopback, tun-less UDP P2P, and outbound WSS relay.
 
 - **Maximizing Token Value**: Your existing cloud monthly subscriptions focus on planning, decomposition, and arbitration, while local coding agents and local models execute in parallel and cross-audit. Compact inbox summaries, `[mmmux wake]` push receipts, and resolving option/approval cards directly in the Desktop Supervisor dramatically reduce primary chat context consumption.
 

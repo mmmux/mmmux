@@ -10,8 +10,8 @@ The golden paradigm pairs **Cloud Primary Agent (Orchestrator Brain) + `mmmux` (
 | --- | --- | --- | --- |
 | **Tier 1 (Personal Bots)** | **Autonomous Cloud Agents & Bots** | Engine 1 OAuth 2.1 MCP + Webhook Wake + Desktop Supervisor | `Muse`, `GrokBot`, `ChatGPT Dot`, `Gemini Agent` *(planned / verifying)* |
 | **Tier 2 (Conversational Chats)** | **Native MCP / Browser Bridge** | Direct OAuth MCP or Engine 2 Chrome MV3 Extension (`SemiAutoDraft` / idle `AutoSendWhenIdle`, no wrapper browser) + Desktop Supervisor | Direct: `ChatGPT`, `Grok`, `Perplexity`, `Notion AI`, `Gemini Enterprise`; Bridge: `ChatGPT Web`, `Gemini Web`, `DeepSeek`, `Doubao`; MCP Connectors Verifying: `Mistral Le Chat`, `Manus`, `Microsoft Copilot Studio`, `Slackbot` |
-| **Tier 3 (Coding ADEs / IDEs)** | **Local IDEs, ADEs & CLIs** | Pro (`?profile=pro`, `18`-tool) cross-machine P2P / Relay | `Cursor` *(verified)*; `Antigravity`, `Codex`, `Trae`, `Qoder`, `Orca`, `T3 Code`, `BB`, `Zed`, `Cline` *(verifying)* |
-| **Desktop Chat** | **Multi-Model Desktop Apps** | Default (`6`-tool) or `?profile=pro` | `ChatGPT Desktop`, `Cherry Studio`, `T3 Chat` |
+| **Tier 3 (Coding ADEs / IDEs)** | **Local IDEs, ADEs & CLIs** | Pro (`?profile=pro`, `20`-tool) cross-machine P2P / Relay | `Cursor` *(verified)*; `Antigravity`, `Codex`, `Trae`, `Qoder`, `Orca`, `T3 Code`, `BB`, `Zed`, `Cline` *(verifying)* |
+| **Desktop Chat** | **Multi-Model Desktop Apps** | Default (`8`-tool) or `?profile=pro` | `ChatGPT Desktop`, `Cherry Studio`, `T3 Chat` |
 
 ## 2. Standard MCP Connection (`Streamable HTTP` / Loopback)
 

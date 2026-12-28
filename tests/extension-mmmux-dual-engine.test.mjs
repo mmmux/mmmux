@@ -118,9 +118,12 @@ test(
     const optionsHtml = await readFile(path.join(EXT, "options.html"), "utf8");
     const optionsJs = await readFile(path.join(EXT, "options.js"), "utf8");
 
-    assert.equal(manifest.version, "2.0.0");
-    assert.ok(background.includes('const H2W_SCRIPT_VERSION = "2.0.0";'));
-    assert.ok(wake.includes('const H2W_CONTENT_VERSION = "2.0.0";'));
+    const brandToml = await readFile(path.join(ROOT, "brand.toml"), "utf8");
+    const brandVersion = /^version = "([^"]+)"/m.exec(brandToml)?.[1];
+    assert.ok(brandVersion, "brand.toml missing version");
+    assert.equal(manifest.version, brandVersion);
+    assert.ok(background.includes(`const H2W_SCRIPT_VERSION = "${brandVersion}";`));
+    assert.ok(wake.includes(`const H2W_CONTENT_VERSION = "${brandVersion}";`));
 
     assert.match(ccHtml, /id="brandTagline"[^>]*>MM MUX — Dual-Engine AI Connector</);
     assert.match(ccHtml, /id="readOnlyUpgradeBanner"/);
@@ -286,12 +289,14 @@ test(
 );
 
 test(
-  "user builds a store-ready 2.0.0 zip archive | Given the updated mmmux extension tree | When packExtension runs for the store channel | Then the deterministic zip includes manifest 2.0.0 and dual-engine assets",
+  "user builds a store-ready zip archive | Given the updated mmmux extension tree | When packExtension runs for the store channel | Then the deterministic zip includes manifest matching brand.toml and dual-engine assets",
   async () => {
+    const brandToml = await readFile(path.join(ROOT, "brand.toml"), "utf8");
+    const brandVersion = /^version = "([^"]+)"/m.exec(brandToml)?.[1];
     const outDir = await mkdtemp(path.join(tmpdir(), "mmmux-p3-w3-pack-"));
     try {
       const result = await packExtension({ root: ROOT, outDir, channel: "store" });
-      assert.equal(result.version, "2.0.0");
+      assert.equal(result.version, brandVersion);
       assert.match(result.sha256, /^[a-f0-9]{64}$/);
       assert.ok(result.fileCount > 10);
       const zipBytes = await readFile(result.zipPath);

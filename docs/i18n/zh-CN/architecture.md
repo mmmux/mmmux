@@ -25,8 +25,8 @@
 
 ## 3. 自适应工具档位
 
-- **Consumer 6-Tool 档位**：`list_computers`、`browse_files`、`read_files`、`write_file`、`run_command`（前台最多等待 `12s` 后转入后台句柄）、`dispatch_agent`（需要已挂载的本地 Agent 宿主；纯无头 `mmmuxd serve` 返回 `backend_unavailable`）。
-- **Pro 18-Tool 档位（`?profile=pro`）**：面向编码客户端开放完整的确定性文件、Git、命令执行与终端原语（`mmmux_*` / `herdr_*` 兼容别名）。
+- **Consumer 8-Tool 档位**：`list_computers`、`browse_files`、`read_files`、`task_events`、`task_wait`、`write_file`、`run_command`（前台最多等待 `12s` 后转入后台句柄）、`dispatch_agent`（原生桥接 `hc`；未安装任何本地执行后端时返回 `backend_unavailable`）。
+- **Pro 20-Tool 档位（`?profile=pro`）**：面向编码客户端开放完整的确定性文件、Git、命令执行、任务事件（`task_events`、`task_wait`）与终端原语（`mmmux_*` / `herdr_*` 兼容别名）。
 
 ## 4. 统一编排中间层与后端能力矩阵
 
@@ -39,7 +39,7 @@
 | `tmux` | 通用无头 Unix 窗格与 attach/capture 生态 | 剥离 ANSI 的结构化事件流、后续队列指令、远程 MCP 调度 |
 | `direct_model_future` | 未来 BYOK / 订阅额度直连模型流 | 零改造复用同一套 `SessionStream` 与 Decision Gate 交互组件 |
 
-- **内置编排 Skill（`assets/mmmux-skill/`）**：主入口严格控制在 `<= 150` 行与 `< 12 KiB` 并与服务端版本 `2.0.0` 强绑定，固化 `worker_done` + 结构化 `ask`、`Settled / Ended / Destroyed` 终态语义、`final_excerpt` 优先与派完即停不空转等 Token 价值最大化准则。
+- **内置编排 Skill（`assets/mmmux-skill/`）**：主入口严格控制在 `<= 150` 行与 `< 12 KiB` 并与服务端版本 `26.1228.2` 强绑定，固化 `worker_done` + 结构化 `ask`、`Settled / Ended / Destroyed` 终态语义、`final_excerpt` 优先与派完即停不空转等 Token 价值最大化准则。
 - **Harness / Loop / Graph 工程不变量**：契约与 DAG 状态外置落盘，有界修复闭环严格收敛为 `accepted | blocked | exhausted`（`LoopTerminalOutcome`），支持局部失效传播，并将每次 `accepted` 验收强绑定到精确的 `HEAD SHA`（`ArtifactVerificationReceipt`）。
 - **三通道 Wake Router（`WakeEvent`）**：通过三条基础通道主动推送 `[mmmux wake]` 完工/阻塞回执以消除主对话空转轮询：(1) Engine 2 浏览器扩展 DOM 注入（默认 `SemiAutoDraft` + 严格空闲态才触发的 `AutoSendWhenIdle`），(2) 桌面 NSH 托盘 + `mmmuxd.sock`（`wake.publish`/`wake.list`/`wake.ack`），(3) 云端 Hub 无头 HMAC-SHA256 Webhook（严格 SSRF 防护、`event_id` 幂等去重与 Kill Switch Fail-Closed 拦截）。
 
@@ -49,7 +49,7 @@
 
 1. **Tier 1 — 云端自治 Agent 与 Bot（最推荐主力）**：`Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent` 搭配 Engine 1 OAuth 2.1 MCP + 签名 Webhook Wake + 桌面监工台，实现手机/网页随时统筹多机并行与自动唤醒闭环。
 2. **Tier 2 — 普通回合制 Web Chat**：`ChatGPT`、`Grok`、`Gemini`、`Perplexity`、`Notion AI`、`DeepSeek`、`Doubao`（豆包）（另含 `Mistral Le Chat`、`Manus`、`Microsoft Copilot Studio`、`Slackbot` 核验中） 留在原生标签页，通过 Engine 2 浏览器扩展（默认 `SemiAutoDraft` 半自动草稿 / 严格空闲态 `AutoSendWhenIdle` DOM 回执注入）+ 桌面监工台协同 —— 明确不走套壳浏览器路线。
-3. **Tier 3 — 本地 IDE / ADE / CLI**：`Cursor`、`Codex`、`Antigravity`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB` 接入 Pro 18-Tool 跨机 P2P / 出站中继平面。
+3. **Tier 3 — 本地 IDE / ADE / CLI**：`Cursor`、`Codex`、`Antigravity`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB` 接入 Pro 20-Tool 跨机 P2P / 出站中继平面。
 
 - **最大化 Token 价值**：已有的云端包月订阅专注规划拆单与裁决，本地 Coding Agent 与本地模型负责多线执行与交叉审计；配合紧凑 inbox、`[mmmux wake]` 主动唤醒以及监工台原地点击解阻塞，极大压缩主对话上下文消耗。
 

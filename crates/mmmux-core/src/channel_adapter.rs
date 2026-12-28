@@ -137,7 +137,47 @@ pub struct HcMachineInfo {
     pub why: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+struct HcStatusObject {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    msg: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+enum HcStatusField {
+    Text(String),
+    Object(HcStatusObject),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct HcTerminalInfoRaw {
+    address: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    status: Option<HcStatusField>,
+    #[serde(default)]
+    turn: Option<u64>,
+    #[serde(default, rename = "where")]
+    where_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HcTerminalInfo {
     pub address: String,
     #[serde(default)]
@@ -152,10 +192,67 @@ pub struct HcTerminalInfo {
     pub state: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_msg: Option<String>,
     #[serde(default)]
     pub turn: Option<u64>,
     #[serde(default, rename = "where")]
     pub where_label: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for HcTerminalInfo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = HcTerminalInfoRaw::deserialize(deserializer)?;
+        let (status, status_app, status_title, status_msg) = match raw.status {
+            None => (None, None, None, None),
+            Some(HcStatusField::Text(s)) => (Some(s), None, None, None),
+            Some(HcStatusField::Object(obj)) => {
+                let redacted_msg = obj
+                    .msg
+                    .as_deref()
+                    .map(|m| redact_and_truncate_summary(m).0)
+                    .filter(|m| !m.is_empty());
+                (obj.state, obj.app, obj.title, redacted_msg)
+            }
+        };
+        Ok(Self {
+            address: raw.address,
+            agent: raw.agent,
+            name: raw.name,
+            parent: raw.parent,
+            cwd: raw.cwd,
+            state: raw.state,
+            status,
+            status_app,
+            status_title,
+            status_msg,
+            turn: raw.turn,
+            where_label: raw.where_label,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum HcGetEnvelope {
+    Wrapped { terminal: HcTerminalInfo },
+    Direct(HcTerminalInfo),
+}
+
+pub fn parse_hc_get_json(raw: &str) -> Result<HcTerminalInfo, String> {
+    match serde_json::from_str::<HcGetEnvelope>(raw) {
+        Ok(HcGetEnvelope::Wrapped { terminal }) | Ok(HcGetEnvelope::Direct(terminal)) => {
+            Ok(terminal)
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,8 +290,7 @@ impl HcCliAdapter {
 
     pub fn get_json(&self, target: &str) -> Result<HcTerminalInfo, String> {
         let raw = run_cli_argv_with_env(&self.binary, &["get", target, "--json"], &[])?;
-        serde_json::from_str::<HcTerminalInfo>(&raw)
-            .map_err(|e| format!("parse hc get {target} --json: {e}"))
+        parse_hc_get_json(&raw).map_err(|e| format!("parse hc get {target} --json: {e}"))
     }
 
     pub fn interrupt(&self, target: &str) -> Result<(), String> {
@@ -244,6 +340,7 @@ impl ChannelAdapter for HcCliAdapter {
                 .where_label
                 .as_deref()
                 .map(|w| redact_and_truncate_summary(w).0)
+                .or_else(|| info.status_msg.clone())
                 .or_else(|| info.status.clone());
             return Ok(ChannelSample {
                 task_id: format!("task_{}", info.address),
@@ -678,5 +775,52 @@ impl TransitionMonitor {
             encrypted_payload_b64,
             completed_at_ms: now_ms,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hc_get_json_accepts_object_string_null_and_envelope() {
+        let obj_payload = r#"{
+            "address": "t2c9",
+            "agent": "antigravity",
+            "name": "worker-1",
+            "cwd": "/private/tmp/work",
+            "state": "idle",
+            "status": {
+                "app": "antigravity",
+                "state": "done",
+                "title": "Finish build",
+                "msg": "Done with token sk-secret1234567890abcdefghijklmnop"
+            },
+            "turn": 7
+        }"#;
+        let info = parse_hc_get_json(obj_payload).expect("parse object status");
+        assert_eq!(info.address, "t2c9");
+        assert_eq!(info.status.as_deref(), Some("done"));
+        assert_eq!(info.status_app.as_deref(), Some("antigravity"));
+        assert_eq!(info.status_title.as_deref(), Some("Finish build"));
+        let msg = info.status_msg.as_deref().unwrap_or("");
+        assert!(!msg.contains("sk-secret1234567890"));
+        assert!(msg.len() <= 280);
+
+        let wrapped_payload = r#"{
+            "terminal": {
+                "address": "t1a2",
+                "status": "working"
+            }
+        }"#;
+        let wrapped = parse_hc_get_json(wrapped_payload).expect("parse wrapped terminal");
+        assert_eq!(wrapped.address, "t1a2");
+        assert_eq!(wrapped.status.as_deref(), Some("working"));
+        assert_eq!(wrapped.status_app, None);
+
+        let null_payload = r#"{"address": "t0", "status": null}"#;
+        let null_info = parse_hc_get_json(null_payload).expect("parse null status");
+        assert_eq!(null_info.address, "t0");
+        assert_eq!(null_info.status, None);
     }
 }

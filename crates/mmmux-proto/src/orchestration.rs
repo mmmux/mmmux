@@ -602,3 +602,100 @@ pub struct TaskEventsAckV2 {
     pub acked_event_ids: Vec<String>,
     pub latest_cloud_cursor: u64,
 }
+
+/// Maximum workspaces, runtimes, and supervisor sessions per `DeviceInventoryUpliftV2` frame.
+pub const MAX_INVENTORY_WORKSPACES: usize = 64;
+pub const MAX_INVENTORY_RUNTIMES: usize = 32;
+pub const MAX_INVENTORY_SESSIONS: usize = 128;
+
+/// Zero-secret workspace metadata reported by a connected workstation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInventoryItem {
+    pub display_name: String,
+    pub path_hash: String,
+    pub mode: String,
+    #[serde(rename = "gen")]
+    pub generation: u64,
+}
+
+/// Local channel/agent runtime probe status reported by a connected workstation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeInventoryItem {
+    pub runtime_id: String,
+    pub kind: String,
+    pub installed: bool,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub active_panes: u32,
+}
+
+/// Live terminal/agent session snapshot mapped to `/supervisor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupervisorSessionSnapshot {
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub backend: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub updated_at_unix: u64,
+}
+
+/// Workstation-to-relay `/v2/ws` zero-secret live inventory frame (`kind: "device_inventory_uplift_v2"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInventoryUpliftV2 {
+    pub client_version: String,
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub full_access_enabled: bool,
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceInventoryItem>,
+    #[serde(default)]
+    pub runtimes: Vec<RuntimeInventoryItem>,
+    #[serde(default)]
+    pub sessions: Vec<SupervisorSessionSnapshot>,
+}
+
+impl DeviceInventoryUpliftV2 {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.client_version.trim().is_empty() || self.client_version.len() > 64 {
+            return Err("client_version must be 1..=64 chars".to_owned());
+        }
+        if self.transport.trim().is_empty() || self.transport.len() > 64 {
+            return Err("transport must be 1..=64 chars".to_owned());
+        }
+        if self.workspaces.len() > MAX_INVENTORY_WORKSPACES {
+            return Err(format!("workspaces exceeds max {MAX_INVENTORY_WORKSPACES}"));
+        }
+        if self.runtimes.len() > MAX_INVENTORY_RUNTIMES {
+            return Err(format!("runtimes exceeds max {MAX_INVENTORY_RUNTIMES}"));
+        }
+        if self.sessions.len() > MAX_INVENTORY_SESSIONS {
+            return Err(format!("sessions exceeds max {MAX_INVENTORY_SESSIONS}"));
+        }
+        for s in &self.sessions {
+            if s.pane_id.trim().is_empty() || s.pane_id.len() > 128 {
+                return Err("session.pane_id must be 1..=128 chars".to_owned());
+            }
+            if let Some(ref sum) = s.summary {
+                if sum.contains('\x1b') {
+                    return Err("session.summary must be ANSI-free".to_owned());
+                }
+                if sum.len() > MAX_EXTERNAL_AI_SUMMARY_BYTES {
+                    return Err(format!(
+                        "session.summary exceeds {MAX_EXTERNAL_AI_SUMMARY_BYTES} bytes"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}

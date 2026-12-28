@@ -371,10 +371,13 @@ test("user enforces fail-closed URL validation and kill-switch pause | Given uns
   const manifest = JSON.parse(readFileSync(join(REPO_ROOT, "extension/manifest.json"), "utf8"));
   const bg = readFileSync(join(REPO_ROOT, "extension/background.js"), "utf8");
   const wake = readFileSync(join(REPO_ROOT, "extension/content/wake.js"), "utf8");
-  assert.equal(manifest.version, "2.0.0");
-  assert.ok(bg.includes('const H2W_SCRIPT_VERSION = "2.0.0";'));
+  const brandToml = readFileSync(join(REPO_ROOT, "brand.toml"), "utf8");
+  const brandVersion = /^version = "([^"]+)"/m.exec(brandToml)?.[1];
+  assert.ok(brandVersion, "brand.toml missing version");
+  assert.equal(manifest.version, brandVersion);
+  assert.ok(bg.includes(`const H2W_SCRIPT_VERSION = "${brandVersion}";`));
   assert.ok(bg.includes("mmmuxHubWakeBridge"));
-  assert.ok(wake.includes('const H2W_CONTENT_VERSION = "2.0.0";'));
+  assert.ok(wake.includes(`const H2W_CONTENT_VERSION = "${brandVersion}";`));
   assert.ok(wake.includes("mmmux_wake_deliver"));
 
   // Ensure screenshot-flagged legacy Herdr UI copy is scrubbed from extension surfaces

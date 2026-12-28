@@ -4263,6 +4263,9 @@ fn hc_terminal_public_json(t: &HcTerminalInfo) -> Value {
         "name": t.name,
         "agent": t.agent,
         "status": t.status,
+        "status_app": t.status_app,
+        "status_title": t.status_title,
+        "status_msg": t.status_msg,
         "state": t.state,
         "turn": t.turn,
         "cwd": t.cwd,
@@ -4286,6 +4289,195 @@ fn resolve_hc_terminal_address(snap: &[HcTerminalInfo], query: &str) -> Option<S
 
 fn is_shell_agent(agent: Option<&str>) -> bool {
     matches!(agent, Some("zsh" | "bash" | "sh" | "fish" | "nu"))
+}
+
+fn shorten_workspace_display(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Ok(home) = std::env::var("HOME") {
+        let home = home.trim_end_matches('/');
+        if !home.is_empty() && raw == home {
+            return "~".to_owned();
+        }
+        if !home.is_empty()
+            && let Some(rest) = raw.strip_prefix(home)
+            && rest.starts_with('/')
+        {
+            return format!("~{rest}");
+        }
+    }
+    raw.into_owned()
+}
+
+fn find_bin_in_path(name: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let local_cand = std::path::Path::new(&home).join(".local/bin").join(name);
+        if local_cand.is_file() {
+            return Some(local_cand.to_string_lossy().into_owned());
+        }
+    }
+    let hb = std::path::Path::new("/opt/homebrew/bin").join(name);
+    if hb.is_file() {
+        return Some(hb.to_string_lossy().into_owned());
+    }
+    None
+}
+
+type RuntimeProbeEntry = (&'static str, &'static str, bool, Option<String>);
+
+fn probe_cached_runtime_bins() -> Vec<RuntimeProbeEntry> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(u64, Vec<RuntimeProbeEntry>)>> =
+        std::sync::OnceLock::new();
+    let now = unix_now();
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new((0, Vec::new())));
+    if let Ok(guard) = lock.lock()
+        && now.saturating_sub(guard.0) < 60
+        && !guard.1.is_empty()
+    {
+        return guard.1.clone();
+    }
+    let specs: [(&str, &str, &str); 6] = [
+        ("hc", "channel", "--version"),
+        ("rex", "channel", "--version"),
+        ("tmux", "channel", "-V"),
+        ("codex", "agent", "--version"),
+        ("claude", "agent", "--version"),
+        ("agy", "agent", "--version"),
+    ];
+    let mut probed = Vec::with_capacity(specs.len());
+    for (id, kind, ver_arg) in specs {
+        let bin = find_bin_in_path(id);
+        let installed = bin.is_some();
+        let version = bin.and_then(|path| {
+            std::process::Command::new(path)
+                .arg(ver_arg)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.lines().next().unwrap_or("").chars().take(48).collect())
+                    }
+                })
+        });
+        probed.push((id, kind, installed, version));
+    }
+    if let Ok(mut guard) = lock.lock() {
+        *guard = (now, probed.clone());
+    }
+    probed
+}
+
+fn collect_device_inventory_uplift(
+    runtime: &HostV2Runtime,
+    transport: &str,
+) -> mmmux_proto::orchestration::DeviceInventoryUpliftV2 {
+    use mmmux_proto::orchestration::{
+        DeviceInventoryUpliftV2, MAX_INVENTORY_SESSIONS, MAX_INVENTORY_WORKSPACES,
+        RuntimeInventoryItem, SupervisorSessionSnapshot, TaskExecutionStatus,
+        WorkspaceInventoryItem,
+    };
+
+    let now = unix_now();
+    let workspaces: Vec<WorkspaceInventoryItem> = runtime
+        .guard
+        .authorized_workspaces
+        .lock()
+        .map(|list| {
+            list.iter()
+                .take(MAX_INVENTORY_WORKSPACES)
+                .map(|p| {
+                    let raw = p.to_string_lossy().into_owned();
+                    let (_, path_hash) =
+                        mmmux_core::secret_redactor::redact_and_truncate_summary(&raw);
+                    WorkspaceInventoryItem {
+                        display_name: shorten_workspace_display(p),
+                        path_hash,
+                        mode: "read_write".to_owned(),
+                        generation: 1,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (hc_ok, hc_terminals) = match discover_hc_adapter(runtime) {
+        Ok(hc) => match hc.ls_json() {
+            Ok(snap) => (true, snap.terminals),
+            Err(_) => (false, Vec::new()),
+        },
+        Err(_) => (false, Vec::new()),
+    };
+
+    let hc_pane_count = hc_terminals.len() as u32;
+    let probed = probe_cached_runtime_bins();
+    let runtimes: Vec<RuntimeInventoryItem> = probed
+        .into_iter()
+        .map(|(id, kind, installed, version)| {
+            let (is_installed, running, active_panes) = if id == "hc" {
+                (installed || hc_ok, hc_ok, hc_pane_count)
+            } else {
+                (installed, false, 0)
+            };
+            RuntimeInventoryItem {
+                runtime_id: id.to_owned(),
+                kind: kind.to_owned(),
+                installed: is_installed,
+                running,
+                version,
+                active_panes,
+            }
+        })
+        .collect();
+
+    let sessions: Vec<SupervisorSessionSnapshot> = hc_terminals
+        .into_iter()
+        .take(MAX_INVENTORY_SESSIONS)
+        .map(|t| {
+            let (mapped, _) = HcCliAdapter::map_status(t.status.as_deref());
+            let state = match mapped {
+                TaskExecutionStatus::Blocked | TaskExecutionStatus::Failed => "blocked",
+                TaskExecutionStatus::Done => "done",
+                TaskExecutionStatus::Idle => "idle",
+                TaskExecutionStatus::Working => "working",
+            };
+            let summary = t
+                .where_label
+                .as_deref()
+                .or(t.status_msg.as_deref())
+                .map(|s| mmmux_core::secret_redactor::redact_and_truncate_summary(s).0)
+                .filter(|s| !s.is_empty());
+            SupervisorSessionSnapshot {
+                pane_id: t.address,
+                title: t.name.or(t.status_title),
+                agent: t.agent,
+                backend: "hc".to_owned(),
+                state: state.to_owned(),
+                turn: t.turn,
+                summary,
+                updated_at_unix: now,
+            }
+        })
+        .collect();
+
+    DeviceInventoryUpliftV2 {
+        client_version: env!("CARGO_PKG_VERSION").to_owned(),
+        transport: transport.to_owned(),
+        relay_rtt_ms: runtime.ipc_state.relay_rtt_ms(),
+        full_access_enabled: runtime.guard.is_local_full_access(),
+        workspaces,
+        runtimes,
+        sessions,
+    }
 }
 
 fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Value> {
@@ -6893,7 +7085,10 @@ where
         let rt_hc = Arc::clone(&v2_runtime);
         let mut hc_alive = session_alive_rx.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(8));
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(3),
+                Duration::from_secs(8),
+            );
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
@@ -6915,6 +7110,68 @@ where
                                 let _ = refresh_hc_transitions(&rt_bg, &hc);
                             })
                             .await;
+                        }
+                    }
+                }
+            }
+        })
+    };
+    let inventory_task = {
+        let rt_inv = Arc::clone(&v2_runtime);
+        let out_inv = out_tx.clone();
+        let mut inv_alive = session_alive_rx.clone();
+        tokio::spawn(async move {
+            let mut last_fingerprint: Option<String> = None;
+            let mut last_rtt: Option<u32> = None;
+            let mut last_sent_at = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(3),
+                Duration::from_secs(8),
+            );
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    changed = inv_alive.changed() => {
+                        if changed.is_err() || !*inv_alive.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        if !*inv_alive.borrow() {
+                            break;
+                        }
+                        let rt_bg = Arc::clone(&rt_inv);
+                        let inv = tokio::task::spawn_blocking(move || {
+                            collect_device_inventory_uplift(&rt_bg, "managed_wss")
+                        })
+                        .await
+                        .ok();
+                        if let Some(inv) = inv {
+                            let fp = serde_json::json!({
+                                "full_access": inv.full_access_enabled,
+                                "workspaces": &inv.workspaces,
+                                "runtimes": &inv.runtimes,
+                                "sessions": inv.sessions.iter().map(|s| (&s.pane_id, &s.state, s.turn, &s.summary)).collect::<Vec<_>>(),
+                            })
+                            .to_string();
+                            let rtt_changed = inv.relay_rtt_ms != last_rtt;
+                            let body_changed = last_fingerprint.as_deref() != Some(&fp);
+                            let should_send = body_changed
+                                || (rtt_changed && last_sent_at.elapsed() >= Duration::from_secs(30));
+                            if should_send
+                                && let Ok(mut v) = serde_json::to_value(&inv)
+                                && let Some(obj) = v.as_object_mut()
+                            {
+                                obj.insert("kind".to_owned(), json!("device_inventory_uplift_v2"));
+                                if out_inv.send(v).await.is_err() {
+                                    break;
+                                }
+                                last_fingerprint = Some(fp);
+                                last_rtt = inv.relay_rtt_ms;
+                                last_sent_at = std::time::Instant::now();
+                            }
                         }
                     }
                 }
@@ -7946,6 +8203,8 @@ where
     pty_fwd_task.abort();
     let _ = pty_fwd_task.await;
     v2_runtime.ipc_state.set_relay_rtt_ms(None);
+    inventory_task.abort();
+    let _ = inventory_task.await;
     hc_sampler_task.abort();
     let _ = hc_sampler_task.await;
     uplift_task.abort();
