@@ -485,6 +485,32 @@ pub async fn handle_jsonrpc_request_with_caller(
     }
 }
 
+async fn flush_local_audit_to_daemon(runtime: &HostV2Runtime, config_dir: &Path) {
+    let batch = runtime.drain_local_audit_events(64);
+    if batch.is_empty() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let sock_path = config_dir.join(mmmux_core::brand::BRAND_IPC_SOCKET_NAME);
+        if !sock_path.exists() {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(150), async move {
+            if let Ok(mut client) = mmmux_core::ipc::IpcClient::connect_unix(&sock_path).await {
+                let _ = client
+                    .call("audit.ingest_local", json!({ "events": batch }))
+                    .await;
+            }
+        })
+        .await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config_dir;
+    }
+}
+
 pub async fn run_stdio(opts: StdioMcpOptions) -> Result<(), String> {
     if opts.print_config {
         let cfg = json!({
@@ -537,6 +563,66 @@ pub async fn run_stdio(opts: StdioMcpOptions) -> Result<(), String> {
             writeln!(stdout, "{resp}").map_err(|we| we.to_string())?;
             stdout.flush().map_err(|fe| fe.to_string())?;
         }
+        flush_local_audit_to_daemon(&runtime, &config_dir).await;
     }
+    flush_local_audit_to_daemon(&runtime, &config_dir).await;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use mmmux_core::ipc::IpcServer;
+
+    #[tokio::test]
+    async fn mcp_stdio_flushes_local_audit_events_to_mmmuxd_sock() {
+        let dir = PathBuf::from("/tmp").join(format!(
+            "mm_sa_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join(mmmux_core::brand::BRAND_IPC_SOCKET_NAME);
+
+        let daemon_rt = Arc::new(HostV2Runtime::new(
+            crate::pool_slot::CrossDevicePoolSlot::default(),
+            Some("dev_daemon_ipc".to_owned()),
+        ));
+        let ipc_handle = IpcServer::bind_unix(&sock_path, Arc::clone(&daemon_rt.ipc_state))
+            .await
+            .unwrap()
+            .spawn();
+
+        let stdio_rt = Arc::new(HostV2Runtime::new(
+            crate::pool_slot::CrossDevicePoolSlot::default(),
+            Some("dev_stdio_child".to_owned()),
+        ));
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mmmux_methods",
+                "arguments": {}
+            }
+        });
+        let resp = handle_jsonrpc_request(&stdio_rt, "dev_stdio_child", None, req)
+            .await
+            .unwrap();
+        assert!(resp.get("result").is_some());
+
+        flush_local_audit_to_daemon(&stdio_rt, &dir).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let drained = daemon_rt.drain_local_audit_events(16);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].tool_name, "mmmux_methods");
+        assert_eq!(drained[0].route, "LocalStdio");
+
+        ipc_handle.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
