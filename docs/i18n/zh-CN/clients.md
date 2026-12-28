@@ -10,8 +10,8 @@
 | --- | --- | --- | --- |
 | **Tier 1（个人 Bot · 长期托管）** | **云端自治 Agent 与 Bot** | Engine 1 OAuth 2.1 MCP + Webhook Wake + 桌面监工台 | `Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent`（规划中 / 逐项核验中） |
 | **Tier 2（对话 Chat）** | **原生 MCP / 浏览器扩展桥接** | 原生 OAuth MCP 或 Engine 2 浏览器扩展（`SemiAutoDraft` / 空闲 `AutoSendWhenIdle`，不走套壳浏览器路线）+ 桌面监工台 | 原生直连：`ChatGPT`、`Grok`、`Perplexity`、`Notion AI`、`Gemini Enterprise`；扩展桥接：`ChatGPT 网页版`、`Gemini 网页版`、`DeepSeek`、`Doubao`（豆包）；MCP 连接器核验中：`Mistral Le Chat`、`Manus`、`Microsoft Copilot Studio`、`Slackbot` |
-| **Tier 3（开发 ADE / IDE）** | **本地 IDE、ADE 与 CLI** | Pro（`?profile=pro`，`20` 工具）跨机 P2P / 中继 | `Cursor`（已验证）；`Antigravity`、`Codex`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB`、`Zed`、`Cline`（逐项核验中） |
-| **桌面聊天客户端** | **桌面多模型聊天应用** | 默认（`8` 工具）或 `?profile=pro` | `ChatGPT Desktop`、`Cherry Studio`、`T3 Chat` |
+| **Tier 3（开发 ADE / IDE）** | **本地 IDE、ADE 与 CLI** | 统一 `/mcp`（`20` 工具）跨机 P2P / 中继 | `Cursor`（已验证）；`Antigravity`、`Codex`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB`、`Zed`、`Cline`（逐项核验中） |
+| **桌面聊天客户端** | **桌面多模型聊天应用** | 统一 `/mcp`（默认 `20` 工具，可选 `?profile=consumer`） | `ChatGPT Desktop`、`Cherry Studio`、`T3 Chat` |
 
 ## 2. 标准 MCP 连接（`Streamable HTTP` / 本地回环）
 
@@ -21,13 +21,13 @@
 - **浏览器扩展桥接（免高阶计划，已验证）**：`ChatGPT 网页版`（含 Free/Plus）、`Gemini 网页版`、`DeepSeek`、`Doubao`（豆包）。
 - **支持 MCP Connector · 规划中 / 逐项核验中（未标为已支持）**：`Mistral Le Chat`、`Manus`、`Microsoft Copilot Studio`、`Slackbot`（均受对应平台套餐、管理员权限与地区开放范围限制），以及个人 Bot / 开发 ADE（`Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent`、`Antigravity`、`Codex`）。
 
-对于 AI IDE、ADE 与桌面聊天客户端（`Cursor`、`ChatGPT Desktop`、`Antigravity`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB`、`Cline`、`Cherry Studio`），只需在客户端的 `mcpServers` 配置中填入你的远程 `/mcp?profile=pro` 或本地回环地址：
+对于 AI IDE、ADE 与桌面聊天客户端（`Cursor`、`ChatGPT Desktop`、`Antigravity`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB`、`Cline`、`Cherry Studio`），只需在客户端的 `mcpServers` 配置中填入你的统一远程 `/mcp` 或本地回环地址：
 
 ```json
 {
   "mcpServers": {
     "mmmux": {
-      "url": "https://your-worker.workers.dev/mcp?profile=pro"
+      "url": "https://your-worker.workers.dev/mcp"
     }
   }
 }

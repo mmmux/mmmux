@@ -30,7 +30,7 @@ Keep your existing AI subscriptions and real browser tabs — **read-only by def
 | --- | --- | --- | --- |
 | **Tier 1 · Personal Bots**<br>*(Long-running delegation)* | `Muse`, `GrokBot`, `ChatGPT Dot`, `Gemini Agent` | Solo builders, tech leads, and multi-machine operators delegating end-to-end goals | Dispatch multi-repo work from mobile or web and receive signed HMAC `[mmmux wake]` receipts on completion or blocker — backed by native approval cards and a global Kill Switch |
 | **Tier 2 · Conversational Chats**<br>*(Zero new apps, real browser tabs)* | `ChatGPT`, `Grok`, `Gemini`, `Perplexity`, `Notion AI`, `DeepSeek`, `Doubao` | Everyday subscribers, writers, analysts, and researchers — **explicitly no wrapper browser** | Connect via native OAuth 2.1 MCP or the Chrome MV3 Extension bridge (`SemiAutoDraft` default / idle-guarded `AutoSendWhenIdle`); start free in read-only mode and hot-unlock writes in the same chat |
-| **Tier 3 · Coding ADEs**<br>*(Coding home with cross-machine reach)* | `Cursor`, `Antigravity`, `Codex`, `Trae`, `Qoder`, `Orca`, `T3 Code`, `BB`, `Cline` | Engineers working across multiple computers, build boxes, and parallel worktrees | Attach to the deterministic 20-tool Pro profile (`?profile=pro`) while passing user-owned Skills and external MCP servers through unchanged; offload heavy builds to remote machines and keep jobs alive in `hc`/`rex`/`tmux` |
+| **Tier 3 · Coding ADEs**<br>*(Coding home with cross-machine reach)* | `Cursor`, `Antigravity`, `Codex`, `Trae`, `Qoder`, `Orca`, `T3 Code`, `BB`, `Cline` | Engineers working across multiple computers, build boxes, and parallel worktrees | Connect to the unified `/mcp` endpoint with the full 20-tool catalog while passing user-owned Skills and external MCP servers through unchanged; offload heavy builds to remote machines and keep jobs alive in `hc`/`rex`/`tmux` |
 
 > **History Relay & Status Grouping**: `mmmux` relays task history across connected entries and organizes parallel sessions under **`Needs input` (pinned first) / `Working` / `Done`**. Relay scope strictly follows verified connected entries — we never overclaim automatic full-history synchronization across every third-party platform.
 
@@ -69,7 +69,7 @@ Keep your existing AI subscriptions and real browser tabs — **read-only by def
 
 - **Adaptive MCP Tool Profiles**:
   - **Consumer Profile (8 tools, default `/mcp`)**: 5 zero-friction read-only tools (`list_computers`, `browse_files`, `read_files`, `task_events`, `task_wait`) + 3 guarded action tools (`write_file`, `run_command`, `dispatch_agent`).
-  - **Pro Profile (20 tools, `/mcp?profile=pro`)**: Deterministic filesystem & patch tools (`mmmux_fs_*`), structured Git (`mmmux_git`), process sessions (`mmmux_exec*`), embedded orchestration skill (`mmmux_skill`), and native `hc` terminal orchestration (`mmmux_inspect`, `mmmux_methods`, `mmmux_since`, `mmmux_prompt`, `mmmux_call`).
+  - **Full 20-Tool Catalog (default `/mcp`)**: Deterministic filesystem & patch tools (`mmmux_fs_*`), structured Git (`mmmux_git`), process sessions (`mmmux_exec*`), embedded orchestration skill (`mmmux_skill`), and native `hc` terminal orchestration (`mmmux_inspect`, `mmmux_methods`, `mmmux_since`, `mmmux_prompt`, `mmmux_call`), plus `task_events` / `task_wait`. Compact 8-tool facade (`?profile=consumer`) remains available when explicitly needed.
 - **Three-Layer Task Event Backbone & Zero Spin-Polling**: `mmmuxd` records real state transitions (`working -> done | blocked | failed | idle`) into a local SQLite ledger, strips secrets via a `<= 280`-byte `SecretRedactor`, and uplifts them to a monotonic per-tenant `cloud_cursor` stream — waking Web Chats via Extension DOM drafts, Desktop via native Tray, Bots via signed Webhooks, and webhook-less cloud models via bounded `task_wait` long-polling.
 - **Single Multi-Call Binary & Date-Readable CalVer (`vYY.MDD.BUILD`)**: One native binary dispatches `mm`, `mmmux`, `mmmuxd`, and macOS `mmmux.app` via `argv[0]`. Releases use SemVer- and Chrome-Web-Store-compatible date versions (e.g. `v26.1228.2` = 2026-12-28 build #2; Jan–Sep omit leading zeros as 3-digit `MDD` like `v27.105.1`), making version age drift across workstations immediately readable in `mm status` and `/devices`.
 
@@ -95,7 +95,7 @@ mm login
 mm status
 
 # 3. Print ready-to-paste MCP client config or run the daemon for a workspace
-mm mcp --workspace ~/workspace --profile pro --print-config
+mm mcp --workspace ~/workspace --print-config
 mmmuxd serve --cloud --workspace ~/workspace
 ```
 

@@ -26,7 +26,7 @@
 ## 3. 自适应工具档位
 
 - **Consumer 8-Tool 档位**：`list_computers`、`browse_files`、`read_files`、`task_events`、`task_wait`、`write_file`、`run_command`（前台最多等待 `12s` 后转入后台句柄）、`dispatch_agent`（原生桥接 `hc`；未安装任何本地执行后端时返回 `backend_unavailable`）。
-- **Pro 20-Tool 档位（`?profile=pro`）**：面向编码客户端开放完整的确定性文件、Git、命令执行、任务事件（`task_events`、`task_wait`）与终端原语（`mmmux_*` / `herdr_*` 兼容别名）。
+- **完整 20 工具集（默认 `/mcp`）**：面向编码客户端开放完整的确定性文件、Git、命令执行、任务事件（`task_events`、`task_wait`）与终端原语（`mmmux_*` / `herdr_*` 兼容别名），权限在会话内按套餐或 PAT 自动生效。
 
 ## 4. 统一编排中间层与后端能力矩阵
 

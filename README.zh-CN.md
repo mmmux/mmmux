@@ -30,7 +30,7 @@
 | --- | --- | --- | --- |
 | **Tier 1 · 个人 Bot**<br>*(长期陪跑，整段托管)* | `Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent` | 独立开发者、管理者、多机玩家——希望把整段目标托管出去并在手机/网页随时验收的人 | 跨机器派发研发或巡检任务，完工或遇阻通过签名 Webhook 主动推送 `[mmmux wake]` 回执；配合审批卡与全局 Kill Switch 放心放权 |
 | **Tier 2 · 对话 Chat**<br>*(零新 App，原生标签页)* | `ChatGPT`、`Grok`、`Gemini`、`Perplexity`、`Notion AI`、`DeepSeek`、`豆包` | 写作者、运营、研究者、日常订阅用户——直接复用现成聊天窗口，**绝不走套壳浏览器路线** | 原生 OAuth MCP 直连或由 Chrome MV3 扩展桥接（默认 `SemiAutoDraft` 半自动草稿 / 严格空闲 `AutoSendWhenIdle`）；先免费只读体验，需改文件时会话内热解锁 |
-| **Tier 3 · 开发 ADE**<br>*(编码主场，跨机指挥)* | `Cursor`、`Antigravity`、`Codex`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB`、`Cline` | 多机并行与多分支协作的工程师——保留熟悉的编辑器 diff 与 worktree 体验 | 接入 `?profile=pro` 20 工具档位，无损透传自有 Skill 与外部 MCP；本机改代码的同时驱动远端构建机编译、查 VPS 日志并在 `hc`/`rex`/`tmux` 保活长任务 |
+| **Tier 3 · 开发 ADE**<br>*(编码主场，跨机指挥)* | `Cursor`、`Antigravity`、`Codex`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB`、`Cline` | 多机并行与多分支协作的工程师——保留熟悉的编辑器 diff 与 worktree 体验 | 接入统一 `/mcp` 端点的完整 20 工具集，无损透传自有 Skill 与外部 MCP；本机改代码的同时驱动远端构建机编译、查 VPS 日志并在 `hc`/`rex`/`tmux` 保活长任务 |
 
 > **历史消息接力与状态分组**：`mmmux` 支持已接入入口间的任务历史消息接力与多 Chat 并行，所有设备与窗格统一按 **`Needs input`（待处理置顶） / `Working` / `Done`** 分组呈现。接力范围严格以实际已接入并通过实测的入口为准，不夸大为全平台聊天记录自动无损同步。
 
@@ -69,7 +69,7 @@
 
 - **双档自适应 MCP 工具集**：
   - **Consumer 档（8 工具，默认 `/mcp`）**：5 个免审批只读工具（`list_computers`、`browse_files`、`read_files`、`task_events`、`task_wait`）+ 3 个受控动作工具（`write_file`、`run_command`、`dispatch_agent`），对通用对话模型零上下文负担。
-  - **Pro 档（20 工具，`/mcp?profile=pro`）**：面向编码 Agent 开放确定性文件读写补丁（`mmmux_fs_*`）、Git 原语（`mmmux_git`）、受控进程会话（`mmmux_exec*`）、内置编排指南（`mmmux_skill`）与原生 `hc` 终端编排（`mmmux_inspect`、`mmmux_methods`、`mmmux_since`、`mmmux_prompt`、`mmmux_call`）。
+  - **完整 20 工具集（默认 `/mcp`）**：面向编码 Agent 开放确定性文件读写补丁（`mmmux_fs_*`）、Git 原语（`mmmux_git`）、受控进程会话（`mmmux_exec*`）、内置编排指南（`mmmux_skill`）、原生 `hc` 终端编排（`mmmux_inspect`、`mmmux_methods`、`mmmux_since`、`mmmux_prompt`、`mmmux_call`）以及 `task_events` / `task_wait`；需要精简 8 工具视图时可显式附加 `?profile=consumer`。
 - **三层任务事件底座与零轮询唤醒**：本地守护进程仅在真实状态跳变（`working -> done | blocked | failed | idle`）时写入本地 SQLite 账本，经 `<= 280` 字节 `SecretRedactor` 脱敏后上行至云端单调 `cloud_cursor` 流；有推送通道的端走扩展 DOM / 托盘 / Webhook 毫秒级唤醒，无入站 Webhook 的云端 AI 直接调用 `task_wait` 有界长轮询，彻底告别高耗 Token 的 shell 空转轮询。
 - **单二进制多入口与可读日期版本号（CalVer）**：单一原生二进制按 `argv[0]` 分发 `mm`、`mmmux`、`mmmuxd` 与 macOS 原生托盘 `mmmux.app`。版本号采用 SemVer 与 Chrome Web Store 100% 兼容的 **`vYY.MDD.BUILD`** 日期格式（如 `v26.1228.2` 代表 2026-12-28 第 2 版；1–9 月中间段为 3 位无前导零如 `v27.105.1`），一眼即可在 `mm status` 与控制台看清多台终端的版本时间差。
 
@@ -95,7 +95,7 @@ mm login
 mm status
 
 # 3. 为本地客户端打印标准 MCP 配置，或启动守护进程并授权工作区
-mm mcp --workspace ~/workspace --profile pro --print-config
+mm mcp --workspace ~/workspace --print-config
 mmmuxd serve --cloud --workspace ~/workspace
 ```
 
