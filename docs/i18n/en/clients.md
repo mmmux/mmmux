@@ -10,8 +10,8 @@ The golden paradigm pairs **Cloud Primary Agent (Orchestrator Brain) + `mmmux` (
 | --- | --- | --- | --- |
 | **Tier 1 (Personal Bots)** | **Autonomous Cloud Agents & Bots** | Engine 1 OAuth 2.1 MCP + Webhook Wake + Desktop Supervisor | `Muse`, `GrokBot`, `ChatGPT Dot`, `Gemini Agent` *(planned / verifying)* |
 | **Tier 2 (Conversational Chats)** | **Native MCP / Browser Bridge** | Direct OAuth MCP or Engine 2 Chrome MV3 Extension (`SemiAutoDraft` / idle `AutoSendWhenIdle`, no wrapper browser) + Desktop Supervisor | Direct: `ChatGPT`, `Grok`, `Perplexity`, `Notion AI`, `Gemini Enterprise`; Bridge: `ChatGPT Web`, `Gemini Web`, `DeepSeek`, `Doubao`; MCP Connectors Verifying: `Mistral Le Chat`, `Manus`, `Microsoft Copilot Studio`, `Slackbot` |
-| **Tier 3 (Coding ADEs / IDEs)** | **Local IDEs, ADEs & CLIs** | Pro (`?profile=pro`, `20`-tool) cross-machine P2P / Relay | `Cursor` *(verified)*; `Antigravity`, `Codex`, `Trae`, `Qoder`, `Orca`, `T3 Code`, `BB`, `Zed`, `Cline` *(verifying)* |
-| **Desktop Chat** | **Multi-Model Desktop Apps** | Default (`8`-tool) or `?profile=pro` | `ChatGPT Desktop`, `Cherry Studio`, `T3 Chat` |
+| **Tier 3 (Coding ADEs / IDEs)** | **Local IDEs, ADEs & CLIs** | Unified `/mcp` (`20`-tool) cross-machine P2P / Relay | `Cursor` *(verified)*; `Antigravity`, `Codex`, `Trae`, `Qoder`, `Orca`, `T3 Code`, `BB`, `Zed`, `Cline` *(verifying)* |
+| **Desktop Chat** | **Multi-Model Desktop Apps** | Unified `/mcp` (`20`-tool default, `?profile=consumer` optional) | `ChatGPT Desktop`, `Cherry Studio`, `T3 Chat` |
 
 ## 2. Standard MCP Connection (`Streamable HTTP` / Loopback)
 
@@ -21,13 +21,13 @@ The golden paradigm pairs **Cloud Primary Agent (Orchestrator Brain) + `mmmux` (
 - **Browser Extension Bridge (No Enterprise Plan Needed — Verified)**: `ChatGPT Web` *(incl. Free/Plus)*, `Gemini Web`, `DeepSeek`, `Doubao`.
 - **MCP Connectors — Planned / In Verification (Not Yet Marked Supported)**: `Mistral Le Chat`, `Manus`, `Microsoft Copilot Studio`, `Slackbot` *(subject to vendor plan, workspace admin policy, and regional availability)*, plus Personal Bots & Coding ADEs (`Muse`, `GrokBot`, `ChatGPT Dot`, `Gemini Agent`, `Antigravity`, `Codex`).
 
-For AI IDEs, ADEs, and desktop chat clients (`Cursor`, `ChatGPT Desktop`, `Antigravity`, `Trae`, `Qoder`, `Orca`, `T3 Code`, `BB`, `Cline`, `Cherry Studio`), add your remote `/mcp?profile=pro` or local loopback URL to your client's `mcpServers` config:
+For AI IDEs, ADEs, and desktop chat clients (`Cursor`, `ChatGPT Desktop`, `Antigravity`, `Trae`, `Qoder`, `Orca`, `T3 Code`, `BB`, `Cline`, `Cherry Studio`), add your unified remote `/mcp` or local loopback URL to your client's `mcpServers` config:
 
 ```json
 {
   "mcpServers": {
     "mmmux": {
-      "url": "https://your-worker.workers.dev/mcp?profile=pro"
+      "url": "https://your-worker.workers.dev/mcp"
     }
   }
 }

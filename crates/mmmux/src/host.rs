@@ -2028,11 +2028,92 @@ impl HostV2Runtime {
             return mcp_bare_tool_error("kill_switch_engaged", "mmmux kill switch is engaged");
         }
 
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let result = normalize_to_bare_tool_result(
-            execute_local_sandboxed_mcp_tool_with_proof(compiled, self, exec_proof, cancel_rx)
-                .await,
-        );
+        let result = if matches!(raw_tool_name, "mmmux_exec_read" | "mmmux_exec_kill") {
+            let run_id = extract_bg_run_id(&compiled_args).unwrap_or_default();
+            if raw_tool_name == "mmmux_exec_read" {
+                let entry_info = {
+                    let map = self.bg_commands.lock().unwrap();
+                    map.get(&run_id).and_then(|e| {
+                        if e.tenant_id == tenant_id && e.caller_principal == caller_principal {
+                            Some((e.join_handle.is_finished(), Arc::clone(&e.outcome)))
+                        } else {
+                            None
+                        }
+                    })
+                };
+                match entry_info {
+                    None => mcp_bare_tool_error(
+                        "unknown_run_id",
+                        format!("unknown or unauthorized run_id '{run_id}'"),
+                    ),
+                    Some((true, outcome_arc)) => {
+                        let finished_entry = self
+                            .bg_commands
+                            .lock()
+                            .ok()
+                            .and_then(|mut m| m.remove(&run_id));
+                        if let Some(e) = finished_entry {
+                            let _ = e.join_handle.await;
+                        }
+                        let val = outcome_arc
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                            .unwrap_or_else(|| {
+                                mcp_bare_tool_error(
+                                    "exec_wait_failed",
+                                    "background command produced no result",
+                                )
+                            });
+                        normalize_to_bare_tool_result(val)
+                    }
+                    Some((false, _)) => json!({
+                        "content": [{ "type": "text", "text": "still running" }],
+                        "structuredContent": { "status": "running_in_background", "run_id": run_id, "continue_run_id": run_id }
+                    }),
+                }
+            } else {
+                let entry_opt = {
+                    let mut map = self.bg_commands.lock().unwrap();
+                    let authorized = map.get(&run_id).is_some_and(|e| {
+                        e.tenant_id == tenant_id && e.caller_principal == caller_principal
+                    });
+                    if authorized {
+                        map.remove(&run_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mut entry) = entry_opt {
+                    let _ = entry.cancel_tx.send(true);
+                    match tokio::time::timeout(Duration::from_secs(2), &mut entry.join_handle).await
+                    {
+                        Ok(Ok(())) => json!({
+                            "content": [{ "type": "text", "text": "stopped background command" }],
+                            "structuredContent": { "status": "stopped", "run_id": run_id, "stop_run_id": run_id }
+                        }),
+                        _ => {
+                            entry.join_handle.abort();
+                            mcp_bare_tool_error(
+                                "stop_unconfirmed",
+                                format!("failed to confirm exit of '{run_id}' within 2s"),
+                            )
+                        }
+                    }
+                } else {
+                    mcp_bare_tool_error(
+                        "unknown_run_id",
+                        format!("unknown or unauthorized run_id '{run_id}'"),
+                    )
+                }
+            }
+        } else {
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            normalize_to_bare_tool_result(
+                execute_local_sandboxed_mcp_tool_with_proof(compiled, self, exec_proof, cancel_rx)
+                    .await,
+            )
+        };
         if let Some(ref key) = active_dedupe_key {
             self.mutation_dedupe
                 .complete_key(key, result.clone(), unix_now());
@@ -2433,7 +2514,7 @@ impl HostV2Runtime {
             let mut target_paths = target_paths;
             let mut commands = commands;
             match tool_name {
-                "mmmux_exec" | "mmmux_git" => {
+                "mmmux_exec" | "mmmux_exec_start" | "mmmux_git" => {
                     let cwd = match workspace_command_dir(&args, self) {
                         Ok(cwd) => cwd,
                         Err((code, message)) => {
@@ -2451,6 +2532,22 @@ impl HostV2Runtime {
                                 );
                             }
                         };
+                    } else if tool_name == "mmmux_exec_start" {
+                        let Some(cmd) = args["command"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return (
+                                Some(mcp_tool_error(
+                                    req_id,
+                                    "invalid_params",
+                                    "mmmux_exec_start requires a non-empty command",
+                                )),
+                                None,
+                            );
+                        };
+                        commands = vec![cmd.to_owned()];
                     } else {
                         let git = match GitInspection::parse(&args, &cwd) {
                             Ok(git) => git,
@@ -2463,11 +2560,17 @@ impl HostV2Runtime {
                         };
                         target_paths.extend(git.path);
                     }
-                    for path in &target_paths {
-                        if let Err(message) =
-                            resolve_workspace_root_and_rel_segments(&path.to_string_lossy(), self)
-                        {
-                            return (Some(mcp_tool_error(req_id, "path_denied", message)), None);
+                    if !self.is_full_host_access_active(unix_now()) {
+                        for path in &target_paths {
+                            if let Err(message) = resolve_workspace_root_and_rel_segments(
+                                &path.to_string_lossy(),
+                                self,
+                            ) {
+                                return (
+                                    Some(mcp_tool_error(req_id, "path_denied", message)),
+                                    None,
+                                );
+                            }
                         }
                     }
                 }
@@ -2483,6 +2586,68 @@ impl HostV2Runtime {
             }
             (target_paths, commands)
         };
+
+        if matches!(tool_name, "mmmux_exec_read" | "mmmux_exec_kill") {
+            let Some(run_id) = extract_bg_run_id(&args) else {
+                return (
+                    Some(mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        format!("{tool_name} requires run_id"),
+                    )),
+                    None,
+                );
+            };
+            let owned_registered = self.bg_commands.lock().ok().is_some_and(|map| {
+                map.get(&run_id).is_some_and(|entry| {
+                    entry.caller_principal == caller_principal
+                        && session_scope.is_none_or(|(tid, epoch)| {
+                            entry.tenant_id == tid && entry.session_epoch == epoch
+                        })
+                })
+            });
+            if !owned_registered {
+                return (
+                    Some(mcp_tool_error(
+                        req_id,
+                        "unknown_run_id",
+                        format!("unknown or unauthorized run_id '{run_id}'"),
+                    )),
+                    None,
+                );
+            }
+            match authorize_tool_for_ingress(authority, ticket_opt, tool_name, &args) {
+                mmmux_proto::authz::AuthzDecision::Allowed => return (None, None),
+                mmmux_proto::authz::AuthzDecision::UpgradeRequired(payload) => {
+                    return (
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": payload.human_message }],
+                                "structuredContent": payload
+                            }
+                        })),
+                        None,
+                    );
+                }
+                mmmux_proto::authz::AuthzDecision::UnknownTool { tool_name: name } => {
+                    return (
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": format!("unsupported tool '{name}'") }],
+                                "structuredContent": { "ok": false, "code": "unknown_tool", "tool": name }
+                            }
+                        })),
+                        None,
+                    );
+                }
+            }
+        }
 
         if tool_name == "run_command" {
             match validate_run_command_mutex(&args) {
@@ -3224,11 +3389,29 @@ where
 }
 
 #[cfg(unix)]
+fn extract_bg_run_id(args: &Value) -> Option<String> {
+    for key in ["run_id", "session_id", "continue_run_id", "stop_run_id"] {
+        if let Some(s) = args
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
 fn workspace_command_dir(
     args: &Value,
     runtime: &HostV2Runtime,
 ) -> Result<PathBuf, (&'static str, String)> {
-    let cwd = match args.get("cwd") {
+    let raw_dir = args
+        .get("cwd")
+        .filter(|v| !v.is_null())
+        .or_else(|| args.get("root").filter(|v| !v.is_null()));
+    let cwd = match raw_dir {
         None => None,
         Some(Value::String(value)) if !value.trim().is_empty() => Some(value.trim()),
         _ => return Err(("invalid_params", "cwd must be a non-empty path".into())),
@@ -3270,7 +3453,7 @@ fn synchronous_command(args: &Value) -> Result<(&str, Duration), String> {
         .filter(|command| !command.is_empty())
         .ok_or("mmmux_exec requires a non-empty command")?;
     let timeout_ms = match args.get("timeout_ms") {
-        None => 30_000,
+        None => 25_000,
         Some(value) => value
             .as_u64()
             .filter(|&value| (1..=60_000).contains(&value))
@@ -5276,18 +5459,20 @@ async fn execute_full_host_access_tool(
                 let background = name == "mmmux_exec_start";
                 let git_read_only = name == "mmmux_git";
                 let (cwd, command, timeout) = if background {
-                    let (Some(command), Some(root)) =
-                        (args["command"].as_str(), args["root"].as_str())
+                    let Some(command) = args["command"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     else {
                         return Some(mcp_tool_error(
                             req_id,
                             "invalid_params",
-                            "mmmux_exec_start requires command and root",
+                            "mmmux_exec_start requires a non-empty command",
                         ));
                     };
-                    let cwd = match expand_full_host_path(root) {
+                    let cwd = match workspace_command_dir(args, runtime) {
                         Ok(p) => p,
-                        Err(e) => return Some(mcp_tool_error(req_id, "invalid_params", e)),
+                        Err((code, msg)) => return Some(mcp_tool_error(req_id, code, msg)),
                     };
                     (cwd, Some(command), None)
                 } else if git_read_only {
@@ -5411,16 +5596,18 @@ async fn execute_full_host_access_tool(
 
                 let mut kill_switch_changes = runtime.guard.kill_switch.subscribe();
                 let mut cancel_rx = cancel_rx;
-                let timeout_dur = timeout.unwrap_or(Duration::from_secs(30));
-                let sleep_fut = tokio::time::sleep(timeout_dur);
-                tokio::pin!(sleep_fut);
+                let deadline = timeout.map(|dur| tokio::time::Instant::now() + dur);
                 let mut poll_tick = tokio::time::interval(Duration::from_millis(20));
                 poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
                 let (status_opt, aborted_reason) = loop {
-                    if runtime.guard.kill_switch.is_engaged() || *cancel_rx.borrow() {
+                    if runtime.guard.kill_switch.is_engaged() {
                         let _ = terminate_and_verify_pgid(pgid, &mut child, false).await;
                         break (None, Some("kill_switch_engaged"));
+                    }
+                    if *cancel_rx.borrow() {
+                        let _ = terminate_and_verify_pgid(pgid, &mut child, false).await;
+                        break (None, Some("exec_cancelled"));
                     }
                     match child.try_wait() {
                         Ok(Some(st)) => break (Some(st), None),
@@ -5428,7 +5615,7 @@ async fn execute_full_host_access_tool(
                         Err(_) => break (None, Some("exec_wait_failed")),
                     }
                     tokio::select! {
-                        _ = &mut sleep_fut => {
+                        _ = async { if let Some(dl) = deadline { tokio::time::sleep_until(dl).await; } }, if deadline.is_some() => {
                             let _ = terminate_and_verify_pgid(pgid, &mut child, false).await;
                             break (None, Some("exec_timeout"));
                         }
@@ -5453,13 +5640,6 @@ async fn execute_full_host_access_tool(
                 if let Some(h) = err_handle {
                     let _ = tokio::time::timeout(Duration::from_millis(250), h).await;
                 }
-                if let Some(reason) = aborted_reason {
-                    return Some(mcp_tool_error(
-                        req_id,
-                        reason,
-                        format!("command aborted: {reason}"),
-                    ));
-                }
                 let stdout_str = out_buf
                     .lock()
                     .ok()
@@ -5470,10 +5650,53 @@ async fn execute_full_host_access_tool(
                     .ok()
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                     .unwrap_or_default();
+                if let Some(reason) = aborted_reason {
+                    if reason == "exec_cancelled" {
+                        return Some(json!({
+                            "content": [{ "type": "text", "text": "command stopped" }],
+                            "structuredContent": {
+                                "status": "stopped",
+                                "code": "command_cancelled",
+                                "pgid": pgid,
+                                "stdout": stdout_str,
+                                "stderr": stderr_str,
+                                "full_access": true
+                            }
+                        }));
+                    }
+                    let mut text_msg = format!("command aborted: {reason}");
+                    if !stdout_str.trim().is_empty() {
+                        text_msg.push_str("\n--- stdout ---\n");
+                        text_msg.push_str(stdout_str.trim_end());
+                    }
+                    if !stderr_str.trim().is_empty() {
+                        text_msg.push_str("\n--- stderr ---\n");
+                        text_msg.push_str(stderr_str.trim_end());
+                    }
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": text_msg }],
+                            "structuredContent": {
+                                "ok": false,
+                                "code": reason,
+                                "message": format!("command aborted: {reason}"),
+                                "status": if reason == "exec_timeout" { "timed_out" } else { "aborted" },
+                                "exit_code": -1,
+                                "stdout": stdout_str,
+                                "stderr": stderr_str,
+                                "full_access": true
+                            }
+                        }
+                    }));
+                }
                 let code = status_opt.and_then(|s| s.code()).unwrap_or(-1);
                 Some(json!({
                     "content": [{ "type": "text", "text": if stdout_str.is_empty() { stderr_str.clone() } else { stdout_str.clone() } }],
                     "structuredContent": {
+                        "status": "completed",
                         "exit_code": code,
                         "stdout": stdout_str,
                         "stderr": stderr_str,
@@ -6099,16 +6322,22 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 let background = name == "mmmux_exec_start";
                 let git_read_only = name == "mmmux_git";
                 let (cwd, shell, timeout) = if background {
-                    let (Some(command), Some(root)) =
-                        (args["command"].as_str(), args["root"].as_str())
+                    let Some(command) = args["command"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     else {
                         return mcp_tool_error(
                             req_id,
                             "invalid_params",
-                            "mmmux_exec_start requires command and root",
+                            "mmmux_exec_start requires a non-empty command",
                         );
                     };
-                    (PathBuf::from(root), Some(command), None)
+                    let cwd = match workspace_command_dir(&args, runtime) {
+                        Ok(path) => path,
+                        Err((code, message)) => return mcp_tool_error(req_id, code, message),
+                    };
+                    (cwd, Some(command), None)
                 } else {
                     let cwd = match workspace_command_dir(&args, runtime) {
                         Ok(path) => path,
@@ -7737,11 +7966,40 @@ where
                                 "request_id": req_id,
                                 "result": refused.get("result").cloned().unwrap_or(Value::Null)
                             })
-                        } else if tool_name == "run_command" {
+                        } else if matches!(
+                            tool_name.as_str(),
+                            "run_command" | "mmmux_exec_start" | "mmmux_exec_read" | "mmmux_exec_kill"
+                        ) {
                             if let Some(g) = wss_dedupe_guard.as_mut() {
                                 g.mark_side_effect_started();
                             }
-                            match validate_run_command_mutex(&arguments) {
+                            let is_direct_bg_start = tool_name == "mmmux_exec_start";
+                            let parsed_mode = match tool_name.as_str() {
+                                "run_command" => validate_run_command_mutex(&arguments),
+                                "mmmux_exec_start" => arguments
+                                    .get("command")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|c| RunCommandMode::Start {
+                                        command: c.to_owned(),
+                                        cwd: arguments
+                                            .get("cwd")
+                                            .or_else(|| arguments.get("root"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_owned(),
+                                    })
+                                    .ok_or_else(|| "mmmux_exec_start requires a non-empty command".to_owned()),
+                                "mmmux_exec_read" => extract_bg_run_id(&arguments)
+                                    .map(|run_id| RunCommandMode::Continue { run_id })
+                                    .ok_or_else(|| "mmmux_exec_read requires run_id".to_owned()),
+                                "mmmux_exec_kill" => extract_bg_run_id(&arguments)
+                                    .map(|run_id| RunCommandMode::Stop { run_id })
+                                    .ok_or_else(|| "mmmux_exec_kill requires run_id".to_owned()),
+                                _ => unreachable!(),
+                            };
+                            match parsed_mode {
                                 Err(msg) => json!({
                                     "kind": "tool_result_v2",
                                     "request_id": req_id,
@@ -7965,9 +8223,14 @@ where
                                                     .unwrap_or(Value::Null)
                                                 })
                                             } else {
+                                                let initial_wait = if is_direct_bg_start {
+                                                    Duration::from_millis(250)
+                                                } else {
+                                                    sync_budget
+                                                };
                                                 let mut pinned_done = Box::pin(done_rx);
                                                 let wait_res = tokio::select! {
-                                                    r = tokio::time::timeout(sync_budget, &mut pinned_done) => Some(r),
+                                                    r = tokio::time::timeout(initial_wait, &mut pinned_done) => Some(r),
                                                     _ = alive_rx.changed() => None,
                                                 };
                                                 match wait_res {
@@ -8008,10 +8271,16 @@ where
                                                             "result": {
                                                                 "content": [{
                                                                     "type": "text",
-                                                                    "text": format!("command promoted to background; call run_command(continue_run_id='{bg_id}')")
+                                                                    "text": if is_direct_bg_start {
+                                                                        format!("background command started (run_id='{bg_id}'); poll with run_command(continue_run_id='{bg_id}') or stop with mmmux_exec_kill(run_id='{bg_id}')")
+                                                                    } else {
+                                                                        format!("command promoted to background; call run_command(continue_run_id='{bg_id}')")
+                                                                    }
                                                                 }],
                                                                 "structuredContent": {
                                                                     "status": "running_in_background",
+                                                                    "run_id": bg_id,
+                                                                    "session_id": bg_id,
                                                                     "continue_run_id": bg_id
                                                                 }
                                                             }

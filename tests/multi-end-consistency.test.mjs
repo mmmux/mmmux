@@ -55,5 +55,18 @@ test(
       assert.ok(sh.includes("device_rank = 1"), `${locale}/self-hosting.md missing DIY single-device truth`);
       assert.ok(sh.includes("https://app.mmmux.com/mcp"), `${locale}/self-hosting.md missing managed endpoint`);
     }
+
+    for (const rel of [
+      "README.md",
+      "README.zh-CN.md",
+      "site/index.html",
+      "site/zh-CN/index.html",
+      "docs/i18n/en/architecture.md",
+      "docs/i18n/zh-CN/architecture.md",
+      "docs/i18n/en/clients.md",
+      "docs/i18n/zh-CN/clients.md",
+    ]) {
+      assert.equal(read(rel).includes("?profile=pro"), false, `${rel} must not contain ?profile=pro`);
+    }
   },
 );

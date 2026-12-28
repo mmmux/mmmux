@@ -26,7 +26,7 @@ Platform service identifiers use `dev.mmmux.mmmuxd` (macOS LaunchAgent & Keychai
 ## 3. Adaptive Tool Profiles
 
 - **Consumer 8-Tool Profile**: `list_computers`, `browse_files`, `read_files`, `task_events`, `task_wait`, `write_file`, `run_command` (`12s` foreground wait before async handoff), `dispatch_agent` (bridges native `hc`; returns `backend_unavailable` when no local execution backend is installed).
-- **Pro 20-Tool Profile (`?profile=pro`)**: Full deterministic filesystem, Git, execution, task-event (`task_events`, `task_wait`), and terminal primitives (`mmmux_*` / `herdr_*` aliases) for coding clients.
+- **Full 20-Tool Catalog (default `/mcp`)**: Full deterministic filesystem, Git, execution, task-event (`task_events`, `task_wait`), and terminal primitives (`mmmux_*` / `herdr_*` aliases) for coding clients; capabilities unlock automatically in-session from your plan or PAT scope.
 
 ## 4. Middleware Orchestration Layer & Backend Matrix
 
