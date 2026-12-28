@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -156,6 +156,29 @@ async fn hc_ls_bounded(hc: HcCliAdapter) -> Option<HcLsSnapshot> {
         .flatten()
 }
 
+fn sha256_hex64(input: &str) -> String {
+    let digest = sha256_digest(input.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn process_boot_id() -> &'static str {
+    static BOOT_ID: OnceLock<String> = OnceLock::new();
+    BOOT_ID.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        let _ = getrandom::fill(&mut bytes);
+        let mut hex = String::with_capacity(21);
+        hex.push_str("boot_");
+        for b in bytes {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        hex
+    })
+}
+
 fn stable_workspace_id(cwd: &str) -> String {
     if cwd.is_empty() {
         return "ws_default".to_owned();
@@ -238,7 +261,9 @@ async fn build_push_state(ctx: &NativeHostContext) -> Value {
             let agent_name = t.agent.clone().unwrap_or_else(|| "shell".to_owned());
             let pane_obj = json!({
                 "id": t.address,
+                "pane": t.address,
                 "pane_id": t.address,
+                "workspace": ws_id,
                 "workspace_id": ws_id,
                 "name": agent_name,
                 "agent": agent_name,
@@ -280,6 +305,8 @@ async fn build_push_state(ctx: &NativeHostContext) -> Value {
         "ok": true,
         "version": BRAND_VERSION,
         "runtime_version": BRAND_VERSION,
+        "boot_id": process_boot_id(),
+        "endpoint_registered": true,
         "daemon_online": daemon_online,
         "entitlement": {
             "tier": ent_val.get("tier").and_then(Value::as_str).unwrap_or("free_starter"),
@@ -294,16 +321,62 @@ async fn build_push_state(ctx: &NativeHostContext) -> Value {
 }
 
 fn local_hostname() -> String {
-    std::env::var("HOSTNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "local-workstation".to_owned())
+    if let Ok(raw) = std::env::var("HOSTNAME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.strip_suffix(".local").unwrap_or(trimmed).to_owned();
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hostname").arg("-s").output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !s.is_empty() {
+            return s.strip_suffix(".local").unwrap_or(&s).to_owned();
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hostname").output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !s.is_empty() {
+            return s.strip_suffix(".local").unwrap_or(&s).to_owned();
+        }
+    }
+    "local-workstation".to_owned()
+}
+
+fn fleet_device_entry(
+    device_id: &str,
+    name: &str,
+    this_device: bool,
+    online: bool,
+    transport: &str,
+    version: &str,
+    last_seen_ms: u64,
+) -> Value {
+    json!({
+        "device_id": device_id,
+        "name": name,
+        "this_device": this_device,
+        "authorization": "active",
+        "connection": if online { "online" } else { "offline" },
+        "health": if online { "ok" } else { "offline" },
+        "runtime_version": version,
+        "last_seen_ago_ms": 0,
+        "online": online,
+        "status": if online { "online" } else { "offline" },
+        "transport": transport,
+        "version": version,
+        "last_seen_ms": last_seen_ms,
+    })
 }
 
 async fn build_extension_fleet(ctx: &NativeHostContext) -> Value {
-    let (daemon_res, computers_res) = tokio::join!(
+    let (daemon_res, computers_res, hc_snap) = tokio::join!(
         ipc_call(&ctx.socket_path, "daemon.status", json!({})),
         ipc_call(&ctx.socket_path, "computers.list", json!({})),
+        hc_ls_bounded(ctx.hc_adapter()),
     );
     let local_id_file = ctx.config_dir.join("local-device-id");
     let local_id_from_file = fs::read_to_string(&local_id_file)
@@ -320,41 +393,79 @@ async fn build_extension_fleet(ctx: &NativeHostContext) -> Value {
     let local_name = local_hostname();
     let ts_ms = now_ms();
 
-    let mut devices = vec![json!({
-        "device_id": local_device_id,
-        "name": local_name,
-        "this_device": true,
-        "online": daemon_res.is_ok(),
-        "status": if daemon_res.is_ok() { "online" } else { "offline" },
-        "transport": "Local IPC",
-        "version": BRAND_VERSION,
-        "last_seen_ms": ts_ms,
-    })];
+    let mut seen_ids = HashSet::new();
+    seen_ids.insert(local_device_id.clone());
+    let mut seen_names = HashSet::new();
+    seen_names.insert(local_name.to_ascii_lowercase());
+
+    let mut devices = vec![fleet_device_entry(
+        &local_device_id,
+        &local_name,
+        true,
+        daemon_res.is_ok(),
+        "Local IPC",
+        BRAND_VERSION,
+        ts_ms,
+    )];
 
     if let Ok(comp_val) = computers_res
         && let Some(list) = comp_val.get("computers").and_then(Value::as_array)
     {
         for item in list {
             let did = item.get("device_id").and_then(Value::as_str).unwrap_or("");
-            if did.is_empty() || did == local_device_id {
+            if did.is_empty() || !seen_ids.insert(did.to_owned()) {
                 continue;
             }
+            let name = item.get("name").and_then(Value::as_str).unwrap_or(did);
+            seen_names.insert(name.to_ascii_lowercase());
             let online = item.get("online").and_then(Value::as_bool).unwrap_or(false);
-            devices.push(json!({
-                "device_id": did,
-                "name": item.get("name").and_then(Value::as_str).unwrap_or(did),
-                "this_device": false,
-                "online": online,
-                "status": if online { "online" } else { "offline" },
-                "transport": item.get("transport").and_then(Value::as_str).unwrap_or("LAN / SSH"),
-                "version": item.get("version").and_then(Value::as_str).unwrap_or(BRAND_VERSION),
-                "last_seen_ms": item.get("last_seen_ms").and_then(Value::as_u64).unwrap_or(ts_ms),
-            }));
+            devices.push(fleet_device_entry(
+                did,
+                name,
+                false,
+                online,
+                item.get("transport")
+                    .and_then(Value::as_str)
+                    .unwrap_or("LAN / SSH"),
+                item.get("version")
+                    .and_then(Value::as_str)
+                    .unwrap_or(BRAND_VERSION),
+                item.get("last_seen_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(ts_ms),
+            ));
+        }
+    }
+
+    if let Some(snap) = hc_snap {
+        for machine in snap.machines {
+            let mname = machine.name.trim();
+            if mname.is_empty()
+                || !seen_ids.insert(mname.to_owned())
+                || !seen_names.insert(mname.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let online = machine.state.eq_ignore_ascii_case("connected");
+            devices.push(fleet_device_entry(
+                mname,
+                mname,
+                false,
+                online,
+                "LAN / SSH",
+                BRAND_VERSION,
+                ts_ms,
+            ));
         }
     }
 
     json!({
         "ok": true,
+        "observed_at_ms": ts_ms,
+        "local": {
+            "device_id": local_device_id,
+            "link_generation_stale": false,
+        },
         "devices": devices,
     })
 }
@@ -661,6 +772,91 @@ fn http_json_response(status: u16, payload: &Value, req: &Value) -> Value {
     )
 }
 
+async fn handle_browser_registry(ctx: &NativeHostContext, body: Value) -> (u16, Value) {
+    let operation = body
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    match operation {
+        "endpoint.register" | "endpoint.consent" => {
+            let profile_seed = body
+                .get("profile_seed")
+                .or_else(|| body.get("endpoint_seed"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(ctx.caller_origin.as_deref())
+                .unwrap_or("default_profile");
+            let endpoint_ref = format!("be_{}", sha256_hex64(profile_seed));
+            let local_id_file = ctx.config_dir.join("local-device-id");
+            let local_device_id = fs::read_to_string(&local_id_file)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "dev_local".to_owned());
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "endpoint": {
+                        "endpoint_ref": endpoint_ref,
+                        "device_id": local_device_id,
+                        "browser_family": "chromium",
+                        "extension_version": BRAND_VERSION,
+                        "consent_revision": 1,
+                        "consent": {
+                            "webchat_control": true,
+                            "tool_bridge": false,
+                            "tool_bridge_workstation_mutation": false,
+                            "revision": 1,
+                        }
+                    }
+                }),
+            )
+        }
+        "resource.observe" => {
+            let kind = body
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("account")
+                .trim();
+            let provider = body
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let native_identity = body
+                .get("native_identity")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let obs_gen = body
+                .get("observation_generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let resource_ref = format!(
+                "br_{}",
+                sha256_hex64(&format!("{provider}:{kind}:{native_identity}"))
+            );
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "resource": {
+                        "resource_ref": resource_ref,
+                        "kind": kind,
+                        "provider": provider,
+                        "native_identity": native_identity,
+                    },
+                    "observation_generation": obs_gen,
+                }),
+            )
+        }
+        _ => (200, json!({ "ok": true })),
+    }
+}
+
 async fn handle_http_request(ctx: &NativeHostContext, req: &Value) -> Value {
     let method = req
         .get("method")
@@ -673,6 +869,9 @@ async fn handle_http_request(ctx: &NativeHostContext, req: &Value) -> Value {
     let (status, payload) = match (method.as_str(), path) {
         ("GET", "/push/state") | ("GET", "/health") => (200, build_push_state(ctx).await),
         ("GET", "/extension/fleet") => (200, build_extension_fleet(ctx).await),
+        ("POST", "/extension/browser/registry") => {
+            handle_browser_registry(ctx, parse_request_body_json(req)).await
+        }
         ("POST", "/extension/control/action") => {
             handle_control_action(ctx, parse_request_body_json(req)).await
         }
@@ -709,6 +908,105 @@ fn encode_sse_chunk(stream_id: &str, sse_text: &str) -> Value {
         "stream_id": stream_id,
         "chunk_b64": BASE64_STANDARD.encode(sse_text.as_bytes()),
     })
+}
+
+pub async fn poll_and_emit_sse_transitions(
+    ctx: &NativeHostContext,
+    stream_id: &str,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    prev_panes: &mut HashMap<String, (String, String, String)>,
+    prev_workspaces: &mut HashSet<String>,
+    seq_counter: &mut u64,
+) -> bool {
+    let Some(snap) = hc_ls_bounded(ctx.hc_adapter()).await else {
+        return true;
+    };
+    let ts_ms = now_ms();
+    let mut next_panes: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut next_workspaces: HashSet<String> = HashSet::new();
+
+    for t in &snap.terminals {
+        let cwd = t.cwd.clone().unwrap_or_default();
+        let ws = stable_workspace_id(&cwd);
+        next_workspaces.insert(ws.clone());
+        let agent = t.agent.clone().unwrap_or_else(|| "shell".to_owned());
+        let status = normalize_hc_status(t.status.as_deref()).to_owned();
+        next_panes.insert(t.address.clone(), (ws, agent, status));
+    }
+
+    for ws in &next_workspaces {
+        if !prev_workspaces.contains(ws) {
+            let sse = format!(
+                "event: workspace_upsert\ndata: {}\n\n",
+                json!({ "workspace": ws })
+            );
+            if out_tx.send(encode_sse_chunk(stream_id, &sse)).is_err() {
+                return false;
+            }
+        }
+    }
+
+    for (pane, (ws, agent, status)) in &next_panes {
+        let prev_status = prev_panes.get(pane).map(|(_, _, s)| s.as_str());
+        if status == "working" && prev_status != Some("working") {
+            let sse = format!(
+                "event: agent_working\ndata: {}\n\n",
+                json!({
+                    "workspace": ws,
+                    "pane": pane,
+                    "agent": agent,
+                    "status": "working",
+                    "at": ts_ms,
+                })
+            );
+            if out_tx.send(encode_sse_chunk(stream_id, &sse)).is_err() {
+                return false;
+            }
+        } else if prev_status == Some("working")
+            && matches!(status.as_str(), "done" | "blocked" | "idle")
+        {
+            let hc = ctx.hc_adapter();
+            let pane_clone = pane.clone();
+            let tail = tokio::task::spawn_blocking(move || hc.read_tail(&pane_clone, 25))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let out_sse = format!(
+                "event: agent_output\ndata: {}\n\n",
+                json!({
+                    "workspace": ws,
+                    "pane": pane,
+                    "output": tail,
+                })
+            );
+            if out_tx.send(encode_sse_chunk(stream_id, &out_sse)).is_err() {
+                return false;
+            }
+            *seq_counter += 1;
+            let settled_sse = format!(
+                "event: agent_settled\ndata: {}\n\n",
+                json!({
+                    "workspace": ws,
+                    "pane": pane,
+                    "agent": agent,
+                    "status": status,
+                    "seq": *seq_counter,
+                    "at": ts_ms,
+                })
+            );
+            if out_tx
+                .send(encode_sse_chunk(stream_id, &settled_sse))
+                .is_err()
+            {
+                return false;
+            }
+        }
+    }
+
+    *prev_panes = next_panes;
+    *prev_workspaces = next_workspaces;
+    true
 }
 
 /// Process a single decoded Native Messaging frame, sending zero or more outbound
@@ -790,6 +1088,31 @@ pub async fn dispatch_native_message(
             let hello_sse = format!("event: hello\ndata: {}\n\n", initial_state);
             let _ = out_tx.send(encode_sse_chunk(&stream_id, &hello_sse));
 
+            let mut prev_panes: HashMap<String, (String, String, String)> = HashMap::new();
+            if let Some(arr) = initial_state.get("agents").and_then(Value::as_array) {
+                for a in arr {
+                    if let (Some(pane), Some(ws), Some(agent), Some(status)) = (
+                        a.get("pane").and_then(Value::as_str),
+                        a.get("workspace").and_then(Value::as_str),
+                        a.get("agent").and_then(Value::as_str),
+                        a.get("status").and_then(Value::as_str),
+                    ) {
+                        prev_panes.insert(
+                            pane.to_owned(),
+                            (ws.to_owned(), agent.to_owned(), status.to_owned()),
+                        );
+                    }
+                }
+            }
+            let mut prev_workspaces: HashSet<String> = HashSet::new();
+            if let Some(arr) = initial_state.get("workspaces").and_then(Value::as_array) {
+                for w in arr {
+                    if let Some(id) = w.get("id").and_then(Value::as_str) {
+                        prev_workspaces.insert(id.to_owned());
+                    }
+                }
+            }
+
             let ctx_bg = Arc::clone(ctx);
             let tx_bg = out_tx.clone();
             let sid_bg = stream_id.clone();
@@ -798,7 +1121,7 @@ pub async fn dispatch_native_message(
                 hb.tick().await;
                 let mut poll = tokio::time::interval(SSE_POLL_INTERVAL);
                 poll.tick().await;
-                let mut last_seq: u64 = 0;
+                let mut seq_counter: u64 = 0;
 
                 loop {
                     tokio::select! {
@@ -808,23 +1131,15 @@ pub async fn dispatch_native_message(
                             }
                         }
                         _ = poll.tick() => {
-                            if let Ok(val) = ipc_call(
-                                &ctx_bg.socket_path,
-                                "events.list",
-                                json!({ "after_seq": last_seq, "limit": 50 }),
-                            ).await
-                                && let Some(events) = val.get("events").and_then(Value::as_array)
-                                && !events.is_empty()
-                            {
-                                for ev in events {
-                                    if let Some(seq) = ev.get("local_seq").and_then(Value::as_u64) {
-                                        last_seq = last_seq.max(seq);
-                                    }
-                                    let frame = format!("event: update\ndata: {}\n\n", ev);
-                                    if tx_bg.send(encode_sse_chunk(&sid_bg, &frame)).is_err() {
-                                        return;
-                                    }
-                                }
+                            if !poll_and_emit_sse_transitions(
+                                &ctx_bg,
+                                &sid_bg,
+                                &tx_bg,
+                                &mut prev_panes,
+                                &mut prev_workspaces,
+                                &mut seq_counter,
+                            ).await {
+                                break;
                             }
                         }
                     }
