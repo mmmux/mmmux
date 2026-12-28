@@ -202,7 +202,8 @@ pub struct DaemonIpcState {
     pub acked_wake_event_ids: RwLock<BTreeSet<String>>,
     pub task_events: RwLock<VecDeque<TaskStatusEvent>>,
     pub acked_task_event_ids: RwLock<BTreeSet<String>>,
-    pub local_audit_queue: std::sync::Mutex<VecDeque<mmmux_proto::orchestration::LocalAuditEventV2>>,
+    pub local_audit_queue:
+        std::sync::Mutex<VecDeque<mmmux_proto::orchestration::LocalAuditEventV2>>,
     pub event_ledger: std::sync::Mutex<Option<SqliteEventLedger>>,
     pub event_ledger_path: std::sync::Mutex<Option<std::path::PathBuf>>,
     pub task_event_notify: tokio::sync::Notify,
