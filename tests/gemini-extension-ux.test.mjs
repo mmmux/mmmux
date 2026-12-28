@@ -331,14 +331,6 @@ test("user toggles conversation-scoped Auto continuation on bound Gemini chats s
   );
 
   const convKey = "https://gemini.google.com/app/1234567890abcdef";
-  assert.equal(bgCtx.conversationAutomationSiteForConversation(convKey), null);
-  const disabledAuth = await bgCtx.authorizeConversationAutomation(
-    { convKey, site: "gemini" },
-    { tab: { url: "https://gemini.google.com/u/1/app/1234567890abcdef" } },
-  );
-  assert.deepEqual({ ...disabledAuth }, { ok: false, error: "experimental-site-disabled" });
-
-  geminiEnabled = true;
   assert.equal(bgCtx.conversationAutomationSiteForConversation(convKey), "gemini");
   const okAuth = await bgCtx.authorizeConversationAutomation(
     { convKey, site: "gemini" },

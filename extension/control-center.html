@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>mmmux — Control Center</title>
   <link rel="stylesheet" href="control-center.css">
 </head>
@@ -10,12 +11,24 @@
   <main class="control-center">
     <header class="topbar">
       <div class="topbar-row">
+        <svg class="brand-logo" viewBox="4 0 92 32" width="32" height="12" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="mmCcLogoGrad" x1="10" y1="16" x2="90" y2="16" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="var(--logo-1)" />
+              <stop offset="33.3%" stop-color="var(--logo-2)" />
+              <stop offset="66.7%" stop-color="var(--logo-3)" />
+              <stop offset="100%" stop-color="var(--logo-4)" />
+            </linearGradient>
+          </defs>
+          <path d="M10 27V15a10 10 0 0 1 20 0v12M30 15a10 10 0 0 1 20 0v12M50 15a10 10 0 0 1 20 0v12M70 15a10 10 0 0 1 20 0v12" stroke="url(#mmCcLogoGrad)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
         <strong id="pageTitle" class="brand" data-i18n="cc_brand">mmmux</strong>
         <span id="runtimeDot" class="dot offline runtime-dot" role="status" tabindex="0" aria-label="Runtime connecting…"></span>
         <span id="runtimeText" class="sr-only" data-i18n="cc_runtime_connecting">Runtime connecting…</span>
         <span id="runtimeStats" class="stats runtime-stats" hidden></span>
         <span class="topbar-spacer"></span>
         <div class="toolbar">
+          <button id="themeToggleButton" type="button" class="ghost compact-action icon-action theme-toggle" aria-label="Theme: System" title="Theme: System">◐</button>
           <button id="refreshButton" type="button" class="ghost compact-action icon-action" data-i18n-aria="cc_refresh" data-i18n-title="cc_refresh">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6v5h-5M19 11a7 7 0 1 0 1 4"/></svg>
           </button>
@@ -45,20 +58,22 @@
       </div>
     </section>
 
-    <section id="hubWakePanel" class="device-panel" aria-live="polite">
+    <section id="hubWakePanel" class="device-panel wake-router-panel" aria-live="polite">
       <div class="device-panel-heading">
-        <strong>Hub SSE Wake Router</strong>
-        <span id="hubWakeBadge" class="device-summary"></span>
+        <strong data-i18n="cc_wake_panel_title">Wake Router &amp; Tab Binding</strong>
+        <span id="hubWakeBadge" class="status-pill wake-status-pill"></span>
       </div>
-      <div id="hubWakeStatusText" class="device-empty">Checking Hub SSE…</div>
-      <div class="read-actions">
-        <select id="hubWakeModeSelect" aria-label="Wake delivery mode">
-          <option value="semi_auto_draft">SemiAutoDraft</option>
-          <option value="auto_send_when_idle">AutoSendWhenIdle</option>
-          <option value="notify_only">NotifyOnly</option>
+      <div id="hubWakeStatusText" class="device-empty" data-i18n="cc_wake_checking">Checking Wake Router…</div>
+      <div class="wake-controls">
+        <select id="hubWakeModeSelect" class="wake-mode-select" data-i18n-aria="cc_wake_mode_aria" aria-label="Wake delivery mode">
+          <option value="semi_auto_draft" data-i18n="wake_mode_semi_auto_draft">Draft in input (Safe)</option>
+          <option value="auto_send_when_idle" data-i18n="wake_mode_auto_send_when_idle">Auto-send when idle</option>
+          <option value="notify_only" data-i18n="wake_mode_notify_only">Notify only</option>
         </select>
-        <button id="bindCurrentTabWakeButton" type="button" class="primary">Bind current tab</button>
-        <button id="unbindWakeButton" type="button" class="ghost">Unbind</button>
+        <div class="wake-actions">
+          <button id="bindCurrentTabWakeButton" type="button" class="primary" data-i18n="cc_wake_bind_tab">Bind current tab</button>
+          <button id="unbindWakeButton" type="button" class="ghost" data-i18n="cc_wake_unbind">Unbind</button>
+        </div>
       </div>
     </section>
 
@@ -85,6 +100,19 @@
       <span id="pageContextHelp" class="context-error" hidden></span>
       <span class="page-context-spacer"></span>
       <button id="syncProjectInstructionsButton" type="button" class="ghost compact-action" hidden></button>
+    </section>
+
+    <section id="nativeHostSetupCard" class="native-host-card" role="alert" aria-live="polite" hidden>
+      <div class="native-host-heading">
+        <span class="dot blocked" aria-hidden="true"></span>
+        <strong id="nativeHostSetupTitle" data-i18n="cc_native_host_setup_title">Local bridge not installed</strong>
+      </div>
+      <p id="nativeHostSetupHint" class="native-host-hint" data-i18n="cc_native_host_setup_hint">Run this command in your terminal to connect Control Center to local mmmuxd, then retry.</p>
+      <code id="nativeHostCommand" class="native-host-command">mm native-host install</code>
+      <div class="native-host-actions">
+        <button id="copyNativeHostCmdButton" type="button" class="primary" data-i18n="cc_native_host_copy_cmd">Copy: mm native-host install</button>
+        <button id="retryNativeHostButton" type="button" class="ghost" data-i18n="cc_native_host_retry">Retry connection</button>
+      </div>
     </section>
 
     <section class="workspace-panel" aria-label="mmmux workspaces" data-i18n-aria="cc_workspace_aria">

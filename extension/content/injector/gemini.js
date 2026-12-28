@@ -6,7 +6,7 @@ const GEMINI_ADAPTER_CAPABILITIES = Object.freeze({
   stopGeneration: true,
 });
 const GEMINI_ADAPTER_POLICY = Object.freeze({
-  experimentalStorageFlag: "experimentalGeminiEnabled",
+  experimentalStorageFlag: null,
   operationalHud: true,
   submitAckTimeoutMs: 4000,
   jsonBridge: false,

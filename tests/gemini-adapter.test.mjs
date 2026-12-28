@@ -957,7 +957,8 @@ test("user keeps Gemini browser actuation capabilities | Given the Gemini adapte
   const h = harness();
   assert.equal(h.adapter.capabilities.browserActuation, true);
   assert.equal(h.adapter.capabilities.stopGeneration, true);
-  assert.equal(h.adapter.policy.experimentalStorageFlag, "experimentalGeminiEnabled");
+  assert.equal(h.adapter.policy.experimentalStorageFlag, null);
+  assert.equal(h.adapter.policy.operationalHud, true);
   assert.equal(h.adapter.policy.boundedSingleShotSubmit, true);
   assert.equal(h.adapter.policy.boundedSubmitPrimitive, "click");
   assert.equal(h.adapter.policy.exactTurnReference, true);
@@ -2128,14 +2129,12 @@ test("user enforces frame, origin, toggle, and strict ASCII validation on h2w_re
     documentLifecycle: "active",
   };
 
-  for (const [label, mutSender, toggle] of [
-    ["non-gemini origin", { ...goodSender, url: "https://chatgpt.com/c/1", tab: { id: 11, url: "https://chatgpt.com/c/1" } }, true],
-    ["subframe", { ...goodSender, frameId: 1 }, true],
-    ["missing documentId", { ...goodSender, documentId: "" }, true],
-    ["prerender lifecycle", { ...goodSender, documentLifecycle: "prerender" }, true],
-    ["experimentalGeminiEnabled=false", goodSender, false],
+  for (const [label, mutSender] of [
+    ["non-gemini origin", { ...goodSender, url: "https://chatgpt.com/c/1", tab: { id: 11, url: "https://chatgpt.com/c/1" } }],
+    ["subframe", { ...goodSender, frameId: 1 }],
+    ["missing documentId", { ...goodSender, documentId: "" }],
+    ["prerender lifecycle", { ...goodSender, documentLifecycle: "prerender" }],
   ]) {
-    enabled = toggle;
     const res = await ctx.invokeWizHandler({ type: "h2w_read_gemini_wiz_data" }, mutSender);
     assert.deepEqual(
       { ok: res.ok, error: res.error },
@@ -2145,7 +2144,6 @@ test("user enforces frame, origin, toggle, and strict ASCII validation on h2w_re
   }
   assert.equal(execCalls.length, 0);
 
-  enabled = true;
   const okRes = await ctx.invokeWizHandler({ type: "h2w_read_gemini_wiz_data" }, goodSender);
   assert.equal(okRes.ok, true);
   assert.equal(okRes.data.oPEP7c, "alice.bob@example.com");

@@ -23,6 +23,7 @@ import {
   controlCenterStats,
   createRenderCoalescer,
   runtimePresentation,
+  sortWorkspaces,
   workspaceAggregateStatus,
   workspaceRowsForPage,
 } from "../extension/control-center-model.js";
@@ -491,4 +492,14 @@ test("50-pane state and incremental burst stay small and fast", () => {
   assert.equal(view.panes.length, 50);
   assert.equal(controlCenterStats(view).panes, 50);
   assert.ok(elapsed < 500, `model work took ${elapsed.toFixed(1)}ms`);
+});
+
+test("user sees blocked workspaces pinned above working and idle workspaces | Given done, working, and blocked workspaces | When sortWorkspaces runs | Then blocked Needs input workspaces appear first, working second, and remaining alphabetical", () => {
+  const sorted = sortWorkspaces([
+    { workspace_id: "w3", label: "Zeta", panes: [{ status: "done" }] },
+    { workspace_id: "w2", label: "Beta", panes: [{ status: "working" }] },
+    { workspace_id: "w1", label: "Omega", panes: [{ status: "blocked" }] },
+    { workspace_id: "w4", label: "Alpha", panes: [{ status: "done" }] },
+  ]);
+  assert.deepEqual(sorted.map((w) => w.workspace_id), ["w1", "w2", "w4", "w3"]);
 });

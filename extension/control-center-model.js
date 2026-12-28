@@ -40,10 +40,15 @@ export function formatActivity(at, nowMs = Date.now()) {
 }
 
 export function sortWorkspaces(workspaces = []) {
+  const rank = (workspace) => {
+    const panes = Array.isArray(workspace?.panes) ? workspace.panes : [];
+    if (panes.some((pane) => pane.status === "blocked")) return 0;
+    if (panes.some((pane) => pane.status === "working")) return 1;
+    return 2;
+  };
   return [...workspaces].sort((left, right) => {
-    const leftWorking = left.panes?.some((pane) => pane.status === "working") ? 0 : 1;
-    const rightWorking = right.panes?.some((pane) => pane.status === "working") ? 0 : 1;
-    if (leftWorking !== rightWorking) return leftWorking - rightWorking;
+    const diff = rank(left) - rank(right);
+    if (diff !== 0) return diff;
     return String(left.label || left.workspace_id).localeCompare(String(right.label || right.workspace_id));
   });
 }
