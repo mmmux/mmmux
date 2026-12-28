@@ -7435,10 +7435,7 @@ where
     v2_runtime.update_ticket(initial_ticket.clone());
     let paired = cfg.paired;
     if paired {
-        log_daemon_line(
-            None,
-            &format!("relay connected for {}", cfg.device_id),
-        );
+        log_daemon_line(None, &format!("relay connected for {}", cfg.device_id));
     }
 
     // 3. Dedicated bounded outbound writer task + session epoch + independent P2P heartbeat task
