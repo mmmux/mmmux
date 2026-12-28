@@ -7,7 +7,7 @@ const GEMINI_ADAPTER_CAPABILITIES = Object.freeze({
 });
 const GEMINI_ADAPTER_POLICY = Object.freeze({
   experimentalStorageFlag: "experimentalGeminiEnabled",
-  operationalHud: false,
+  operationalHud: true,
   submitAckTimeoutMs: 4000,
   jsonBridge: false,
   boundedSingleShotSubmit: true,
@@ -301,6 +301,234 @@ class GeminiAdapter extends BaseAdapter {
       }
     }
     return null;
+  }
+
+  _extractVerifiedChipKeyword(el) {
+    if (!el || el.nodeType !== 1) return null;
+    const getAttr = (name) => (typeof el.getAttribute === "function" ? el.getAttribute(name) : null);
+    if (String(getAttr("contenteditable") || "").trim().toLowerCase() === "true") return null;
+    const attrKeys = [
+      "data-keyword",
+      "app-mention-name",
+      "data-mention",
+      "data-app-id",
+      "data-extension-id",
+      "data-tool-id",
+      "data-connector-id",
+    ];
+    for (const attr of attrKeys) {
+      const raw = String(getAttr(attr) || "").trim().replace(/^@+/, "").toLowerCase();
+      if (/^[a-z0-9_-]{1,64}$/.test(raw)) return raw;
+    }
+    const tag = String(el.tagName || "").toUpperCase();
+    const cls = String(getAttr("class") || el.className || "");
+    const isStructuredChip = (
+      (typeof el.matches === "function" && (() => {
+        try { return el.matches(".ql-mention, mat-chip, mat-chip-row"); } catch (_) { return false; }
+      })())
+      || tag === "MAT-CHIP"
+      || tag === "MAT-CHIP-ROW"
+      || /\bql-mention\b/i.test(cls)
+      || (String(getAttr("contenteditable") || "").trim().toLowerCase() === "false"
+        && (Boolean(getAttr("data-mention-id"))
+          || String(getAttr("role") || "").trim().toLowerCase() === "button"
+          || /(?:mention|chip)/i.test(cls)))
+    );
+    if (!isStructuredChip) return null;
+    const rawLabel = String(el.textContent || "").replace(/[\u200b-\u200d\u2060\uFEFF]/g, "").trim().replace(/^@+/, "").toLowerCase();
+    return /^[a-z0-9_-]{1,64}$/.test(rawLabel) ? rawLabel : null;
+  }
+
+  getVerifiedAppChipNodes(root = this.getInputEl()) {
+    if (!root || typeof root.querySelectorAll !== "function") return [];
+    const selector = [
+      "[data-inline-selection-pill][data-keyword]",
+      'span[data-appearance="inline-mention"][app-mention-name]',
+      "[data-mention]",
+      "[data-app-id]",
+      "[data-extension-id]",
+      "[data-tool-id]",
+      "[data-connector-id]",
+      ".ql-mention",
+      "mat-chip",
+      "mat-chip-row",
+      '[contenteditable="false"]',
+    ].join(", ");
+    const seen = new Set();
+    const out = [];
+    for (const el of root.querySelectorAll(selector)) {
+      if (!el || seen.has(el)) continue;
+      if (!this._extractVerifiedChipKeyword(el)) continue;
+      let nested = false;
+      for (const prev of out) {
+        if (typeof prev.contains === "function" && prev.contains(el)) {
+          nested = true;
+          break;
+        }
+      }
+      if (nested) continue;
+      seen.add(el);
+      out.push(el);
+    }
+    return out;
+  }
+
+  getSelectedComposerApps() {
+    const input = this.getInputEl();
+    if (!input) return [];
+    const out = [];
+    const seen = new Set();
+    for (const chip of this.getVerifiedAppChipNodes(input)) {
+      const kw = this._extractVerifiedChipKeyword(chip);
+      if (kw && !seen.has(kw)) {
+        seen.add(kw);
+        out.push(kw);
+      }
+    }
+    return out;
+  }
+
+  getComposerTextWithoutAppPills() {
+    const input = this.getInputEl();
+    if (!input) return "";
+    if (typeof input.cloneNode === "function") {
+      try {
+        const clone = input.cloneNode(true);
+        for (const chip of this.getVerifiedAppChipNodes(clone)) {
+          chip.remove?.();
+        }
+        if (typeof clone.querySelectorAll === "function") {
+          for (const hidden of clone.querySelectorAll(".cdk-visually-hidden")) {
+            hidden.remove?.();
+          }
+        }
+        return String(clone.textContent || "").replace(/[\u200b-\u200d\u2060\uFEFF]/g, "").trim();
+      } catch (_) {}
+    }
+    const chipSet = new Set(this.getVerifiedAppChipNodes(input));
+    const chunks = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        chunks.push(String(node.data ?? node.textContent ?? ""));
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (chipSet.has(node)) return;
+      const cls = String(node.getAttribute?.("class") || node.className || "");
+      if (/\bcdk-visually-hidden\b/.test(cls)) return;
+      for (const child of node.childNodes || []) walk(child);
+    };
+    walk(input);
+    return chunks.join("").replace(/[\u200b-\u200d\u2060\uFEFF]/g, "").trim();
+  }
+
+  composerHasOnlyAppPills(requiredApps = []) {
+    const requested = [...new Set((Array.isArray(requiredApps) ? requiredApps : [])
+      .map((app) => String(app || "").trim().toLowerCase())
+      .filter(Boolean))];
+    if (!requested.length) return false;
+    const selected = this.getSelectedComposerApps();
+    if (!requested.every((app) => selected.includes(app))) return false;
+    return this.getComposerTextWithoutAppPills() === "";
+  }
+
+  getLatestUserAppKeywords(latestUser = null) {
+    const userEl = latestUser || (() => {
+      const queries = document.querySelectorAll(".conversation-container user-query, user-query");
+      return queries.length ? queries[queries.length - 1] : null;
+    })();
+    if (!userEl) return [];
+    const out = new Set();
+    for (const chip of this.getVerifiedAppChipNodes(userEl)) {
+      const kw = this._extractVerifiedChipKeyword(chip);
+      if (kw) out.add(kw);
+    }
+    const text = typeof this.extractUserText === "function"
+      ? String(this.extractUserText(userEl) || "")
+      : String(userEl.textContent || "");
+    const re = /(?:^|\s)@(mmmux|herdr)\b/gi;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      out.add(String(m[1]).toLowerCase());
+    }
+    return [...out];
+  }
+
+  getComposerOwnedPopup(input = this.getInputEl()) {
+    if (!input) return null;
+    const scope = this.getComposerScope();
+    const isPopupVisible = (el) => {
+      if (!el || el.isConnected === false) return false;
+      if (input.contains?.(el)) return false;
+      return this.elementVisible(el);
+    };
+    for (const host of [input, scope]) {
+      if (!host || typeof host.getAttribute !== "function") continue;
+      for (const attr of ["aria-controls", "aria-owns"]) {
+        const rawIds = String(host.getAttribute(attr) || "").trim();
+        if (!rawIds) continue;
+        for (const id of rawIds.split(/\s+/)) {
+          if (!id) continue;
+          const el = document.getElementById(id);
+          if (isPopupVisible(el)) return el;
+        }
+      }
+    }
+    const active = document.activeElement;
+    const inputFocused = active === input || (typeof input.contains === "function" && input.contains(active));
+    if (!inputFocused) return null;
+    if (typeof document.hasFocus === "function" && !document.hasFocus()) return null;
+    if (!/^@[a-z0-9_-]{0,64}$/i.test(this.getComposerTextWithoutAppPills())) return null;
+
+    const optionSelector = '[role="option"], mat-option, [role="menuitem"], button, [role="button"]';
+    const rawContainers = [...document.querySelectorAll('.cdk-overlay-pane, mat-autocomplete-panel, [role="listbox"], [role="menu"]')];
+    const visibleContainers = rawContainers.filter((el) => {
+      if (!isPopupVisible(el)) return false;
+      const opts = [...(el.querySelectorAll?.(optionSelector) || [])];
+      return opts.some((opt) => this.elementVisible(opt));
+    });
+    const topContainers = visibleContainers.filter((el) => !visibleContainers.some((other) => other !== el && other.contains?.(el)));
+    return topContainers.length === 1 ? topContainers[0] : null;
+  }
+
+  getComposerAppCandidates(keyword) {
+    const wanted = String(keyword || "").trim().toLowerCase();
+    const input = this.getInputEl();
+    if (!wanted || !input) return [];
+    const popup = this.getComposerOwnedPopup(input);
+    if (!popup) return [];
+    const optionSelector = '[role="option"], mat-option, [role="menuitem"], button, [role="button"]';
+    const seen = new Set();
+    const matches = [];
+    const isEnabledVisible = (el) => {
+      if (!el || !this.elementVisible(el) || input.contains?.(el)) return false;
+      if (el.disabled === true || el.getAttribute?.("aria-disabled") === "true") return false;
+      return true;
+    };
+    const matchesKeyword = (el) => {
+      const nodes = [el, ...(el.querySelectorAll?.("[data-keyword], [data-value]") || [])];
+      for (const n of nodes) {
+        for (const attr of ["data-keyword", "data-value"]) {
+          const val = String(n?.getAttribute?.(attr) || "").trim().replace(/^@+/, "").toLowerCase();
+          if (val && val === wanted) return true;
+        }
+      }
+      const labelNodes = [el, ...(el.querySelectorAll?.("span, div") || [])];
+      return labelNodes.some((node) => (
+        String(node.textContent || "").replace(/\s+/g, " ").trim().replace(/^@+/, "").toLowerCase() === wanted
+      ));
+    };
+    for (const candidate of popup.querySelectorAll(optionSelector)) {
+      if (seen.has(candidate) || !isEnabledVisible(candidate) || !matchesKeyword(candidate)) continue;
+      seen.add(candidate);
+      matches.push(candidate);
+    }
+    return matches;
+  }
+
+  getComposerAppSuggestionButtons(keyword) {
+    return this.getComposerAppCandidates(keyword);
   }
 
   isSendButton(element) {

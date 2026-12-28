@@ -176,8 +176,8 @@ function registerH2WAdapter(adapter) {
 const H2W_PERMISSION_DIALOG_RE = /(允许|授权|权限|同意|allow|permission|grant|approve)/i;
 const H2W_ALLOW_BUTTON_RE = /^(ok|yes|continue)$/i;
 const H2W_PERSISTENT_ALLOW_BUTTON_RE = /^(始终允许|always allow)$/i;
-const H2W_MMMUX_APP_RE = /\bherdr\b/i;
-const H2W_DENY_BUTTON_RE = /(拒绝|取消|不允许|deny|decline|block|no\b)/i;
+const H2W_MMMUX_APP_RE = /(?:^|[^a-z0-9])(?:herdr|mmmux)(?:$|[^a-z0-9]|_[a-z0-9_]+)/i;
+const H2W_DENY_BUTTON_RE = /(拒绝|取消|不允许|cancel|don['’]t allow|do not allow|deny|decline|block|no\b)/i;
 function isPermissionDialogText(text) {
   return H2W_PERMISSION_DIALOG_RE.test(text || "");
 }
@@ -243,6 +243,8 @@ function hasDenyButton(card) {
 // Recognize classic dialog containers for fallback.
 function isDialogContainer(el) {
   if (!el || el.nodeType !== 1) return false;
+  const tag = String(el.tagName || "").toUpperCase();
+  if (tag === "MAT-DIALOG-CONTAINER" || tag === "DIALOG") return true;
   const role = (typeof el.getAttribute === "function" && el.getAttribute("role")) || "";
   if (role === "dialog" || role === "alertdialog") return true;
   const cls = el.className || "";
@@ -319,37 +321,41 @@ function isClickableAllowButton(btn, labelPredicate = isAllowButtonText) {
 }
 
 // Find a clickable Allow action and its permission card within root.
-function findAllowAction(root) {
+function findAllowAction(root, options = null) {
   const doc = root || document;
   const btns = qsa(doc, BUTTON_SELECTOR);
-  // Pass 0: for Herdr's ChatGPT permission card, prefer the explicit persistent
+  const requireMmmuxCard = options?.requireMmmuxCard === true;
+  // Pass 0: for Herdr/mmmux permission cards, prefer the explicit persistent
   // action when present. Other apps keep the existing one-time Allow behavior.
   for (const b of btns) {
     if (!isClickableAllowButton(b, isPersistentAllowButtonText)) continue;
-    const card = preciseCardForButton(b);
+    const card = preciseCardForButton(b) || dialogCardForButton(b);
     if (card && isHerdrPermissionCard(card)) return { button: b, card };
   }
-  // Pass 1: exact ChatGPT tool-action path.
+  // Pass 1: exact tool-action path.
   for (const b of btns) {
     if (!isClickableAllowButton(b)) continue;
     const card = preciseCardForButton(b);
-    if (card) return { button: b, card };
+    if (card && (!requireMmmuxCard || isHerdrPermissionCard(card))) return { button: b, card };
   }
   // Pass 2: classic dialog fallback.
   for (const b of btns) {
     if (!isClickableAllowButton(b)) continue;
     const card = dialogCardForButton(b);
-    if (card) return { button: b, card };
+    if (card && (!requireMmmuxCard || isHerdrPermissionCard(card))) return { button: b, card };
   }
   return null;
 }
 
 // Factory shared with wake.js; mark a button only after clicking it exactly once.
-function createPermissionClicker() {
+function createPermissionClicker(options = null) {
   const clicked = new WeakSet();
   return {
+    findCandidate(root) {
+      return findAllowAction(root, options);
+    },
     tryClick(root) {
-      const found = findAllowAction(root);
+      const found = findAllowAction(root, options);
       if (!found) return { handled: false };
       const btn = found.button;
       if (clicked.has(btn)) return { handled: false, duplicate: true };
