@@ -59,12 +59,13 @@
     label { display:block; margin:0 0 5px; font-weight:600; font-size:13px; }
     input[type=text], input[type=password], input[type=number], textarea, select {
       width:100%;
-      min-height:40px;
-      padding:9px 11px;
-      border:1px solid #d8d8d8;
+      min-height:34px;
+      padding:7px 10px;
+      border:1px solid var(--line);
       border-radius:6px;
-      font:13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
-      background:#fff;
+      font:13px/1.45 "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      background:var(--surface-soft);
       color:var(--ink);
     }
     select { font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -74,18 +75,18 @@
       box-shadow:0 0 0 2px #fff, 0 0 0 4px var(--accent);
     }
     button {
-      min-height:40px;
+      min-height:34px;
       padding:0 12px;
       border:1px solid var(--line);
-      background:#fff;
+      background:var(--surface);
       border-radius:6px;
       color:var(--ink);
       font-weight:600;
       cursor:pointer;
     }
-    button:hover { background:#f2f2f2; }
-    button.primary { background:var(--ink); border-color:var(--ink); color:#fff; }
-    button.primary:hover { background:#333; }
+    button:hover { border-color:var(--accent); }
+    button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+    button.primary:hover { filter:brightness(1.06); }
     .hint { color:var(--muted); font-size:12px; line-height:1.45; margin-top:4px; }
     .switch-row { display:grid; grid-template-columns:22px 1fr; gap:2px 8px; align-items:start; padding:13px 0; border-top:1px solid var(--line); }
     .switch-row:first-of-type { border-top:0; }

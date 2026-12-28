@@ -59,9 +59,9 @@ button { color: inherit; }
 
 .toolbar { display: flex; gap: 2px; }
 button { border: 1px solid var(--border); background: var(--panel-2); border-radius: 6px; padding: 5px 8px; cursor: pointer; }
-button:hover { border-color: #40556b; }
+button:hover { border-color: var(--accent); }
 button:disabled { opacity: .45; cursor: default; }
-button.primary { border-color: #3d6fa8; background: #17406c; }
+button.primary { border-color: var(--accent); background: var(--accent); color: #ffffff; font-weight: 600; }
 button.ghost { background: transparent; }
 button.compact-action { border-color: transparent; padding: 3px 5px; color: var(--muted); }
 button.compact-action:hover { border-color: var(--border); color: var(--text); }
