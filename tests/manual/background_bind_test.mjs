@@ -1528,46 +1528,17 @@ function dispatchMessage(msg, sender = {}) {
   });
 }
 
-console.log("\n[Gemini optional-origin registration]");
+console.log("\n[Gemini core registration & listener-less recovery]");
 {
-  ok(await waitForTest(() => registeredContentScripts.has("mmmux-experimental-gemini")),
-    "Gemini opt-in registers one dynamic content script after explicit site permission");
-  const script = registeredContentScripts.get("mmmux-experimental-gemini") || {};
-  ok(script.matches?.[0] === "https://gemini.google.com/*"
-      && script.js?.includes("content/injector/gemini.js")
-      && script.js?.includes("content/wake.js")
-      && !script.js?.includes("content/webmcp/json-bridge.js"),
-    "Gemini dynamic script is origin-scoped and does not inherit the JSON bridge",
-    JSON.stringify(script));
+  ok(!registeredContentScripts.has("mmmux-experimental-gemini"),
+    "Gemini is manifest-managed core and no longer registers a dynamic experimental content script");
 
   const disabled = await dispatchMessage({
     type: "h2w_set_config",
     config: { experimentalGeminiEnabled: false },
   });
   ok(disabled?.ok === true && !registeredContentScripts.has("mmmux-experimental-gemini"),
-    "disabling Gemini unregisters its dynamic content script");
-  const blocked = await dispatchMessage({
-    type: "h2w_register",
-    site: "gemini",
-    convKey: "https://gemini.google.com/app/disabled-test",
-    url: "https://gemini.google.com/app/disabled-test",
-  }, { tab: { id: 900, url: "https://gemini.google.com/app/disabled-test" } });
-  ok(blocked?.ok === false && blocked?.error === "experimental-site-disabled",
-    "disabled Gemini registration fails closed before Browser Registry mutation",
-    JSON.stringify(blocked));
-
-  const recoveryTabId = 901;
-  tabs.set(recoveryTabId, { id: recoveryTabId, url: GEMINI_SPARK_URL, status: "complete", listener: null });
-  const reloadsBeforeEnable = reloadCalls.length;
-  const enabled = await dispatchMessage({
-    type: "h2w_set_config",
-    config: { experimentalGeminiEnabled: true },
-  });
-  ok(enabled?.ok === true && registeredContentScripts.has("mmmux-experimental-gemini"),
-    "re-enabling Gemini re-registers the dynamic content script");
-  ok(reloadCalls.slice(reloadsBeforeEnable).some((call) => call.tabId === recoveryTabId),
-    "first Gemini dynamic-script registration reloads an already-open complete Gemini tab once",
-    JSON.stringify(reloadCalls.slice(reloadsBeforeEnable)));
+    "legacy experimentalGeminiEnabled=false is ignored and never registers dynamic Gemini scripts");
 
   const extensionReloadTabId = 903;
   tabs.set(extensionReloadTabId, { id: extensionReloadTabId, url: GEMINI_SPARK_URL, status: "complete", listener: null });
@@ -2277,209 +2248,34 @@ console.log("\n[binding flow]");
   mockStateWorkspaces = [];
 }
 
-// ---- Scenario 6c: JSON-bridge conversations get isolated automation and bound-only MCP access ----
-console.log("\n[json bridge automation]");
+// ---- Scenario 6c: retired z.ai / deepseek JSON-bridge sites fail closed ----
+console.log("\n[retired json bridge sites]");
 {
-  installContentScript(350, ZAI_CONV, ZAI_CONV, "z.ai");
+  const bootstrapCatalog = await dispatchMessage(
+    { type: "h2w_json_bridge_catalog", site: "z.ai", convKey: ZAI_CONV },
+    { tab: { id: 350, url: ZAI_CONV } },
+  );
+  ok(bootstrapCatalog?.ok === false && bootstrapCatalog?.error === "experimental-site-disabled",
+    "retired z.ai JSON bridge fails closed on catalog", JSON.stringify(bootstrapCatalog));
 
-  let resolveBootstrapCatalog;
-  const bootstrapCatalogP = new Promise((r) => { resolveBootstrapCatalog = r; });
-  onMsg({ type: "h2w_json_bridge_catalog", site: "z.ai", convKey: ZAI_CONV }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveBootstrapCatalog(r));
-  const bootstrapCatalog = await bootstrapCatalogP;
-  ok(bootstrapCatalog?.ok === true && bootstrapCatalog.tools?.[0]?.name === "mmmux_inspect",
-    "unbound z.ai conversation can bootstrap the manual Herdr JSON bridge", JSON.stringify(bootstrapCatalog));
+  const retiredAuto = await dispatchMessage(
+    { type: "h2w_set_project_automation", project_id: null, site: "z.ai", convKey: ZAI_CONV, enabled: true },
+    { tab: { id: 350, url: ZAI_CONV } },
+  );
+  ok(retiredAuto?.ok === false && retiredAuto?.error === "conversation-automation-site-mismatch",
+    "retired z.ai refuses conversation automation", JSON.stringify(retiredAuto));
 
-  let resolveUnboundAuto;
-  const unboundAutoP = new Promise((r) => { resolveUnboundAuto = r; });
-  onMsg({
-    type: "h2w_set_project_automation",
-    project_id: null,
-    site: "z.ai",
-    convKey: ZAI_CONV,
-    enabled: true,
-  }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveUnboundAuto(r));
-  const unboundAuto = await unboundAutoP;
-  ok(unboundAuto?.ok === true
-      && unboundAuto?.conversation_automation_enabled === true
-      && storage.herdrConversationAutomation?.[ZAI_CONV] === true,
-    "unbound z.ai conversation can save its automation preference", JSON.stringify(unboundAuto));
-
-  let resolveUnboundAutoOff;
-  const unboundAutoOffP = new Promise((r) => { resolveUnboundAutoOff = r; });
-  onMsg({
-    type: "h2w_set_project_automation",
-    project_id: null,
-    site: "z.ai",
-    convKey: ZAI_CONV,
-    enabled: false,
-  }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveUnboundAutoOff(r));
-  const unboundAutoOff = await unboundAutoOffP;
-  ok(unboundAutoOff?.ok === true
-      && unboundAutoOff?.conversation_automation_enabled === false
-      && storage.herdrConversationAutomation?.[ZAI_CONV] !== true,
-    "unbound z.ai conversation can turn automation back off before binding", JSON.stringify(unboundAutoOff));
-
-  let resolveBind;
-  const bindP = new Promise((r) => { resolveBind = r; });
-  onMsg({
-    type: "h2w_bind",
-    tabId: 350,
-    workspace_id: "w68",
-    workspace_label: "mmmux (w68)",
-  }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveBind(r));
-  const bound = await bindP;
-  ok(bound?.ok === true, "z.ai conversation can bind before JSON tool access", JSON.stringify(bound));
-
-  let resolveHud;
-  const hudP = new Promise((r) => { resolveHud = r; });
-  onMsg({ type: "h2w_page_hud", convKey: ZAI_CONV }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveHud(r));
-  const hud = await hudP;
-  ok(hud?.conversation_automation_available === true
-      && hud?.conversation_automation_enabled === false
-      && hud?.manual_handoff_available === true
-      && hud?.can_handoff === true,
-    "persisted z.ai HUD exposes automation off plus manual handoff when bound", JSON.stringify(hud));
-
-  let resolveAuto;
-  const autoP = new Promise((r) => { resolveAuto = r; });
-  onMsg({
-    type: "h2w_set_project_automation",
-    project_id: null,
-    site: "z.ai",
-    convKey: ZAI_CONV,
-    enabled: true,
-  }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveAuto(r));
-  const auto = await autoP;
-  ok(auto?.ok === true && auto?.conversation_automation_enabled === true && storage.herdrConversationAutomation?.[ZAI_CONV] === true,
-    "z.ai HUD can enable automation for only the current conversation", JSON.stringify(auto));
-
-  let resolveManualMode;
-  const manualModeP = new Promise((r) => { resolveManualMode = r; });
-  onMsg({ type: "h2w_set_config", config: { automationMode: "manual" } }, {}, (r) => resolveManualMode(r));
-  await manualModeP;
-  let resolveManualHud;
-  const manualHudP = new Promise((r) => { resolveManualHud = r; });
-  onMsg({ type: "h2w_page_hud", convKey: ZAI_CONV }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveManualHud(r));
-  const manualHud = await manualHudP;
-  ok(manualHud?.conversation_automation_available === true && manualHud?.enabled === true,
-    "global Project-manual mode does not disable z.ai conversation automation", JSON.stringify(manualHud));
-  ok(storage.herdrConversationAutomation?.[ZAI_CONV] === true,
-    "z.ai conversation automation remains independently persisted");
-
-  hangAutomationNotifications = true;
-  let resolveNonblockingAuto;
-  const nonblockingAutoP = new Promise((r) => { resolveNonblockingAuto = r; });
-  onMsg({
-    type: "h2w_set_project_automation",
-    project_id: null,
-    site: "z.ai",
-    convKey: ZAI_CONV,
-    enabled: false,
-  }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveNonblockingAuto(r));
-  const nonblockingAuto = await Promise.race([
-    nonblockingAutoP,
-    new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 100)),
-  ]);
-  ok(nonblockingAuto?.ok === true
-      && nonblockingAuto?.conversation_automation_enabled === false
-      && storage.herdrConversationAutomation?.[ZAI_CONV] !== true,
-    "conversation Auto responds after persistence without waiting for stale-tab broadcasts", JSON.stringify(nonblockingAuto));
-  hangAutomationNotifications = false;
-
-  let resolveRestoreConversationAuto;
-  const restoreConversationAutoP = new Promise((r) => { resolveRestoreConversationAuto = r; });
-  onMsg({
-    type: "h2w_set_project_automation",
-    project_id: null,
-    site: "z.ai",
-    convKey: ZAI_CONV,
-    enabled: true,
-  }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveRestoreConversationAuto(r));
-  await restoreConversationAutoP;
-
-  let resolveProjectMode;
-  const projectModeP = new Promise((r) => { resolveProjectMode = r; });
-  onMsg({ type: "h2w_set_config", config: { automationMode: "project_auto" } }, {}, (r) => resolveProjectMode(r));
-  await projectModeP;
-  let resolveRestoredHud;
-  const restoredHudP = new Promise((r) => { resolveRestoredHud = r; });
-  onMsg({ type: "h2w_page_hud", convKey: ZAI_CONV }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveRestoredHud(r));
-  const restoredHud = await restoredHudP;
-  ok(restoredHud?.conversation_automation_available === true && restoredHud?.enabled === true,
-    "enabling Project automation leaves z.ai conversation automation unchanged", JSON.stringify(restoredHud));
-
-  let resolveCatalog;
-  const catalogP = new Promise((r) => { resolveCatalog = r; });
-  onMsg({ type: "h2w_json_bridge_catalog", site: "z.ai", convKey: ZAI_CONV }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveCatalog(r));
-  const catalog = await catalogP;
-  ok(catalog?.ok === true && catalog.tools?.[0]?.name === "mmmux_inspect",
-    "bound z.ai conversation keeps access to the Herdr tool catalog", JSON.stringify(catalog));
-
-  let resolveMismatch;
-  const mismatchP = new Promise((r) => { resolveMismatch = r; });
-  onMsg({ type: "h2w_json_bridge_catalog", site: "deepseek", convKey: ZAI_CONV }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveMismatch(r));
-  const mismatch = await mismatchP;
-  ok(mismatch?.ok === false && mismatch?.error === "json-bridge-site-mismatch",
-    "JSON bridge rejects a mismatched site identity", JSON.stringify(mismatch));
-
-  const callsBeforeBatch = mcpRequestBodies.filter((body) => body.method === "tools/call").length;
-  const nativeBatchesBefore = nativeBatchRequests.length;
-  let resolveBatch;
-  const batchP = new Promise((r) => { resolveBatch = r; });
-  onMsg({
-    type: "h2w_json_bridge_call_batch",
-    site: "z.ai",
-    convKey: ZAI_CONV,
-    calls: [
-      { tool: "mmmux_inspect", args: {} },
-      { tool: "mmmux_inspect", args: {} },
-    ],
-  }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveBatch(r));
-  const batch = await batchP;
-  const callsAfterBatch = mcpRequestBodies.filter((body) => body.method === "tools/call").length;
-  ok(batch?.ok === true && batch.responses?.length === 2
-      && batch.responses.every((response) => response?.ok === true)
-      && callsAfterBatch - callsBeforeBatch === 1
-      && nativeBatchRequests.length - nativeBatchesBefore === 1,
-    "one JSON-bridge wave uses one Native Host batch, deduplicates identical reads, and fans the ordered result back to every index", JSON.stringify(batch));
-
-  const nativeBatchesBeforeMutation = nativeBatchRequests.length;
-  let resolveMutationBatch;
-  const mutationBatchP = new Promise((r) => { resolveMutationBatch = r; });
-  onMsg({
-    type: "h2w_json_bridge_call_batch",
-    site: "z.ai",
-    convKey: ZAI_CONV,
-    calls: [
-      { tool: "mmmux_inspect", args: {} },
-      { tool: "mmmux_exec", args: { workspace: "w1", command: "echo mutation" } },
-      { tool: "mmmux_inspect", args: {} },
-      { tool: "mmmux_exec", args: { workspace: "w1", command: "echo mutation" } },
-    ],
-  }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveMutationBatch(r));
-  const mutationBatch = await mutationBatchP;
-  const callsAfterMutationBatch = mcpRequestBodies.filter((body) => body.method === "tools/call").length;
-  ok(mutationBatch?.ok === true && mutationBatch.responses?.length === 4
-      && callsAfterMutationBatch - callsAfterBatch === 4
-      && nativeBatchRequests.length - nativeBatchesBeforeMutation === 1,
-    "reads separated by mutations stay fresh and identical mutation calls remain distinct inside one Native Host batch", JSON.stringify(mutationBatch));
-
-  const callsBeforeRejectedBatch = callsAfterMutationBatch;
-  const nativeBatchesBeforeRejectedBatch = nativeBatchRequests.length;
-  let resolveRejectedBatch;
-  const rejectedBatchP = new Promise((r) => { resolveRejectedBatch = r; });
-  onMsg({
-    type: "h2w_json_bridge_call_batch",
-    site: "z.ai",
-    convKey: ZAI_CONV,
-    calls: Array.from({ length: 25 }, () => ({ tool: "mmmux_inspect", args: {} })),
-  }, { tab: { id: 350, url: ZAI_CONV } }, (r) => resolveRejectedBatch(r));
-  const rejectedBatch = await rejectedBatchP;
-  const callsAfterRejectedBatch = mcpRequestBodies.filter((body) => body.method === "tools/call").length;
-  ok(rejectedBatch?.ok === false && rejectedBatch?.error === "json-bridge-batch-too-large"
-      && callsAfterRejectedBatch === callsBeforeRejectedBatch
-      && nativeBatchRequests.length === nativeBatchesBeforeRejectedBatch,
-    "oversized JSON-bridge batches fail closed before any Native Host or workstation call", JSON.stringify(rejectedBatch));
+  const retiredBatch = await dispatchMessage(
+    {
+      type: "h2w_json_bridge_call_batch",
+      site: "deepseek",
+      convKey: "https://chat.deepseek.com/c/1",
+      calls: [{ tool: "mmmux_inspect", args: {} }],
+    },
+    { tab: { id: 350, url: "https://chat.deepseek.com/c/1" } },
+  );
+  ok(retiredBatch?.ok === false && retiredBatch?.error === "experimental-site-disabled",
+    "retired deepseek JSON bridge fails closed on batch", JSON.stringify(retiredBatch));
 }
 
 // ---- Scenario 6cc: plain ChatGPT conversations get isolated conversation-scoped automation ----
@@ -2723,52 +2519,15 @@ console.log("\n[auto watcher]");
   }
 }
 
-// ---- Scenario 6d: z.ai new-chat root state follows the first persisted /c/<chat_id> only ----
-console.log("\n[z.ai root migration]");
+// ---- Scenario 6d: retired z.ai root registration fails closed ----
+console.log("\n[retired z.ai root registration]");
 {
-  installContentScript(360, `${ZAI_ROOT}/`, ZAI_ROOT, "z.ai");
-  let resolveBind;
-  const bindP = new Promise((r) => { resolveBind = r; });
-  onMsg({
-    type: "h2w_bind",
-    tabId: 360,
-    workspace_id: "wZ",
-    workspace_label: "zai-work (wZ)",
-  }, { tab: { id: 360, url: `${ZAI_ROOT}/` } }, (r) => resolveBind(r));
-  const bound = await bindP;
-  ok(bound?.ok === true, "z.ai root launcher can hold a temporary workspace binding", JSON.stringify(bound));
-
-  let resolveAuto;
-  const autoP = new Promise((r) => { resolveAuto = r; });
-  onMsg({
-    type: "h2w_set_project_automation",
-    project_id: null,
-    site: "z.ai",
-    convKey: ZAI_ROOT,
-    enabled: true,
-  }, { tab: { id: 360, url: `${ZAI_ROOT}/` } }, (r) => resolveAuto(r));
-  const auto = await autoP;
-  ok(auto?.ok === true && storage.herdrConversationAutomation?.[ZAI_ROOT] === true,
-    "z.ai root launcher can remember temporary automation until a chat id exists", JSON.stringify(auto));
-
-  installContentScript(360, ZAI_NEW, ZAI_NEW, "z.ai");
-  let resolveRegister;
-  const registerP = new Promise((r) => { resolveRegister = r; });
-  onMsg({ type: "h2w_register", convKey: ZAI_NEW, url: ZAI_NEW, site: "z.ai" }, { tab: { id: 360, url: ZAI_NEW } }, (r) => resolveRegister(r));
-  const registered = await registerP;
-  ok(registered?.bound === true, "first z.ai /c/<chat_id> route inherits the temporary root binding", JSON.stringify(registered));
-  ok(!storage.herdrWakeBindings[`${ZAI_ROOT}::wZ`] && !!storage.herdrWakeBindings[`${ZAI_NEW}::wZ`],
-    "z.ai root binding migrates exactly to the persisted chat key");
-  ok(storage.herdrConversationAutomation?.[ZAI_NEW] === true && storage.herdrConversationAutomation?.[ZAI_ROOT] !== true,
-    "z.ai automation preference migrates from root to the persisted chat key");
-
-  installContentScript(360, ZAI_OTHER, ZAI_OTHER, "z.ai");
-  let resolveHistory;
-  const historyP = new Promise((r) => { resolveHistory = r; });
-  onMsg({ type: "h2w_register", convKey: ZAI_OTHER, url: ZAI_OTHER, site: "z.ai" }, { tab: { id: 360, url: ZAI_OTHER } }, (r) => resolveHistory(r));
-  const history = await historyP;
-  ok(history?.bound === false && !!storage.herdrWakeBindings[`${ZAI_NEW}::wZ`] && !storage.herdrWakeBindings[`${ZAI_OTHER}::wZ`],
-    "switching between existing z.ai chats never drags a workspace binding along", JSON.stringify(history));
+  const retiredReg = await dispatchMessage(
+    { type: "h2w_register", convKey: ZAI_NEW, url: ZAI_NEW, site: "z.ai" },
+    { tab: { id: 360, url: ZAI_NEW } },
+  );
+  ok(retiredReg?.ok === false && retiredReg?.error === "experimental-site-disabled",
+    "retired z.ai registration fails closed", JSON.stringify(retiredReg));
 }
 
 // ---- Scenario 6e: ChatGPT can bind before a conversation exists ----
@@ -2943,109 +2702,14 @@ console.log("\n[ChatGPT pre-conversation Project binding]");
   await rootCleanupP;
 }
 
-// ---- Scenario 6f: z.ai manual handoff uses a raw summary/seed and cuts over only after confirmation ----
-console.log("\n[z.ai manual handoff]");
+// ---- Scenario 6f: retired z.ai handoff fails closed ----
+console.log("\n[retired z.ai manual handoff]");
 {
-  tabs.set(370, {
-    url: ZAI_SOURCE,
-    listener: (msg, _sender, sendResponse) => {
-      if (msg?.type === "h2w_get_convkey") {
-        sendResponse({ convKey: ZAI_SOURCE, url: ZAI_SOURCE, site: "z.ai" });
-        return;
-      }
-      if (msg?.type === "h2w_handoff_prompt") {
-        const match = String(msg.template || "").match(/<<<MMMUX_HANDOFF_V1 id=([^>]+)>>>/);
-        const id = match?.[1] || "missing";
-        handoffPrompt = msg.template || "";
-        sendResponse({
-          ok: true,
-          assistantText: [
-            `<<<MMMUX_HANDOFF_V1 id=${id}>>>`,
-            "# Project handoff",
-            "Current objective: continue the z.ai task in a fresh chat.",
-            "Next: verify live state before mutation.",
-            "<<<END_MMMUX_HANDOFF_V1>>>",
-          ].join("\n"),
-        });
-        return;
-      }
-      if (msg?.type === "h2w_snapshot_turn") {
-        sendResponse({ assistantText: "", turnInProgress: false, generating: false });
-        return;
-      }
-      sendResponse({ ok: true });
-    },
-  });
-  let resolveBind;
-  const bindP = new Promise((r) => { resolveBind = r; });
-  onMsg({
-    type: "h2w_bind",
-    tabId: 370,
-    workspace_id: "wY",
-    workspace_label: "zai-handoff (wY)",
-  }, { tab: { id: 370, url: ZAI_SOURCE } }, (r) => resolveBind(r));
-  const bound = await bindP;
-  ok(bound?.ok === true, "persisted z.ai source binds before manual handoff", JSON.stringify(bound));
-  const sourceKey = `${ZAI_SOURCE}::wY`;
-  const continuityId = storage.herdrWakeBindings[sourceKey]?.continuity_id;
-
-  zaiTargetSeeded = false;
-  let resolveStart;
-  const startP = new Promise((r) => { resolveStart = r; });
-  onMsg({ type: "h2w_handoff_start", tabId: 370 }, { tab: { id: 370, url: ZAI_SOURCE } }, (r) => resolveStart(r));
-  const started = await startP;
-  ok(started?.ok === true && started?.pending === true,
-    "z.ai manual handoff accepts the immediate marked summary", JSON.stringify(started));
-  ok(handoffPrompt.includes("z.ai") && handoffPrompt.includes("MMMUX_HANDOFF_V1"),
-    "z.ai handoff uses the z.ai-specific raw summary template", JSON.stringify({ handoffPrompt }));
-
-  const targetKey = `${ZAI_TARGET}::wY`;
-  await waitForTest(() => !storage.herdrWakeBindings[sourceKey] && !!storage.herdrWakeBindings[targetKey]);
-  ok(!storage.herdrWakeBindings[sourceKey] && !!storage.herdrWakeBindings[targetKey],
-    "z.ai binding moves only after the fresh target confirms its seed");
-  ok(storage.herdrWakeBindings[targetKey]?.continuity_id === continuityId,
-    "z.ai manual handoff preserves continuity id across chat ids");
-  ok(storage.herdrWakeBindings[targetKey]?.handoff_from === ZAI_SOURCE,
-    "z.ai target binding records the predecessor chat");
-  ok(storage.herdrConversationAutomation?.[ZAI_TARGET] !== true,
-    "z.ai manual handoff preserves Auto off in the target chat");
-
-  // Repeat from the same source with conversation Auto explicitly on. Manual
-  // handoff must stay available and the fresh target must inherit Auto on.
-  delete storage.herdrWakeBindings[targetKey];
-  zaiTargetSeeded = false;
-  let resolveRebind;
-  const rebindP = new Promise((r) => { resolveRebind = r; });
-  onMsg({
-    type: "h2w_bind",
-    tabId: 370,
-    workspace_id: "wY",
-    workspace_label: "zai-handoff (wY)",
-  }, { tab: { id: 370, url: ZAI_SOURCE } }, (r) => resolveRebind(r));
-  await rebindP;
-  let resolveAutoOn;
-  const autoOnP = new Promise((r) => { resolveAutoOn = r; });
-  onMsg({
-    type: "h2w_set_project_automation",
-    convKey: ZAI_SOURCE,
-    site: "z.ai",
-    enabled: true,
-  }, { tab: { id: 370, url: ZAI_SOURCE } }, (r) => resolveAutoOn(r));
-  const autoOn = await autoOnP;
-  ok(autoOn?.ok === true && autoOn?.enabled === true,
-    "z.ai source can enable conversation Auto before manual handoff", JSON.stringify(autoOn));
-
-  let resolveAutoHandoff;
-  const autoHandoffP = new Promise((r) => { resolveAutoHandoff = r; });
-  onMsg({ type: "h2w_handoff_start", tabId: 370, trigger: "manual" }, { tab: { id: 370, url: ZAI_SOURCE } }, (r) => resolveAutoHandoff(r));
-  const autoHandoff = await autoHandoffP;
-  ok(autoHandoff?.ok === true,
-    "z.ai manual handoff remains available while Auto is on", JSON.stringify(autoHandoff));
-  await waitForTest(() => !!storage.herdrWakeBindings[targetKey]
-    && storage.herdrConversationAutomation?.[ZAI_TARGET] === true);
-  ok(!!storage.herdrWakeBindings[targetKey], "z.ai Auto-on handoff still moves the workspace binding");
-  ok(storage.herdrConversationAutomation?.[ZAI_TARGET] === true,
-    "z.ai manual handoff preserves Auto on in the target chat");
+  const started = await dispatchMessage(
+    { type: "h2w_handoff_start", tabId: 370 },
+    { tab: { id: 370, url: ZAI_SOURCE } },
+  );
+  ok(started?.ok === false, "retired z.ai handoff fails closed", JSON.stringify(started));
 }
 
 // ---- Scenario 7: Project handoff keeps source authoritative until target seed is confirmed ----
@@ -3921,62 +3585,17 @@ console.log("\n[project handoff already-seeded same-project recovery]");
   sourceProbeLooksSeeded = false;
 }
 
-// ---- Scenario 5: z.ai manual handoff opens exactly one separate target tab ---------------------
-console.log("\n[z.ai manual handoff separate tab]");
+// ---- Scenario 5: retired z.ai handoff never opens a separate target tab ---------------------
+console.log("\n[retired z.ai separate-tab handoff]");
 {
-  // Scenario 6f left a committed ZAI_TARGET binding; isolate this run so the
-  // separate-tab creation and continuity chain are observable fresh.
-  delete storage.herdrWakeBindings[`${ZAI_SOURCE}::wY`];
-  delete storage.herdrWakeBindings[`${ZAI_TARGET}::wY`];
-  zaiTargetSeeded = false;
-  const zTabId = 460;
-  tabs.set(zTabId, {
-    url: ZAI_SOURCE,
-    listener: (msg, _sender, sendResponse) => {
-      if (msg?.type === "h2w_get_convkey") { sendResponse({ convKey: ZAI_SOURCE, url: ZAI_SOURCE, site: "z.ai" }); return; }
-      if (msg?.type === "h2w_handoff_prompt") {
-        const match = String(msg.template || "").match(/<<<MMMUX_HANDOFF_V1 id=([^>]+)>>>/);
-        const id = match?.[1] || "missing";
-        sendResponse({ ok: true, assistantText: [
-          `<<<MMMUX_HANDOFF_V1 id=${id}>>>`,
-          "# Project handoff",
-          "z.ai separate-tab fixture.",
-          "<<<END_MMMUX_HANDOFF_V1>>>",
-        ].join("\n") });
-        return;
-      }
-      if (msg?.type === "h2w_snapshot_turn") { sendResponse({ assistantText: "", turnInProgress: false, generating: false }); return; }
-      sendResponse({ ok: true });
-    },
-  });
-  tabs.get(zTabId).active = true;
-  let resolveBind;
-  const bindP = new Promise((r) => { resolveBind = r; });
-  onMsg({ type: "h2w_bind", tabId: zTabId, workspace_id: "wY", workspace_label: "zai-handoff (wY)" }, { tab: { id: zTabId, url: ZAI_SOURCE } }, (r) => resolveBind(r));
-  const bound = await bindP;
-  ok(bound?.ok === true, "z.ai source binds before separate-tab handoff");
-  const sourceKey = `${ZAI_SOURCE}::wY`;
-  const continuityId = storage.herdrWakeBindings[sourceKey]?.continuity_id;
-  zaiTargetSeeded = false;
-  targetSeedCount = 0;
-  seedTemplateCaptures = [];
   const createBefore = tabCreateCount;
-  const tabIdsBefore = tabs.size;
-  let resolveStart;
-  const startP = new Promise((r) => { resolveStart = r; });
-  onMsg({ type: "h2w_handoff_start", tabId: zTabId }, { tab: { id: zTabId, url: ZAI_SOURCE } }, (r) => resolveStart(r));
-  await startP;
-  const targetKey = `${ZAI_TARGET}::wY`;
-  await waitForTest(() => !!storage.herdrWakeBindings[targetKey]);
-  ok(tabCreateCount === createBefore + 1 && tabs.size === tabIdsBefore + 1,
-    "z.ai manual handoff creates exactly one separate target tab",
-    `creates=${tabCreateCount - createBefore} tabsGrowth=${tabs.size - tabIdsBefore}`);
-  const newZaiTab = [...tabs.values()].find((t) => t.url === ZAI_TARGET);
-  ok(!!newZaiTab, "the new separate tab reaches the z.ai target conversation");
-  ok(storage.herdrWakeBindings[targetKey]?.continuity_id === continuityId
-      && storage.herdrWakeBindings[targetKey]?.handoff_from === ZAI_SOURCE,
-    "z.ai separate-tab handoff preserves continuity and predecessor",
-    JSON.stringify(storage.herdrWakeBindings[targetKey]));
+  const started = await dispatchMessage(
+    { type: "h2w_handoff_start", tabId: 460 },
+    { tab: { id: 460, url: ZAI_SOURCE } },
+  );
+  ok(started?.ok === false && tabCreateCount === createBefore,
+    "retired z.ai handoff creates zero separate target tabs",
+    JSON.stringify(started));
 }
 
 

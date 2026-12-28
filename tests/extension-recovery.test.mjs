@@ -1773,7 +1773,7 @@ test("user keeps wake route recovery isolated per account while preserving own-t
   assert.equal(unboundRes.ok, true);
   assert.equal(sentMessages.filter((m) => m.tabId === 40 && m.msg?.type === "h2w_wake").length, 1);
 
-  // Case E: Z.ai and DeepSeek continue working without account_ref.
+  // Case E: Retired z.ai and DeepSeek fail closed on wake routing.
   autoEnabled = true;
   const zaiRes = await api.routeWakeAttempt(
     { storeKey: `${ZAI_CONV}::ws2`, ...storedBindings[`${ZAI_CONV}::ws2`] },
@@ -1783,8 +1783,10 @@ test("user keeps wake route recovery isolated per account while preserving own-t
     { storeKey: `${DEEPSEEK_CONV}::ws3`, ...storedBindings[`${DEEPSEEK_CONV}::ws3`] },
     { status: "settled", output: "ds ok" },
   );
-  assert.equal(zaiRes.ok, true);
-  assert.equal(dsRes.ok, true);
+  assert.equal(zaiRes.ok, false);
+  assert.equal(zaiRes.error, "experimental-site-disabled");
+  assert.equal(dsRes.ok, false);
+  assert.equal(dsRes.error, "experimental-site-disabled");
 });
 
 test("user blocks h2w_wake composer mutation when a tab switches from account A to account B mid-flight | Given an account-owned wake delivered to a ChatGPT tab whose live account flips from A to B before submit | When wake.js executes h2w_wake | Then zero composer insert or submit occurs and the wake fails closed with account mismatch", { timeout: 5000 }, async () => {

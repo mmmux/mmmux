@@ -25,11 +25,17 @@ import {
 const TARGET_KEY = "herdrControlPinnedTarget";
 const EXPANDED_WORKSPACES_KEY = "herdrControlExpandedWorkspaces";
 const DEVICE_PANEL_COLLAPSED_KEY = "herdrControlDevicePanelCollapsed";
+const THEME_KEY = "mmmuxThemePreference";
+const DEFAULT_WAKE_MODE_KEY = "mmmuxDefaultWakeMode";
+const THEME_ORDER = ["system", "light", "dark"];
+const NATIVE_HOST_INSTALL_CMD = "mm native-host install";
 const store = createBrowserStateStore();
 const expandedWorkspaces = new Set();
 let expansionSeeded = false;
 let pinnedTarget = null;
 let runtimeHealthy = false;
+let lastRuntimeFailure = null;
+let themePreference = "system";
 let hasSnapshot = false;
 let eventStreamHealthy = null;
 let selectedMode = null;
@@ -80,6 +86,13 @@ const sendButton = $("sendButton");
 const actionModeBadge = $("actionModeBadge");
 const result = $("result");
 const entitlementTierBadge = $("entitlementTierBadge");
+const themeToggleButton = $("themeToggleButton");
+const nativeHostSetupCard = $("nativeHostSetupCard");
+const nativeHostSetupTitle = $("nativeHostSetupTitle");
+const nativeHostSetupHint = $("nativeHostSetupHint");
+const nativeHostCommand = $("nativeHostCommand");
+const copyNativeHostCmdButton = $("copyNativeHostCmdButton");
+const retryNativeHostButton = $("retryNativeHostButton");
 const readOnlyUpgradeBanner = $("readOnlyUpgradeBanner");
 const upgradeBannerBadge = $("upgradeBannerBadge");
 const dismissUpgradeBannerButton = $("dismissUpgradeBannerButton");
@@ -327,9 +340,57 @@ function applyStaticI18n() {
   });
 }
 
+function normalizeThemePreference(value) {
+  return value === "light" || value === "dark" ? value : "system";
+}
+
+function themeLabel(pref) {
+  if (pref === "light") return t("theme_light");
+  if (pref === "dark") return t("theme_dark");
+  return t("theme_system");
+}
+
+function applyThemePreference(value) {
+  themePreference = normalizeThemePreference(value);
+  const root = document.documentElement;
+  if (themePreference === "system") {
+    delete root.dataset.theme;
+  } else {
+    root.dataset.theme = themePreference;
+  }
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) meta.setAttribute("content", themePreference === "system" ? "light dark" : themePreference);
+  if (themeToggleButton) {
+    themeToggleButton.textContent = themePreference === "light" ? "☀" : themePreference === "dark" ? "☾" : "◐";
+    const label = t("cc_theme_toggle_title", { mode: themeLabel(themePreference) });
+    themeToggleButton.title = label;
+    themeToggleButton.setAttribute("aria-label", label);
+  }
+}
+
+function renderNativeHostSetupCard() {
+  if (!nativeHostSetupCard) return;
+  if (runtimeHealthy || (lastRuntimeFailure !== "host-missing" && lastRuntimeFailure !== "owner-inactive")) {
+    nativeHostSetupCard.hidden = true;
+    return;
+  }
+  nativeHostSetupCard.hidden = false;
+  const isOwnerInactive = lastRuntimeFailure === "owner-inactive";
+  if (nativeHostSetupTitle) {
+    nativeHostSetupTitle.textContent = t(isOwnerInactive ? "cc_native_host_owner_title" : "cc_native_host_setup_title");
+  }
+  if (nativeHostSetupHint) {
+    nativeHostSetupHint.textContent = t(isOwnerInactive ? "cc_native_host_owner_hint" : "cc_native_host_setup_hint");
+  }
+  if (nativeHostCommand) nativeHostCommand.textContent = NATIVE_HOST_INSTALL_CMD;
+  if (copyNativeHostCmdButton) copyNativeHostCmdButton.textContent = t("cc_native_host_copy_cmd");
+  if (retryNativeHostButton) retryNativeHostButton.textContent = t("cc_native_host_retry");
+}
+
 function siteLabel(site) {
   if (site === "chatgpt") return "ChatGPT";
   if (site === "claude" || site === "claude.ai") return "Claude";
+  if (site === "gemini") return "Gemini";
   if (site === "grok") return "Grok";
   if (site === "z.ai" || site === "zai") return "z.ai";
   if (site === "deepseek") return "DeepSeek";
@@ -497,7 +558,10 @@ function seedExpansion(state) {
   const workspaces = sortWorkspaces(state.workspaces || []);
   if (!workspaces.length) return;
   for (const workspace of workspaces) {
-    if (expandedWorkspaces.size < 3 || workspace.panes?.some((pane) => pane.status === "working")) {
+    if (
+      expandedWorkspaces.size < 3
+      || workspace.panes?.some((pane) => pane.status === "blocked" || pane.status === "working")
+    ) {
       expandedWorkspaces.add(workspace.workspace_id);
     }
   }
@@ -581,13 +645,18 @@ function renderWorkspaceTree(state) {
     const workspaceId = String(workspace.workspace_id);
     const workspaceName = workspace.label || workspaceId;
     const contextBound = pageBoundIds.has(workspaceId);
+    const hasBlockedPane = (workspace.panes || []).some((pane) => pane.status === "blocked");
     const section = document.createElement("section");
-    section.className = `workspace${contextBound ? " context-bound" : ""}`;
+    section.className = [
+      "workspace",
+      contextBound ? "context-bound" : "",
+      hasBlockedPane ? "needs-input" : "",
+    ].filter(Boolean).join(" ");
     section.dataset.workspaceId = workspaceId;
 
     const header = document.createElement("div");
     header.className = "workspace-header";
-    const expanded = expandedWorkspaces.has(workspaceId);
+    const expanded = expandedWorkspaces.has(workspaceId) || hasBlockedPane;
 
     const toggle = document.createElement("button");
     toggle.type = "button";
@@ -599,10 +668,19 @@ function renderWorkspaceTree(state) {
     chevron.className = "chevron";
     chevron.textContent = expanded ? "▾" : "▸";
     const stateDot = document.createElement("span");
-    stateDot.className = `dot ${statusDotClass(workspaceAggregateStatus(workspace))}`;
+    stateDot.className = `dot ${hasBlockedPane ? "blocked" : statusDotClass(workspaceAggregateStatus(workspace))}`;
+    const nameWrap = document.createElement("span");
+    nameWrap.className = "workspace-name-wrap";
     const name = document.createElement("span");
     name.className = "workspace-name";
     name.textContent = workspaceName;
+    nameWrap.appendChild(name);
+    if (hasBlockedPane) {
+      const badge = document.createElement("span");
+      badge.className = "needs-input-pill";
+      badge.textContent = t("cc_needs_input_badge");
+      nameWrap.appendChild(badge);
+    }
     const id = document.createElement("span");
     id.className = "workspace-id";
     id.textContent = workspaceId;
@@ -613,7 +691,7 @@ function renderWorkspaceTree(state) {
     count.textContent = t("cc_workspace_count", { panes: paneCount });
     count.title = t("cc_workspace_count_detail", { panes: paneCount, working: workingCount });
     count.setAttribute("aria-label", count.title);
-    toggle.append(chevron, stateDot, name, id, count);
+    toggle.append(chevron, stateDot, nameWrap, id, count);
 
     header.appendChild(toggle);
     if (pageSupported) {
@@ -650,9 +728,21 @@ function renderWorkspaceTree(state) {
     if (expanded) {
       const panes = document.createElement("div");
       panes.className = "panes";
-      for (const pane of workspace.panes || []) {
+      const paneOrder = (pane) => {
+        if (pane.status === "blocked") return 0;
+        if (pane.status === "working") return 1;
+        if (pane.status === "done") return 2;
+        if (pane.status === "idle") return 3;
+        return 4;
+      };
+      const sortedPanes = [...(workspace.panes || [])].sort((a, b) => paneOrder(a) - paneOrder(b));
+      for (const pane of sortedPanes) {
         const row = document.createElement("div");
-        row.className = `pane${pinnedTarget?.pane_id === pane.pane_id ? " pinned" : ""}`;
+        row.className = [
+          "pane",
+          pane.status === "blocked" ? "pane-blocked" : "",
+          pinnedTarget?.pane_id === pane.pane_id ? "pinned" : "",
+        ].filter(Boolean).join(" ");
         row.dataset.paneId = pane.pane_id;
         row.title = t("cc_pin_hint");
 
@@ -969,6 +1059,7 @@ function renderAll() {
   const state = store.get();
   renderDevicePanelCollapse();
   renderUpgradeBanner();
+  renderNativeHostSetupCard();
   renderRuntime(state);
   renderPageContext(state);
   renderTarget();
@@ -1024,6 +1115,11 @@ async function refreshSnapshot(force = false) {
   }
   if (!response?.ok || !response.state) {
     runtimeHealthy = false;
+    const rawError = String(response?.error || "").trim();
+    const failureKind = nativeHostFailure(rawError);
+    lastRuntimeFailure = (failureKind === "host-missing" || failureKind === "owner-inactive")
+      ? failureKind
+      : null;
     const failure = runtimeErrorPresentation(response);
     result.textContent = failure.message;
     result.title = failure.detail || "";
@@ -1031,6 +1127,7 @@ async function refreshSnapshot(force = false) {
     return false;
   }
   runtimeHealthy = true;
+  lastRuntimeFailure = null;
   hasSnapshot = true;
   store.snapshot(response.state);
   renderAll();
@@ -1325,16 +1422,80 @@ async function refreshHubWakePanel() {
   if (!statusEl) return;
   const resp = await bg({ type: "mmmux_hub_wake_status" });
   if (!resp?.ok || !resp.status) {
-    statusEl.textContent = "Hub SSE unavailable";
-    if (badgeEl) badgeEl.textContent = "";
+    statusEl.textContent = t("cc_wake_unavailable");
+    if (badgeEl) {
+      badgeEl.textContent = "";
+      badgeEl.className = "status-pill wake-status-pill";
+    }
     return;
   }
   const st = resp.status;
-  if (badgeEl) badgeEl.textContent = `${st.state || "idle"} · bound=${st.boundRunsCount || 0}`;
-  const errPart = st.lastError ? ` · err=${st.lastError}` : "";
-  const actPart = st.lastActionStatus ? ` · last=${st.lastActionStatus}` : "";
-  statusEl.textContent = `cursor=${st.lastCursor ?? 0}${actPart}${errPart}`;
+  if (badgeEl) {
+    badgeEl.textContent = `${st.state || "idle"} · ${st.boundRunsCount || 0}`;
+    const pillTone = st.lastError || st.state === "auth_error" || st.state === "paused_kill_switch"
+      ? "alert"
+      : st.state === "connected" || st.state === "open"
+        ? "ok"
+        : "";
+    badgeEl.className = `status-pill wake-status-pill${pillTone ? ` ${pillTone}` : ""}`;
+  }
+  const errPart = st.lastError ? ` · ${st.lastError}` : "";
+  const actPart = st.lastActionStatus ? ` · ${st.lastActionStatus}` : "";
+  statusEl.textContent = `cursor ${st.lastCursor ?? 0}${actPart}${errPart}`;
 }
+
+themeToggleButton?.addEventListener("click", () => {
+  const idx = THEME_ORDER.indexOf(themePreference);
+  const next = THEME_ORDER[(idx + 1) % THEME_ORDER.length];
+  applyThemePreference(next);
+  try {
+    void chrome.storage.local.set({ [THEME_KEY]: next });
+  } catch (_) {}
+});
+
+copyNativeHostCmdButton?.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard?.writeText(NATIVE_HOST_INSTALL_CMD);
+    copyNativeHostCmdButton.textContent = `✓ ${t("cc_native_host_copied")}`;
+    setTimeout(() => {
+      if (copyNativeHostCmdButton) copyNativeHostCmdButton.textContent = t("cc_native_host_copy_cmd");
+    }, 1800);
+  } catch (_) {
+    if (nativeHostCommand) {
+      const sel = window.getSelection?.();
+      const range = document.createRange?.();
+      if (sel && range) {
+        range.selectNodeContents(nativeHostCommand);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    }
+  }
+});
+
+retryNativeHostButton?.addEventListener("click", () => {
+  void Promise.all([refreshSnapshot(true), refreshFleet(), refreshPageContext(), refreshHubWakePanel()]);
+});
+
+document.getElementById("hubWakeModeSelect")?.addEventListener("change", (event) => {
+  const nextMode = String(event.target?.value || "semi_auto_draft");
+  try {
+    void chrome.storage.local.set({ [DEFAULT_WAKE_MODE_KEY]: nextMode });
+  } catch (_) {}
+});
+
+try {
+  chrome.storage.onChanged?.addListener((changes, areaName) => {
+    if (areaName !== "local") return;
+    if (changes[THEME_KEY]) applyThemePreference(changes[THEME_KEY].newValue);
+    if (changes[DEFAULT_WAKE_MODE_KEY]) {
+      const modeEl = document.getElementById("hubWakeModeSelect");
+      if (modeEl && changes[DEFAULT_WAKE_MODE_KEY].newValue) {
+        modeEl.value = String(changes[DEFAULT_WAKE_MODE_KEY].newValue);
+      }
+    }
+  });
+} catch (_) {}
 
 document.getElementById("bindCurrentTabWakeButton")?.addEventListener("click", async () => {
   const statusEl = document.getElementById("hubWakeStatusText");
@@ -1342,7 +1503,7 @@ document.getElementById("bindCurrentTabWakeButton")?.addEventListener("click", a
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id || !tab.url) {
-      if (statusEl) statusEl.textContent = "No active WebChat tab found";
+      if (statusEl) statusEl.textContent = t("cc_wake_no_active_tab");
       return;
     }
     const res = await bg({
@@ -1379,7 +1540,14 @@ async function start() {
     TARGET_KEY,
     EXPANDED_WORKSPACES_KEY,
     DEVICE_PANEL_COLLAPSED_KEY,
+    THEME_KEY,
+    DEFAULT_WAKE_MODE_KEY,
   ]);
+  applyThemePreference(stored[THEME_KEY]);
+  const modeEl = document.getElementById("hubWakeModeSelect");
+  if (modeEl && stored[DEFAULT_WAKE_MODE_KEY]) {
+    modeEl.value = String(stored[DEFAULT_WAKE_MODE_KEY]);
+  }
   pinnedTarget = stored[TARGET_KEY] || null;
   restoreExpansionPreference(stored[EXPANDED_WORKSPACES_KEY]);
   devicePanelCollapsed = stored[DEVICE_PANEL_COLLAPSED_KEY] === true;

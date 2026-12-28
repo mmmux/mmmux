@@ -2,136 +2,284 @@
 <html lang="en" class="i18n-pending">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>mmmux · Settings</title>
   <style>
     .i18n-pending body { visibility: hidden; }
     :root {
       color-scheme: light dark;
-      --ink:#10201b;
-      --muted:#5f716a;
-      --line:#cbd6d1;
-      --surface:#ffffff;
-      --surface-soft:#f4f7f5;
-      --accent:#087f5b;
+      --bg: #f4f7f5;
+      --chrome: #eaf1ee;
+      --surface: #ffffff;
+      --surface-soft: #f4f7f5;
+      --raised: #eaf1ee;
+      --raised-hover: #dfeae5;
+      --ink: #10201b;
+      --muted: #5f716a;
+      --dim: #7a8b84;
+      --line: #cbd6d1;
+      --primary: #087f5b;
+      --primary-hover: #066a4c;
+      --on-primary: #ffffff;
+      --accent: #087f5b;
+      --accent-soft: #e3f4ee;
+      --ok: #16a34a;
+      --ok-soft: #e5f6eb;
+      --blocked: #b45309;
+      --blocked-soft: #fef3e2;
+      --err: #dc2626;
+      --err-soft: #fdeaea;
+      --logo-1: #2563eb;
+      --logo-2: #0891b2;
+      --logo-3: #0d9488;
+      --logo-4: #16a34a;
+      --r-sm: 6px;
+      --r-md: 12px;
+      --r-full: 999px;
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0a1512;
+      --chrome: #0e1d18;
+      --surface: #10201b;
+      --surface-soft: #0a1512;
+      --raised: #162a24;
+      --raised-hover: #1d362e;
+      --ink: #edf5f1;
+      --muted: #9db4aa;
+      --dim: #7e968b;
+      --line: #284239;
+      --primary: #2fbf8f;
+      --primary-hover: #3ad19f;
+      --on-primary: #0a1512;
+      --accent: #2fbf8f;
+      --accent-soft: #122d24;
+      --ok: #3ecf8e;
+      --ok-soft: #122f22;
+      --blocked: #f2a33c;
+      --blocked-soft: #2e2212;
+      --err: #ff6b6b;
+      --err-soft: #311717;
+      --logo-1: #6ea8ff;
+      --logo-2: #38bdf8;
+      --logo-3: #2dd4bf;
+      --logo-4: #3ecf8e;
     }
     @media (prefers-color-scheme: dark) {
-      :root {
-        --ink:#edf5f1;
-        --muted:#9db4aa;
-        --line:#284239;
-        --surface:#10201b;
-        --surface-soft:#0a1512;
-        --accent:#2fbf8f;
+      :root:not([data-theme="light"]) {
+        color-scheme: dark;
+        --bg: #0a1512;
+        --chrome: #0e1d18;
+        --surface: #10201b;
+        --surface-soft: #0a1512;
+        --raised: #162a24;
+        --raised-hover: #1d362e;
+        --ink: #edf5f1;
+        --muted: #9db4aa;
+        --dim: #7e968b;
+        --line: #284239;
+        --primary: #2fbf8f;
+        --primary-hover: #3ad19f;
+        --on-primary: #0a1512;
+        --accent: #2fbf8f;
+        --accent-soft: #122d24;
+        --ok: #3ecf8e;
+        --ok-soft: #122f22;
+        --blocked: #f2a33c;
+        --blocked-soft: #2e2212;
+        --err: #ff6b6b;
+        --err-soft: #311717;
+        --logo-1: #6ea8ff;
+        --logo-2: #38bdf8;
+        --logo-3: #2dd4bf;
+        --logo-4: #3ecf8e;
       }
     }
     * { box-sizing: border-box; }
     body {
-      font: 14px/1.5 "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      font: 14px/1.55 "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
       max-width: 720px;
       margin: 0 auto;
       color: var(--ink);
       padding: 32px 20px 56px;
-      background:var(--surface-soft);
+      background: var(--bg);
     }
-    .hero { display:flex; gap:12px; align-items:center; margin-bottom:24px; }
+    .hero { display: flex; gap: 14px; align-items: center; margin-bottom: 24px; }
     .brand-mark {
-      width:36px;
-      height:36px;
-      border-radius:8px;
-      display:grid;
-      place-items:center;
-      background:var(--ink);
-      color:white;
-      font-size:17px;
-      font-weight:700;
+      width: 44px;
+      height: 44px;
+      flex: 0 0 auto;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      display: grid;
+      place-items: center;
+      background: var(--chrome);
     }
-    h1 { font-size:20px; line-height:1.25; letter-spacing:-.3px; margin:0; }
-    h2 { font-size:14px; line-height:20px; margin:0 0 4px; }
-    .subtitle { color:var(--muted); margin-top:2px; font-size:13px; }
+    .brand-mark svg { width: 32px; height: 12px; display: block; }
+    h1 { font-size: 20px; font-weight: 650; line-height: 1.25; letter-spacing: -0.02em; margin: 0; }
+    h2 { font-size: 14px; font-weight: 600; line-height: 20px; margin: 0 0 4px; }
+    .subtitle { color: var(--muted); margin-top: 2px; font-size: 13px; }
     .card {
-      background:var(--surface);
-      border:1px solid var(--line);
-      border-radius:12px;
-      padding:18px;
-      margin:12px 0;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--r-md);
+      padding: 18px;
+      margin: 12px 0;
     }
-    .field { margin-top:16px; }
-    .field:first-of-type { margin-top:12px; }
-    label { display:block; margin:0 0 5px; font-weight:600; font-size:13px; }
+    .field { margin-top: 16px; }
+    .field:first-of-type { margin-top: 12px; }
+    label { display: block; margin: 0 0 5px; font-weight: 600; font-size: 13px; }
     input[type=text], input[type=password], input[type=number], textarea, select {
-      width:100%;
-      min-height:34px;
-      padding:7px 10px;
-      border:1px solid var(--line);
-      border-radius:6px;
-      font:13px/1.45 "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      width: 100%;
+      min-height: 36px;
+      padding: 7px 10px;
+      border: 1px solid var(--line);
+      border-radius: var(--r-sm);
+      font: 13px/1.45 "Geist Mono", "SF Mono", "JetBrains Mono", Menlo, ui-monospace, monospace;
       font-variant-numeric: tabular-nums;
-      background:var(--surface-soft);
-      color:var(--ink);
+      background: var(--surface-soft);
+      color: var(--ink);
+      transition: background-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1),
+        border-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1),
+        color 120ms ease-out;
     }
-    select { font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-    textarea { min-height:88px; resize:vertical; }
-    input:focus, textarea:focus, select:focus, button:focus-visible, summary:focus-visible {
-      outline:none;
-      box-shadow:0 0 0 2px #fff, 0 0 0 4px var(--accent);
+    select {
+      font-family: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+    }
+    textarea { min-height: 88px; resize: vertical; }
+    input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible, a:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
     }
     button {
-      min-height:34px;
-      padding:0 12px;
-      border:1px solid var(--line);
-      background:var(--surface);
-      border-radius:6px;
-      color:var(--ink);
-      font-weight:600;
-      cursor:pointer;
+      min-height: 36px;
+      padding: 0 14px;
+      border: 1px solid var(--line);
+      background: var(--raised);
+      border-radius: var(--r-sm);
+      color: var(--ink);
+      font: 600 13px/1 "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      cursor: pointer;
+      transition: background-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1),
+        border-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1),
+        color 120ms ease-out;
     }
-    button:hover { border-color:var(--accent); }
-    button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
-    button.primary:hover { filter:brightness(1.06); }
-    .hint { color:var(--muted); font-size:12px; line-height:1.45; margin-top:4px; }
-    .switch-row { display:grid; grid-template-columns:22px 1fr; gap:2px 8px; align-items:start; padding:13px 0; border-top:1px solid var(--line); }
-    .switch-row:first-of-type { border-top:0; }
-    .switch-row input { margin-top:4px; }
-    .switch-row label { margin:0; }
-    .switch-row .hint { grid-column:2; }
-    .badge { display:inline-block; margin-left:6px; padding:1px 6px; border-radius:999px; background:#f2f2f2; color:#666; font-size:10px; font-weight:700; vertical-align:1px; }
-    .section-copy { color:var(--muted); font-size:12px; line-height:1.5; margin:4px 0 10px; }
+    button:hover { background: var(--raised-hover); border-color: var(--primary); }
+    button.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--on-primary);
+    }
+    button.primary:hover {
+      background: var(--primary-hover);
+      border-color: var(--primary-hover);
+    }
+    .hint { color: var(--muted); font-size: 12px; line-height: 1.45; margin-top: 4px; }
+    .switch-row {
+      display: grid;
+      grid-template-columns: 22px 1fr;
+      gap: 2px 8px;
+      align-items: start;
+      padding: 13px 0;
+      border-top: 1px solid var(--line);
+    }
+    .switch-row:first-of-type { border-top: 0; }
+    .switch-row input { margin-top: 4px; accent-color: var(--primary); }
+    .switch-row label { margin: 0; }
+    .switch-row .hint { grid-column: 2; }
+    .surface-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 12px 0 8px;
+    }
+    .surface-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border: 1px solid var(--line);
+      border-radius: var(--r-full);
+      background: var(--raised);
+      color: var(--ink);
+      font-size: 12.5px;
+      font-weight: 500;
+    }
+    .surface-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: var(--r-full);
+      background: var(--ok);
+    }
+    .surface-pill.dynamic .surface-dot { background: var(--primary); }
+    .section-copy { color: var(--muted); font-size: 12.5px; line-height: 1.5; margin: 4px 0 10px; }
     .config-path {
-      margin-top:12px;
-      padding:10px 12px;
-      border:1px solid var(--line);
-      border-radius:6px;
-      background:var(--surface-soft);
-      font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
-      overflow-wrap:anywhere;
+      margin-top: 12px;
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--r-sm);
+      background: var(--surface-soft);
+      font: 12.5px/1.5 "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      overflow-wrap: anywhere;
     }
     .config-example {
-      margin:12px 0 0;
-      padding:12px;
-      border:1px solid var(--line);
-      border-radius:6px;
-      background:var(--surface-soft);
-      font:12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
-      white-space:pre-wrap;
-      overflow-wrap:anywhere;
+      margin: 12px 0 0;
+      padding: 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--r-sm);
+      background: var(--surface-soft);
+      font: 12px/1.45 "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
     }
-    .text-link { display:inline-block; margin-top:10px; color:var(--accent); font-weight:600; text-decoration:none; }
-    .text-link:hover { text-decoration:underline; }
-    .actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:16px; }
-    .page-actions { justify-content:flex-end; margin-top:18px; }
-    .status-box { margin-top:12px; font-size:13px; padding:10px 12px; border-radius:6px; background:#f5f5f5; }
-    .status-box:empty { display:none; }
-    .status-box a { color:var(--accent); font-weight:600; }
-    .ok { color:#107d32; }
-    .err { color:#d8001b; white-space:pre-line; }
+    .text-link { display: inline-block; margin-top: 10px; color: var(--primary); font-weight: 600; text-decoration: none; }
+    .text-link:hover { text-decoration: underline; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 16px; }
+    .page-actions { justify-content: flex-end; margin-top: 18px; }
+    .status-box {
+      margin-top: 12px;
+      font-size: 13px;
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--r-sm);
+      background: var(--raised);
+      color: var(--ink);
+    }
+    .status-box:empty { display: none; }
+    .status-box a { color: var(--primary); font-weight: 600; }
+    .ok { color: var(--ok); background: var(--ok-soft); border-color: var(--ok); }
+    .err { color: var(--err); background: var(--err-soft); border-color: var(--err); white-space: pre-line; }
     @media (max-width: 520px) {
-      body { padding:20px 12px 40px; }
-      .card { padding:16px; }
+      body { padding: 20px 12px 40px; }
+      .card { padding: 16px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
     }
   </style>
 </head>
 <body>
   <div class="hero">
-    <div class="brand-mark" aria-hidden="true">MM</div>
+    <div class="brand-mark" aria-hidden="true">
+      <svg viewBox="4 0 92 32" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="mmOptLogoGrad" x1="10" y1="16" x2="90" y2="16" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="var(--logo-1)" />
+            <stop offset="33.3%" stop-color="var(--logo-2)" />
+            <stop offset="66.7%" stop-color="var(--logo-3)" />
+            <stop offset="100%" stop-color="var(--logo-4)" />
+          </linearGradient>
+        </defs>
+        <path d="M10 27V15a10 10 0 0 1 20 0v12M30 15a10 10 0 0 1 20 0v12M50 15a10 10 0 0 1 20 0v12M70 15a10 10 0 0 1 20 0v12" stroke="url(#mmOptLogoGrad)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </div>
     <div>
       <h1 id="title">mmmux · Settings</h1>
       <div id="subtitle" class="subtitle">Connect web AI conversations to your local mmmux workspace.</div>
@@ -143,7 +291,7 @@
     <h2 id="title_diagnostics">Connection check</h2>
     <div class="hint" id="hint_diagnostics"></div>
     <div class="actions">
-      <button id="test">Test connection</button>
+      <button id="test" type="button">Test connection</button>
     </div>
     <div id="connectionStatus" class="status-box"></div>
   </section>
@@ -179,13 +327,22 @@
   <section class="card">
     <h2 id="title_general">General</h2>
     <div class="field">
-      <label id="lab_locale">Language</label>
+      <label id="lab_locale" for="uiLocale">Language</label>
       <select id="uiLocale">
         <option value="en">English</option>
         <option value="zh">简体中文</option>
         <option value="ja">日本語</option>
       </select>
       <div class="hint" id="hint_locale"></div>
+    </div>
+    <div class="field">
+      <label id="lab_theme" for="themePreference">Appearance</label>
+      <select id="themePreference">
+        <option id="opt_theme_system" value="system">System</option>
+        <option id="opt_theme_light" value="light">Light</option>
+        <option id="opt_theme_dark" value="dark">Dark</option>
+      </select>
+      <div class="hint" id="hint_theme"></div>
     </div>
 
     <div class="switch-row">
@@ -195,23 +352,24 @@
     </div>
   </section>
 
-  <section class="card">
-    <h2><span id="title_experimental">Experimental features</span><span id="experimental_badge" class="badge">EXPERIMENTAL</span></h2>
-    <div class="hint" id="hint_experimental"></div>
-    <div class="switch-row">
-      <input type="checkbox" id="experimentalZAiEnabled">
-      <label id="lab_experimental_zai" for="experimentalZAiEnabled">Enable chat.z.ai integration</label>
-      <div class="hint" id="hint_experimental_zai"></div>
+  <section class="card" id="supportedSurfacesCard">
+    <h2 id="title_surfaces">Supported AI Surfaces &amp; Wake Delivery</h2>
+    <div class="hint" id="hint_surfaces"></div>
+    <div class="surface-pills" aria-label="Supported AI surfaces">
+      <span class="surface-pill"><span class="surface-dot" aria-hidden="true"></span>ChatGPT</span>
+      <span class="surface-pill"><span class="surface-dot" aria-hidden="true"></span>Claude</span>
+      <span class="surface-pill"><span class="surface-dot" aria-hidden="true"></span>Gemini</span>
+      <span class="surface-pill dynamic"><span class="surface-dot" aria-hidden="true"></span>Grok</span>
     </div>
-    <div class="switch-row">
-      <input type="checkbox" id="experimentalDeepSeekEnabled">
-      <label id="lab_experimental_deepseek" for="experimentalDeepSeekEnabled">Enable chat.deepseek.com integration</label>
-      <div class="hint" id="hint_experimental_deepseek"></div>
-    </div>
-    <div class="switch-row">
-      <input type="checkbox" id="experimentalGeminiEnabled">
-      <label id="lab_experimental_gemini" for="experimentalGeminiEnabled">Enable gemini.google.com integration</label>
-      <div class="hint" id="hint_experimental_gemini"></div>
+    <div class="hint" id="note_surfaces"></div>
+    <div class="field">
+      <label id="lab_wake_mode" for="defaultWakeMode">Default Wake delivery mode</label>
+      <select id="defaultWakeMode">
+        <option id="opt_wake_draft" value="semi_auto_draft">Draft in input (Safe)</option>
+        <option id="opt_wake_auto" value="auto_send_when_idle">Auto-send when idle</option>
+        <option id="opt_wake_notify" value="notify_only">Notify only</option>
+      </select>
+      <div class="hint" id="hint_wake_mode"></div>
     </div>
   </section>
 
@@ -222,54 +380,54 @@
       <div class="hint" id="hint_reset_templates"></div>
     </div>
     <div class="field">
-      <label id="lab_wake">Completion message template</label>
+      <label id="lab_wake" for="template">Completion message template</label>
       <textarea id="template">{agent} · {pane} · {status} · {output}</textarea>
       <div class="hint" id="hint_wake"></div>
     </div>
     <div class="field">
-      <label id="lab_manual_continue">Continue message</label>
+      <label id="lab_manual_continue" for="manualContinueMessage">Continue message</label>
       <textarea id="manualContinueMessage"></textarea>
       <div class="hint" id="hint_manual_continue"></div>
     </div>
     <div class="field">
-      <label id="lab_tick">Progress check interval</label>
+      <label id="lab_tick" for="progressTickSec">Progress check interval</label>
       <input type="number" id="progressTickSec" min="0" step="1">
       <div class="hint" id="hint_tick"></div>
     </div>
     <div class="field">
-      <label id="lab_fallback">Unchanged-status interval</label>
+      <label id="lab_fallback" for="progressFallbackSec">Unchanged-status interval</label>
       <input type="number" id="progressFallbackSec" min="0" step="1">
       <div class="hint" id="hint_fallback"></div>
     </div>
     <div class="field">
-      <label id="lab_progress">Working message template</label>
+      <label id="lab_progress" for="progressTemplate">Working message template</label>
       <textarea id="progressTemplate">{agent} still running {pane} ({status})</textarea>
       <div class="hint" id="hint_progress"></div>
     </div>
   </section>
 
-    <section class="card">
-      <h2 id="title_hub_sse">Hub SSE Wake Router</h2>
-      <div class="hint" id="hint_hub_sse">Subscribe to Hub /api/v2/events/stream and route terminal Wake events into bound WebChat tabs.</div>
-      <div class="switch-row">
-        <input type="checkbox" id="hubSseEnabled">
-        <label id="lab_hub_sse_enabled" for="hubSseEnabled">Enable Hub SSE live Wake subscription</label>
-      </div>
-      <div class="field">
-        <label id="lab_hub_sse_url" for="hubSseBaseUrl">Hub Base URL</label>
-        <input type="text" id="hubSseBaseUrl" placeholder="https://app.mmmux.com" autocomplete="off" spellcheck="false">
-      </div>
-      <div class="field">
-        <label id="lab_hub_sse_tenant" for="hubSseTenantId">Tenant ID</label>
-        <input type="text" id="hubSseTenantId" placeholder="ten_default" autocomplete="off" spellcheck="false">
-      </div>
-      <div class="actions">
-        <button id="saveHubSse" type="button">Save &amp; Connect Hub SSE</button>
-      </div>
-      <div id="hubSseStatus" class="status-box" aria-live="polite"></div>
-    </section>
+  <section class="card">
+    <h2 id="title_hub_sse">Hub SSE Wake Router</h2>
+    <div class="hint" id="hint_hub_sse">Subscribe to Hub /api/v2/events/stream and route terminal Wake events into bound WebChat tabs.</div>
+    <div class="switch-row">
+      <input type="checkbox" id="hubSseEnabled">
+      <label id="lab_hub_sse_enabled" for="hubSseEnabled">Enable Hub SSE live Wake subscription</label>
+    </div>
+    <div class="field">
+      <label id="lab_hub_sse_url" for="hubSseBaseUrl">Hub Base URL</label>
+      <input type="text" id="hubSseBaseUrl" placeholder="https://app.mmmux.com" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="field">
+      <label id="lab_hub_sse_tenant" for="hubSseTenantId">Tenant ID</label>
+      <input type="text" id="hubSseTenantId" placeholder="ten_default" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="actions">
+      <button id="saveHubSse" type="button">Save &amp; Connect Hub SSE</button>
+    </div>
+    <div id="hubSseStatus" class="status-box" aria-live="polite"></div>
+  </section>
 
-    <section class="card">
+  <section class="card">
     <h2 id="title_runtime_config">Local config.json</h2>
     <div class="section-copy" id="hint_runtime_config"></div>
     <div class="config-path">~/.config/mmmux/config.json</div>
@@ -291,7 +449,7 @@
   </section>
 
   <div class="actions page-actions">
-    <button class="primary" id="save">Save settings</button>
+    <button class="primary" id="save" type="button">Save settings</button>
   </div>
   <div id="status" class="status-box"></div>
 

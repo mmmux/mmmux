@@ -1174,102 +1174,19 @@ function createWakeContentHarness(options = {}) {
 }
 
 test(
-  "user invalidates hot-disabled broadcast and in-flight registration | Given Gemini and Z.ai tabs with in-flight registrations | When the experimental site is disabled mid-flight and even re-enabled before resume | Then disabled tabs receive the broadcast, old registrations commit nothing, and Z.ai/DeepSeek still bind without account_ref",
+  "user sees retired z.ai/deepseek rejected and core Gemini registering out of the box | Given background.js with core Gemini and retired z.ai/deepseek | When h2w_register runs across Gemini, z.ai, and DeepSeek | Then Gemini registers with account_ref out of the box while retired z.ai and DeepSeek fail closed",
   { timeout: 10000 },
   async () => {
-    const observePause = createDeferred();
     const geminiTab = { id: 101, url: "https://gemini.google.com/app/0123456789abcdef" };
     const zaiTab = { id: 102, url: "https://chat.z.ai/c/zai-1" };
     const deepseekTab = { id: 103, url: "https://chat.deepseek.com/a/chat/s/ds-1" };
 
     const bg = createBackgroundHarness({
-      cfg: {
-        experimentalGeminiEnabled: false,
-        experimentalZAiEnabled: true,
-        experimentalDeepSeekEnabled: true,
-      },
       tabs: [geminiTab, zaiTab, deepseekTab],
-      observeBrowserConversation: async (args, real) => {
-        if (args.provider === "gemini") {
-          await observePause.promise;
-        }
-        return real(args);
-      },
     });
 
-    // Already-disabled Gemini tab still receives h2w_automation_changed on broadcast.
-    await bg.api.notifyAutomationChanged();
-    assert.ok(
-      bg.sentTabMessages.some((m) => m.tabId === 101 && m.message?.type === "h2w_automation_changed"),
-      "notifyAutomationChanged must reach already-disabled experimental tabs",
-    );
-
-    // Z.ai and DeepSeek still register & bind cleanly without account_ref when enabled.
-    const zaiReg = await bg.api.dispatchMessage(
-      {
-        type: "h2w_register",
-        site: "z.ai",
-        url: zaiTab.url,
-        convKey: zaiTab.url,
-        registrationInstanceId: "inst-zai",
-        documentGeneration: 1,
-        registrationAttempt: 1,
-      },
-      { tab: { id: 102, url: zaiTab.url }, frameId: 0, documentLifecycle: "active" },
-    );
-    assert.equal(zaiReg.bound, false);
-    assert.equal(zaiReg.error, undefined);
-
-    // Z.ai paused during h2w_register (no account_ref) invalidates on disable + re-enable and leaves bindings untouched.
-    const zaiLoadPause = createDeferred();
-    const zaiPauseBg = createBackgroundHarness({
-      cfg: { experimentalZAiEnabled: true },
-      tabs: [zaiTab],
-      loadBindings: async () => zaiLoadPause.promise,
-      bindings: {
-        existing: { convKey: "https://chat.z.ai/c/existing", workspace_id: "ws-e", pane: "p1", site: "z.ai" },
-      },
-    });
-    const zaiPausedReg = zaiPauseBg.api.dispatchMessage(
-      {
-        type: "h2w_register",
-        site: "z.ai",
-        url: zaiTab.url,
-        convKey: zaiTab.url,
-        registrationInstanceId: "inst-zai-pause",
-        documentGeneration: 1,
-        registrationAttempt: 1,
-      },
-      { tab: { id: 102, url: zaiTab.url }, frameId: 0, documentLifecycle: "active" },
-    );
-    await flushMicrotasks(10);
-    await zaiPauseBg.api.dispatchMessage({ type: "h2w_set_config", config: { experimentalZAiEnabled: false } });
-    await zaiPauseBg.api.dispatchMessage({ type: "h2w_set_config", config: { experimentalZAiEnabled: true } });
-    zaiLoadPause.resolve(zaiPauseBg.api.getStoredBindings());
-    const zaiStaleResp = await zaiPausedReg;
-    assert.equal(zaiStaleResp.ok, false);
-    assert.equal(zaiStaleResp.error, "experimental-site-disabled");
-    assert.deepEqual(Object.keys(zaiPauseBg.api.getStoredBindings()), ["existing"]);
-
-    // DeepSeek registers cleanly without account_ref as well.
-    const dsReg = await bg.api.dispatchMessage(
-      {
-        type: "h2w_register",
-        site: "deepseek",
-        url: deepseekTab.url,
-        convKey: deepseekTab.url,
-        registrationInstanceId: "inst-ds",
-        documentGeneration: 1,
-        registrationAttempt: 1,
-      },
-      { tab: { id: 103, url: deepseekTab.url }, frameId: 0, documentLifecycle: "active" },
-    );
-    assert.equal(dsReg.bound, false);
-    assert.equal(dsReg.error, undefined);
-
-    // Enable Gemini, start registration, pause mid-observe, then hot-disable AND re-enable before resume.
-    await bg.api.dispatchMessage({ type: "h2w_set_config", config: { experimentalGeminiEnabled: true } });
-    const pendingReg = bg.api.dispatchMessage(
+    // Core Gemini registers cleanly without any experimental flag.
+    const gemReg = await bg.api.dispatchMessage(
       {
         type: "h2w_register",
         site: "gemini",
@@ -1282,36 +1199,26 @@ test(
       },
       { tab: { id: 101, url: geminiTab.url }, frameId: 0, documentLifecycle: "active" },
     );
-    await flushMicrotasks(10);
-
-    await bg.api.dispatchMessage({ type: "h2w_set_config", config: { experimentalGeminiEnabled: false } });
-    assert.equal(bg.api.browserTabScopes.has(101), false);
-    // Re-enable before the paused observe resumes: old request MUST stay invalid.
-    await bg.api.dispatchMessage({ type: "h2w_set_config", config: { experimentalGeminiEnabled: true } });
-
-    observePause.resolve();
-    const staleResp = await pendingReg;
-    assert.equal(staleResp.ok, false);
-    assert.equal(staleResp.error, "experimental-site-disabled");
-    assert.equal(bg.api.browserTabScopes.has(101), false);
-    assert.equal(bg.api.browserSessionTargets.size, 0);
-
-    // Fresh registration after re-enable succeeds.
-    const freshResp = await bg.api.dispatchMessage(
-      {
-        type: "h2w_register",
-        site: "gemini",
-        url: geminiTab.url,
-        convKey: geminiTab.url,
-        accountNativeIdentity: "google-acct-1",
-        registrationInstanceId: "inst-gem",
-        documentGeneration: 1,
-        registrationAttempt: 2,
-      },
-      { tab: { id: 101, url: geminiTab.url }, frameId: 0, documentLifecycle: "active" },
-    );
-    assert.equal(freshResp.browser_account_ref, "bra_google-acct-1");
+    assert.equal(gemReg.browser_account_ref, "bra_google-acct-1");
     assert.equal(bg.api.browserTabScopes.has(101), true);
+
+    // Retired z.ai and DeepSeek fail closed.
+    for (const [site, tab] of [["z.ai", zaiTab], ["deepseek", deepseekTab]]) {
+      const res = await bg.api.dispatchMessage(
+        {
+          type: "h2w_register",
+          site,
+          url: tab.url,
+          convKey: tab.url,
+          registrationInstanceId: `inst-${site}`,
+          documentGeneration: 1,
+          registrationAttempt: 1,
+        },
+        { tab: { id: tab.id, url: tab.url }, frameId: 0, documentLifecycle: "active" },
+      );
+      assert.equal(res.ok, false);
+      assert.equal(res.error, "experimental-site-disabled");
+    }
   },
 );
 
@@ -1340,52 +1247,10 @@ test(
 );
 
 test(
-  "user gets no page mutation when experimental site is disabled during insert | Given Gemini MAIN-world insert and Z.ai JSON bridge in flight | When hot-disabled during insert and re-enabled | Then no further insert, submit click, Enter, or strip mutation happens",
+  "user gets no page mutation when experimental JSON bridge is disabled during insert | Given Z.ai and DeepSeek JSON bridges paused mid-flight | When hot-disabled during insert and re-enabled | Then no further insert, submit click, or Enter mutation happens",
   { timeout: 10000 },
   async () => {
-    // 1. Background rejects h2w_insert_main and h2w_submit_main when disabled.
-    const bg = createBackgroundHarness({
-      cfg: { experimentalGeminiEnabled: false },
-      tabs: [{ id: 201, url: "https://gemini.google.com/app/0123456789abcde2" }],
-    });
-    const bgInsertResp = await bg.api.dispatchMessage(
-      { type: "h2w_insert_main", site: "gemini", text: "hello", selector: "div.ql-editor" },
-      { tab: { id: 201, url: "https://gemini.google.com/app/0123456789abcde2" } },
-    );
-    assert.equal(bgInsertResp.ok, false);
-    assert.equal(bgInsertResp.error, "experimental-site-disabled");
-    assert.equal(bg.executeScriptCalls.length, 0);
-
-    // 2. wake.js paused in insertMainWorld on Gemini: disable + re-enable before insert resolves.
-    const insertDeferred = createDeferred();
-    const wake = createWakeContentHarness({
-      site: "gemini",
-      initialEnabled: true,
-      insertMainDeferred: insertDeferred,
-      automationStateEnabled: true,
-    });
-    await flushMicrotasks(12);
-
-    const wakePromise = wake.dispatchContentMessage({
-      type: "h2w_wake",
-      data: { template: "hello gemini", manual: true },
-    });
-    await flushMicrotasks(12);
-    assert.equal(wake.insertMainCalls.length, 1);
-
-    await wake.setExperimentalEnabled(false);
-    await wake.setExperimentalEnabled(true);
-    insertDeferred.resolve({ ok: false, error: "late" });
-    const wakeResult = await wakePromise;
-    await wake.timers.advanceBy(5000);
-
-    assert.equal(wakeResult.ok, false);
-    assert.equal(wake.insertMainCalls.length, 1);
-    assert.equal(wake.submitMainCalls.length, 0);
-    assert.equal(wake.sendButtonClicks.length, 0);
-    assert.equal(wake.enterEvents.length, 0);
-
-    // 3. json-bridge.js paused in ensureCatalog: disable must NOT fall back to sendRaw(userText).
+    // 1. json-bridge.js paused in ensureCatalog: disable must NOT fall back to sendRaw(userText).
     const catDeferred = createDeferred();
     const jb = createContentBridgeAndBaseHarness({
       site: "z.ai",
@@ -1407,7 +1272,7 @@ test(
     assert.equal(jb.dispatchedEvents.length, 0);
     assert.equal(jb.formSubmitCalls.length, 0);
 
-    // 4. json-bridge.js sendRaw paused during its 420ms pre-send delay: disable + re-enable before 420ms.
+    // 2. json-bridge.js sendRaw paused during its 420ms pre-send delay: disable + re-enable before 420ms.
     const jbSendRaw = createContentBridgeAndBaseHarness({
       site: "deepseek",
       initialEnabled: true,
@@ -1463,25 +1328,19 @@ test(
 );
 
 test(
-  "user gets zero page wake when disabled during manual continue | Given Z.ai manual continue direct and judge paused mid-flight | When hot-disabled and re-enabled before resume | Then manual continue fails closed and sends zero h2w_wake messages",
+  "user gets zero page wake when retired z.ai site requests manual continue | Given a retired z.ai tab calling h2w_manual_continue | When direct and judge actions run | Then both fail closed with zero h2w_wake messages",
   { timeout: 10000 },
   async () => {
-    const bindingsDeferred = createDeferred();
-    const judgeDeferred = createDeferred();
     const zaiUrl = "https://chat.z.ai/c/manual-1";
-
     const bg = createBackgroundHarness({
-      cfg: { experimentalZAiEnabled: true },
       tabs: [{ id: 301, url: zaiUrl }],
-      loadBindings: async () => bindingsDeferred.promise,
-      fetchLlmJudge: async () => judgeDeferred.promise,
     });
 
-    const directPromise = bg.api.dispatchMessage(
+    const directResp = await bg.api.dispatchMessage(
       { type: "h2w_manual_continue", action: "direct", convKey: zaiUrl, site: "z.ai" },
       { tab: { id: 301, url: zaiUrl } },
     );
-    const judgePromise = bg.api.dispatchMessage(
+    const judgeResp = await bg.api.dispatchMessage(
       {
         type: "h2w_manual_continue",
         action: "judge",
@@ -1492,18 +1351,7 @@ test(
       },
       { tab: { id: 301, url: zaiUrl } },
     );
-    await flushMicrotasks(12);
 
-    await bg.api.dispatchMessage({ type: "h2w_set_config", config: { experimentalZAiEnabled: false } });
-    await bg.api.dispatchMessage({ type: "h2w_set_config", config: { experimentalZAiEnabled: true } });
-
-    bindingsDeferred.resolve({
-      "k1": { convKey: zaiUrl, workspace_id: "ws-1", pane: "p1", tabId: 301, site: "z.ai" },
-    });
-    judgeDeferred.resolve({ ok: true, content: "CONTINUE: keep going" });
-
-    const directResp = await directPromise;
-    const judgeResp = await judgePromise;
     assert.equal(directResp.ok, false);
     assert.equal(directResp.error, "experimental-site-disabled");
     assert.equal(judgeResp.ok, false);
@@ -1516,16 +1364,12 @@ test(
 );
 
 test(
-  "user gets cached dispatch rejected and cache purged on hot-disable | Given cached Gemini browserSessionTargets and Z.ai binding paused mid-dispatch | When hot-disabled and re-enabled | Then cached targets are cleared and zero actuation or wake messages hit the page",
+  "user sees retired z.ai wake route rejected while core Gemini stays intact | Given a cached Gemini scope and a retired z.ai wake binding | When routeWakeAttempt runs for z.ai and legacy flags are written | Then z.ai wake fails closed and Gemini stays active",
   { timeout: 10000 },
   async () => {
     const geminiUrl = "https://gemini.google.com/app/0123456789abcde3";
     const zaiUrl = "https://chat.z.ai/c/zai-cached";
-    const tabsGetDeferred = createDeferred();
-    const runtimeGateDeferred = createDeferred();
-
     const bg = createBackgroundHarness({
-      cfg: { experimentalGeminiEnabled: true, experimentalZAiEnabled: true },
       tabs: [
         { id: 401, url: geminiUrl, status: "complete" },
         { id: 402, url: zaiUrl, status: "complete" },
@@ -1543,65 +1387,30 @@ test(
           accountRef: "bra_g1",
         }],
       ],
-      tabsGet: async (tabId) => {
-        if (tabId === 401) return tabsGetDeferred.promise;
-        return { id: tabId, url: zaiUrl };
-      },
-      automationRuntimeGate: async () => runtimeGateDeferred.promise,
     });
 
-    const actuationPromise = bg.api.handleBrowserActuation({
-      actuation_id: "ba_0000000000000001",
-      dispatch_id: "bd_" + "a".repeat(64),
-      protocol: "herdr-browser-actuation/v1",
-      operation: "mmmux.browser_dispatch.submit",
-      expected_generation: 1,
-      params: {
-        provider: "gemini",
-        session_ref: "br_gem_1",
-        message: "hello cached gemini",
-      },
+    await bg.api.dispatchMessage({
+      type: "h2w_set_config",
+      config: { experimentalGeminiEnabled: false, experimentalZAiEnabled: false },
     });
-    const routePromise = bg.api.routeWakeAttempt(
+    assert.equal(bg.api.browserTabScopes.has(401), true);
+    assert.equal(bg.api.browserSessionTargets.has("br_gem_1"), true);
+
+    const routeResp = await bg.api.routeWakeAttempt(
       { convKey: zaiUrl, tabId: 402, site: "z.ai", workspace_id: "ws-1", pane: "p1" },
       { status: "idle", output: "" },
       "Wake",
       null,
       { ownTask: true },
     );
-    await flushMicrotasks(12);
-
-    // Hot-disable both and re-enable before paused awaits resolve.
-    await bg.api.dispatchMessage({
-      type: "h2w_set_config",
-      config: { experimentalGeminiEnabled: false, experimentalZAiEnabled: false },
-    });
-    assert.equal(bg.api.browserTabScopes.has(401), false);
-    assert.equal(bg.api.browserSessionTargets.has("br_gem_1"), false);
-
-    await bg.api.dispatchMessage({
-      type: "h2w_set_config",
-      config: { experimentalGeminiEnabled: true, experimentalZAiEnabled: true },
-    });
-
-    tabsGetDeferred.resolve({ id: 401, url: geminiUrl });
-    runtimeGateDeferred.resolve({ ok: true });
-    await actuationPromise;
-    const routeResp = await routePromise;
-
     assert.equal(routeResp.ok, false);
     assert.equal(routeResp.error, "experimental-site-disabled");
-    assert.equal(
-      bg.sentTabMessages.filter((m) => m.message?.type === "h2w_browser_actuation" || m.message?.type === "h2w_wake").length,
-      0,
-    );
-    assert.equal(bg.actuationEvidencePosts.length, 1);
-    assert.equal(bg.actuationEvidencePosts[0].evidence.result.error, "experimental_site_disabled");
+    assert.equal(bg.sentTabMessages.filter((m) => m.message?.type === "h2w_wake").length, 0);
   },
 );
 
 test(
-  "user keeps ChatGPT, Claude, and Grok unaffected when experimental sites are hot-disabled | Given active core and dynamic provider scopes, session targets, and bindings | When Gemini and Z.ai are hot-disabled | Then ChatGPT, Claude, and Grok scopes, targets, and manual continue remain intact",
+  "user keeps core Gemini scopes intact even when legacy experimental flags are sent | Given active ChatGPT, Claude, Grok, and Gemini scopes and targets | When h2w_set_config receives retired experimental flags set to false | Then all 4 providers stay active and legacy flag keys are ignored",
   { timeout: 10000 },
   async () => {
     const gptUrl = "https://chatgpt.com/c/gpt-1";
@@ -1610,7 +1419,6 @@ test(
     const gemUrl = "https://gemini.google.com/app/0123456789abcde4";
 
     const bg = createBackgroundHarness({
-      cfg: { experimentalGeminiEnabled: true, experimentalZAiEnabled: true },
       tabs: [
         { id: 501, url: gptUrl },
         { id: 502, url: claudeUrl },
@@ -1639,8 +1447,8 @@ test(
       config: { experimentalGeminiEnabled: false, experimentalZAiEnabled: false },
     });
 
-    assert.equal(bg.api.browserTabScopes.has(504), false);
-    assert.equal(bg.api.browserSessionTargets.has("br_gem"), false);
+    assert.equal(bg.api.browserTabScopes.has(504), true);
+    assert.equal(bg.api.browserSessionTargets.has("br_gem"), true);
     assert.equal(bg.api.browserTabScopes.has(501), true);
     assert.equal(bg.api.browserTabScopes.has(502), true);
     assert.equal(bg.api.browserTabScopes.has(503), true);
@@ -1661,38 +1469,22 @@ test(
 );
 
 test(
-  "user can register Gemini tab after enabling experimental site that started disabled | Given Gemini wake.js loaded while experimentalGeminiEnabled is false | When enabled later via storage change or broadcast | Then startup registration runs once and h2w_get_convkey returns the registered session",
+  "user registers Gemini tab immediately out of the box without experimental toggles | Given Gemini wake.js loaded with no experimentalStorageFlag | When startup runs | Then hello and register fire once immediately and h2w_get_convkey returns the registered session",
   { timeout: 10000 },
   async () => {
-    for (const mode of ["storage", "broadcast"]) {
-      const wake = createWakeContentHarness({
-        site: "gemini",
-        initialEnabled: false,
-      });
-      await flushMicrotasks(12);
+    const wake = createWakeContentHarness({
+      site: "gemini",
+      initialEnabled: false,
+    });
+    await flushMicrotasks(24);
+    await wake.timers.advanceBy(200);
+    await flushMicrotasks(24);
 
-      assert.equal(wake.sendBgCalls.filter((m) => m.type === "h2w_hello").length, 0);
-      assert.equal(wake.sendBgCalls.filter((m) => m.type === "h2w_register").length, 0);
-      const disabledInfo = await wake.dispatchContentMessage({ type: "h2w_get_convkey" });
-      assert.equal(disabledInfo.browserSessionRef ?? null, null);
-      assert.notEqual(disabledInfo.error, "no-listener");
-
-      if (mode === "storage") {
-        await wake.setExperimentalEnabled(true, { viaStorage: true, viaBroadcast: false });
-        // Duplicate enable must not re-run startup hello/register.
-        await wake.setExperimentalEnabled(true, { viaStorage: true, viaBroadcast: true });
-      } else {
-        await wake.setExperimentalEnabled(true, { viaStorage: false, viaBroadcast: true });
-        await wake.setExperimentalEnabled(true, { viaStorage: true, viaBroadcast: true });
-      }
-      await flushMicrotasks(12);
-
-      assert.equal(wake.sendBgCalls.filter((m) => m.type === "h2w_hello").length, 1);
-      assert.equal(wake.sendBgCalls.filter((m) => m.type === "h2w_register").length, 1);
-      const enabledInfo = await wake.dispatchContentMessage({ type: "h2w_get_convkey" });
-      assert.equal(enabledInfo.browserSessionRef, "br_sess_1");
-      assert.equal(enabledInfo.browserGeneration, 1);
-    }
+    assert.equal(wake.sendBgCalls.filter((m) => m.type === "h2w_hello").length, 1);
+    assert.equal(wake.sendBgCalls.filter((m) => m.type === "h2w_register").length, 1);
+    const info = await wake.dispatchContentMessage({ type: "h2w_get_convkey" });
+    assert.equal(info.browserSessionRef, "br_sess_1");
+    assert.equal(info.browserGeneration, 1);
   },
 );
 
@@ -1885,29 +1677,16 @@ test(
     const convInfo2 = await wake2.dispatchContentMessage({ type: "h2w_get_convkey" });
     assert.equal(convInfo2.browserSessionRef, "br_sess_1");
 
-    // 3. runDeferredExperimentalWakeStartup cancelled mid-registerCurrentConversation re-registers once on re-enable.
-    const staleRegDeferred = createDeferred();
-    const wake3 = createWakeContentHarness({
+    // 3. Gemini now has experimentalStorageFlag: null so it registers immediately on startup without toggles.
+    const gemWake = createWakeContentHarness({
       site: "gemini",
       initialEnabled: false,
-      registerDeferreds: [staleRegDeferred],
     });
-    await flushMicrotasks(12);
-    await wake3.setExperimentalEnabled(true);
     await flushMicrotasks(24);
-    assert.equal(wake3.sendBgCalls.filter((m) => m.type === "h2w_register").length, 1);
-
-    await wake3.setExperimentalEnabled(false);
-    await wake3.setExperimentalEnabled(true);
+    await gemWake.timers.advanceBy(200);
     await flushMicrotasks(24);
-    assert.equal(wake3.sendBgCalls.filter((m) => m.type === "h2w_register").length, 2);
-
-    staleRegDeferred.resolve({ ok: false, error: "experimental-site-disabled" });
-    await wake3.setExperimentalEnabled(true);
-    await flushMicrotasks(12);
-
-    assert.equal(wake3.sendBgCalls.filter((m) => m.type === "h2w_register").length, 2);
-    const convInfo3 = await wake3.dispatchContentMessage({ type: "h2w_get_convkey" });
+    assert.equal(gemWake.sendBgCalls.filter((m) => m.type === "h2w_register").length, 1);
+    const convInfo3 = await gemWake.dispatchContentMessage({ type: "h2w_get_convkey" });
     assert.equal(convInfo3.browserSessionRef, "br_sess_1");
   },
 );

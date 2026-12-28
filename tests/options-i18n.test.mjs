@@ -125,3 +125,24 @@ test("user keeps default templates aligned with the selected language | Given lo
   assert.match(optionsJs, /\$\("resetTemplates"\)\.addEventListener\("click"/);
   assert.match(optionsJs, /resetTemplateFields\(\)/);
 });
+
+test("user configures supported AI surfaces, theme, and wake delivery without experimental toggles | Given updated Options page and script | When rendered | Then experimental prompt-injection toggles are removed and 4-arch mark, surfaces, theme, and wake mode controls exist", () => {
+  for (const retired of [
+    "experimentalZAiEnabled",
+    "experimentalDeepSeekEnabled",
+    "experimentalGeminiEnabled",
+    "title_experimental",
+  ]) {
+    assert.doesNotMatch(optionsHtml, new RegExp(`id="${retired}"`));
+    assert.doesNotMatch(optionsJs, new RegExp(retired));
+  }
+  assert.match(optionsHtml, /viewBox="4 0 92 32"/);
+  assert.doesNotMatch(optionsHtml, /<div class="brand-mark"[^>]*>MM<\/div>/);
+  assert.match(optionsHtml, /id="themePreference"/);
+  assert.match(optionsHtml, /id="defaultWakeMode"/);
+  assert.match(optionsHtml, /ChatGPT/);
+  assert.match(optionsHtml, /Claude/);
+  assert.match(optionsHtml, /Gemini/);
+  assert.match(optionsHtml, /Grok/);
+  assert.doesNotMatch(optionsHtml, /backdrop-filter/);
+});

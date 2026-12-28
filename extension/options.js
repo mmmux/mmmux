@@ -9,12 +9,14 @@ import {
 } from "./mmmux-dual-engine.js";
 
 const $ = (id) => document.getElementById(id);
+const THEME_KEY = "mmmuxThemePreference";
+const DEFAULT_WAKE_MODE_KEY = "mmmuxDefaultWakeMode";
 const KEYS = [
   "mcpEndpointMode", "diyMcpEndpointUrl",
   "wakeTemplate", "progressTickSec", "progressFallbackSec",
   "progressTemplate", "manualContinueMessage", "automationMode", "enabled",
   "idleNudgeEnabled",
-  "experimentalZAiEnabled", "experimentalDeepSeekEnabled", "experimentalGeminiEnabled",
+  THEME_KEY, DEFAULT_WAKE_MODE_KEY,
 ];
 const TEMPLATE_FIELDS = [
   ["template", "wakeTemplate", "default_wake_template"],
@@ -37,6 +39,20 @@ function parseTickSec(v, fallback = 120) {
   if (!Number.isFinite(n)) return fallback;
   if (n <= 0) return 0;
   return Math.min(Math.floor(n), 86400);
+}
+
+function normalizeThemePreference(value) {
+  return value === "light" || value === "dark" ? value : "system";
+}
+
+function applyThemePreference(value) {
+  const pref = normalizeThemePreference(value);
+  const root = document.documentElement;
+  if (pref === "system") delete root.dataset.theme;
+  else root.dataset.theme = pref;
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) meta.setAttribute("content", pref === "system" ? "light dark" : pref);
+  if ($("themePreference")) $("themePreference").value = pref;
 }
 
 function applyI18n() {
@@ -73,15 +89,19 @@ function applyI18n() {
   $("hint_progress").textContent = t("hint_progress_template");
   $("lab_automation_mode").textContent = t("label_automation_mode");
   $("hint_automation_mode").textContent = t("hint_automation_mode");
-  $("title_experimental").textContent = t("label_experimental_section");
-  $("experimental_badge").textContent = t("experimental_badge");
-  $("hint_experimental").textContent = t("hint_experimental_section");
-  $("lab_experimental_zai").textContent = t("label_experimental_zai");
-  $("hint_experimental_zai").textContent = t("hint_experimental_zai");
-  $("lab_experimental_deepseek").textContent = t("label_experimental_deepseek");
-  $("hint_experimental_deepseek").textContent = t("hint_experimental_deepseek");
-  $("lab_experimental_gemini").textContent = t("label_experimental_gemini");
-  $("hint_experimental_gemini").textContent = t("hint_experimental_gemini");
+  $("lab_theme").textContent = t("options_theme_label");
+  $("hint_theme").textContent = t("options_theme_hint");
+  $("opt_theme_system").textContent = t("theme_system");
+  $("opt_theme_light").textContent = t("theme_light");
+  $("opt_theme_dark").textContent = t("theme_dark");
+  $("title_surfaces").textContent = t("options_surfaces_section");
+  $("hint_surfaces").textContent = t("options_surfaces_hint");
+  $("note_surfaces").textContent = t("options_surfaces_note");
+  $("lab_wake_mode").textContent = t("options_wake_mode_label");
+  $("hint_wake_mode").textContent = t("options_wake_mode_hint");
+  $("opt_wake_draft").textContent = t("wake_mode_semi_auto_draft");
+  $("opt_wake_auto").textContent = t("wake_mode_auto_send_when_idle");
+  $("opt_wake_notify").textContent = t("wake_mode_notify_only");
   $("title_runtime_config").textContent = t("options_runtime_config_section");
   $("hint_runtime_config").textContent = t("options_runtime_config_hint");
   $("hint_runtime_config_routes").textContent = t("options_runtime_config_routes_hint");
@@ -165,9 +185,13 @@ async function loadForm() {
     : t("manual_continue_message");
   $("automationMode").checked = cfg.automationMode === "project_auto"
     || (cfg.automationMode == null && cfg.enabled === true);
-  $("experimentalZAiEnabled").checked = cfg.experimentalZAiEnabled === true;
-  $("experimentalDeepSeekEnabled").checked = cfg.experimentalDeepSeekEnabled === true;
-  $("experimentalGeminiEnabled").checked = cfg.experimentalGeminiEnabled === true;
+  applyThemePreference(cfg[THEME_KEY]);
+  if ($("defaultWakeMode")) {
+    const mode = String(cfg[DEFAULT_WAKE_MODE_KEY] || "semi_auto_draft");
+    $("defaultWakeMode").value = ["semi_auto_draft", "auto_send_when_idle", "notify_only"].includes(mode)
+      ? mode
+      : "semi_auto_draft";
+  }
 }
 
 function templateDefaults() {
@@ -275,9 +299,8 @@ $("save").addEventListener("click", async () => {
     progressTemplate: $("progressTemplate").value,
     manualContinueMessage: $("manualContinueMessage").value.trim() || t("manual_continue_message"),
     automationMode: $("automationMode").checked ? "project_auto" : "manual",
-    experimentalZAiEnabled: $("experimentalZAiEnabled").checked,
-    experimentalDeepSeekEnabled: $("experimentalDeepSeekEnabled").checked,
-    experimentalGeminiEnabled: $("experimentalGeminiEnabled").checked,
+    [THEME_KEY]: normalizeThemePreference($("themePreference")?.value),
+    [DEFAULT_WAKE_MODE_KEY]: String($("defaultWakeMode")?.value || "semi_auto_draft"),
     uiLocale: getLocale(),
   };
   const { resp, error } = await runtimeMessage({ type: "h2w_set_config", config });
@@ -382,6 +405,34 @@ $("saveHubSse")?.addEventListener("click", () => {
     },
   );
 });
+
+$("themePreference")?.addEventListener("change", async () => {
+  const pref = normalizeThemePreference($("themePreference").value);
+  applyThemePreference(pref);
+  try {
+    await chrome.storage.local.set({ [THEME_KEY]: pref });
+  } catch (_) {}
+});
+
+$("defaultWakeMode")?.addEventListener("change", async () => {
+  const mode = String($("defaultWakeMode").value || "semi_auto_draft");
+  try {
+    await chrome.storage.local.set({ [DEFAULT_WAKE_MODE_KEY]: mode });
+  } catch (_) {}
+});
+
+try {
+  chrome.storage.onChanged?.addListener((changes, areaName) => {
+    if (areaName !== "local") return;
+    if (changes[THEME_KEY]) applyThemePreference(changes[THEME_KEY].newValue);
+    if (changes[DEFAULT_WAKE_MODE_KEY] && $("defaultWakeMode")) {
+      const next = String(changes[DEFAULT_WAKE_MODE_KEY].newValue || "semi_auto_draft");
+      if (["semi_auto_draft", "auto_send_when_idle", "notify_only"].includes(next)) {
+        $("defaultWakeMode").value = next;
+      }
+    }
+  });
+} catch (_) {}
 
 onLocaleReady(async () => {
   applyI18n();
