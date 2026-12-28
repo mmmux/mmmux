@@ -37,7 +37,7 @@
       <header class="hero landing-hero">
         <span class="eyebrow">MM MUX · 多模型 × 多机器复用器</span>
         <h1 id="landing-heading">不是终端。<br>超越终端，超越多路复用。</h1>
-        <p class="lead"><strong>左边三类入口，中间一条链路，右边你的所有机器。</strong>30 秒把你已在用的个人 Bot、对话 Chat 和开发 ADE 接到自己的每一台电脑上。</p>
+        <p class="lead"><strong>30 秒把你已在用的个人 Bot、对话 Chat 和开发 ADE，安全接到自己的每一台电脑与服务器上。</strong>默认只读保护、写前结构化审批、完工主动唤醒，零公网入站端口。</p>
         <div class="hero-pills" aria-label="核心保障">
           <span class="mm-pill">默认只读</span>
           <span class="mm-pill">写前审批</span>
@@ -126,7 +126,7 @@ mm status</code></pre>
           <h3>零门槛复用日常原生标签页</h3>
           <p>直接留在 <strong>ChatGPT、Grok、Gemini、Perplexity、Notion AI、DeepSeek、豆包</strong> 原生页面——明确<strong>不走套壳浏览器</strong>，免费只读体验，支持会话内热解锁。</p>
           <ul class="compact-list">
-            <li>Chrome MV3 2.0.0 扩展桥接原生标签页</li>
+            <li>Chrome MV3 26.1228.2 扩展桥接原生标签页</li>
             <li>默认 <code>SemiAutoDraft</code> / 严格空闲 <code>AutoSendWhenIdle</code></li>
             <li>紧凑 <code>[mmmux wake]</code> 回执不污染主上下文</li>
           </ul>
@@ -223,7 +223,7 @@ mm status</code></pre>
 
         <article class="support-card">
           <div class="tier-head">
-            <h3>2. Chrome MV3 2.0.0 扩展桥接已验证</h3>
+            <h3>2. Chrome MV3 26.1228.2 扩展桥接已验证</h3>
             <span class="status-pill status-accent">4 款已验证</span>
           </div>
           <p class="support-list"><strong>ChatGPT</strong> · <strong>Gemini</strong> · <strong>DeepSeek</strong> · <strong>豆包</strong></p>
@@ -306,7 +306,7 @@ mm status</code></pre>
             </tr>
             <tr>
               <th scope="row">不在 E2E 范围内的 3 项边界</th>
-              <td colspan="2">诚实边界：（1）中继路由与会话元数据、（2）Wake 唤醒推送与 Webhook 头部、（3）审计与计费统计字段不在端到端加密载荷内。</td>
+              <td colspan="2">诚实边界：（1）你主动授权的 AI 入口本身可见其请求与收到的内容；（2）目标设备本地（<code>~/.config/mmmux/</code>）保存的活动日志；（3）第三方云端标准 OAuth MCP 入口经 HTTPS <code>/mcp</code> 网关接入时需在网关内存路由解析（零明文落盘，但不同于端侧密文直传）。</td>
             </tr>
             <tr>
               <th scope="row">云端主动推送与多区容灾</th>

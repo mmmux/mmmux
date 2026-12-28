@@ -4,8 +4,9 @@
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| `2.0.x` | Yes | Active security fixes and coordinated disclosure |
-| `< 2.0.0` | No | Legacy `1.x` line is end-of-life; upgrade to `2.0.x` |
+| `26.x` (`vYY.MDD.BUILD`) | Yes | Active security fixes, CalVer rolling line, and coordinated disclosure |
+| `2.x` (`v2.0.0` – `v2.2.0`) | Security-only | Upgrade to the latest `v26.x` CalVer release (`mm update`) |
+| `< 2.0.0` | No | Legacy `1.x` line is end-of-life |
 
 ## Reporting a Vulnerability
 

@@ -17,6 +17,16 @@ test(
     const contract = JSON.parse(read("contracts/mmmux-v2-shared-contract.json"));
     assert.equal(contract.contract_version, brandVersion);
     assert.equal(contract.mcp_core_tools.pro18.length, 20);
+    assert.equal(contract.mcp_core_tools.consumer6.length, 8);
+
+    for (const rel of ["README.md", "README.zh-CN.md", "site/index.html", "site/zh-CN/index.html"]) {
+      const body = read(rel);
+      assert.doesNotMatch(
+        body,
+        /左边三类入口|左侧三类入口|中间一条链路，右边|Three entry (?:types|tiers) on the left/i,
+        `${rel} must not leak diagram-layout meta-prompt phrasing into user-facing copy`,
+      );
+    }
 
     const manifest = JSON.parse(read("extension/manifest.json"));
     assert.equal(manifest.version, brandVersion);

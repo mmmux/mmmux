@@ -10,8 +10,8 @@
 | --- | --- | --- | --- |
 | **Tier 1（个人 Bot · 长期托管）** | **云端自治 Agent 与 Bot** | Engine 1 OAuth 2.1 MCP + Webhook Wake + 桌面监工台 | `Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent`（规划中 / 逐项核验中） |
 | **Tier 2（对话 Chat）** | **原生 MCP / 浏览器扩展桥接** | 原生 OAuth MCP 或 Engine 2 浏览器扩展（`SemiAutoDraft` / 空闲 `AutoSendWhenIdle`，不走套壳浏览器路线）+ 桌面监工台 | 原生直连：`ChatGPT`、`Grok`、`Perplexity`、`Notion AI`、`Gemini Enterprise`；扩展桥接：`ChatGPT 网页版`、`Gemini 网页版`、`DeepSeek`、`Doubao`（豆包）；MCP 连接器核验中：`Mistral Le Chat`、`Manus`、`Microsoft Copilot Studio`、`Slackbot` |
-| **Tier 3（开发 ADE / IDE）** | **本地 IDE、ADE 与 CLI** | Pro（`?profile=pro`，`18` 工具）跨机 P2P / 中继 | `Cursor`（已验证）；`Antigravity`、`Codex`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB`、`Zed`、`Cline`（逐项核验中） |
-| **桌面聊天客户端** | **桌面多模型聊天应用** | 默认（`6` 工具）或 `?profile=pro` | `ChatGPT Desktop`、`Cherry Studio`、`T3 Chat` |
+| **Tier 3（开发 ADE / IDE）** | **本地 IDE、ADE 与 CLI** | Pro（`?profile=pro`，`20` 工具）跨机 P2P / 中继 | `Cursor`（已验证）；`Antigravity`、`Codex`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB`、`Zed`、`Cline`（逐项核验中） |
+| **桌面聊天客户端** | **桌面多模型聊天应用** | 默认（`8` 工具）或 `?profile=pro` | `ChatGPT Desktop`、`Cherry Studio`、`T3 Chat` |
 
 ## 2. 标准 MCP 连接（`Streamable HTTP` / 本地回环）
 
