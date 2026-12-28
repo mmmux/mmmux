@@ -330,8 +330,8 @@ impl WakeDeliveryReceipt {
 pub const MAX_EXTERNAL_AI_SUMMARY_BYTES: usize = 280;
 /// Default `task_wait` long-poll timeout (`35s`, inside 25–45s recommendation).
 pub const DEFAULT_TASK_WAIT_TIMEOUT_MS: u64 = 35_000;
-/// Maximum `task_wait` long-poll timeout (`60s`).
-pub const MAX_TASK_WAIT_TIMEOUT_MS: u64 = 60_000;
+/// Maximum `task_wait` long-poll timeout (`45s`, safely below 60s client MCP HTTP ceilings).
+pub const MAX_TASK_WAIT_TIMEOUT_MS: u64 = 45_000;
 /// Durable incremental `cloud_cursor` event stream retention (`7 days`).
 pub const TASK_EVENT_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -694,6 +694,69 @@ impl DeviceInventoryUpliftV2 {
                         "session.summary exceeds {MAX_EXTERNAL_AI_SUMMARY_BYTES} bytes"
                     ));
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Maximum `LocalAuditEventV2` entries accepted in one `/v2/ws` `device_audit_uplift_v2` batch.
+pub const MAX_AUDIT_UPLIFT_EVENTS_PER_BATCH: usize = 64;
+
+/// Zero-plaintext local direct execution audit record uplifted from a workstation daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAuditEventV2 {
+    pub event_id: String,
+    pub created_at_unix: u64,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_action: Option<String>,
+    pub route: String,
+    pub caller: String,
+    pub outcome: String,
+    pub latency_ms: u64,
+    pub path_hash: String,
+    pub bytes_meta: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+}
+
+/// Workstation-to-relay `/v2/ws` batch uplift frame for non-cloud direct executions (`kind: "device_audit_uplift_v2"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAuditUpliftV2 {
+    pub events: Vec<LocalAuditEventV2>,
+}
+
+impl DeviceAuditUpliftV2 {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.events.len() > MAX_AUDIT_UPLIFT_EVENTS_PER_BATCH {
+            return Err(format!(
+                "audit uplift events exceed max {MAX_AUDIT_UPLIFT_EVENTS_PER_BATCH}"
+            ));
+        }
+        for ev in &self.events {
+            if ev.event_id.trim().is_empty() || ev.event_id.len() > 128 {
+                return Err("audit.event_id must be 1..=128 chars".to_owned());
+            }
+            if ev.tool_name.trim().is_empty() || ev.tool_name.len() > 64 {
+                return Err("audit.tool_name must be 1..=64 chars".to_owned());
+            }
+            if !ev.path_hash.starts_with("sha256:") || ev.path_hash.len() > 80 {
+                return Err("audit.path_hash must start with sha256:".to_owned());
+            }
+            if let Some(ref sub) = ev.sub_action
+                && sub.len() > 64
+            {
+                return Err("audit.sub_action must be <= 64 chars".to_owned());
+            }
+            if let Some(ref detail) = ev.error_detail
+                && detail.len() > MAX_EXTERNAL_AI_SUMMARY_BYTES
+            {
+                return Err(format!(
+                    "audit.error_detail exceeds {MAX_EXTERNAL_AI_SUMMARY_BYTES} bytes"
+                ));
             }
         }
         Ok(())

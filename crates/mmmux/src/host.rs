@@ -1632,6 +1632,8 @@ pub struct HostV2Runtime {
     pub bg_commands: Mutex<BTreeMap<String, BackgroundCommandEntry>>,
     pub hc_monitor: Mutex<TransitionMonitor>,
     pub hc_bin_override: RwLock<Option<String>>,
+    pub local_audit_queue:
+        Mutex<std::collections::VecDeque<mmmux_proto::orchestration::LocalAuditEventV2>>,
     #[cfg(unix)]
     active_exec_commands: Arc<Mutex<BTreeMap<u64, ActiveExecHandle>>>,
     #[cfg(target_os = "macos")]
@@ -1715,6 +1717,7 @@ impl HostV2Runtime {
             bg_commands: Mutex::new(BTreeMap::new()),
             hc_monitor,
             hc_bin_override: RwLock::new(None),
+            local_audit_queue: Mutex::new(std::collections::VecDeque::with_capacity(64)),
             #[cfg(unix)]
             active_exec_commands: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(target_os = "macos")]
@@ -1894,8 +1897,179 @@ impl HostV2Runtime {
     /// Checks kill-switch first, compiles consumer requests, computes post-compile
     /// canonical dedupe digests, enforces `SharedMutationDedupeRegistry` + Gates 0–5,
     /// and returns the **bare tool result `Value`** (never wrapped in a JSON-RPC envelope).
+    pub fn push_local_audit_event(&self, ev: mmmux_proto::orchestration::LocalAuditEventV2) {
+        if let Ok(mut q) = self.local_audit_queue.lock() {
+            while q.len() >= 256 {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+    }
+
+    pub fn drain_local_audit_events(
+        &self,
+        max: usize,
+    ) -> Vec<mmmux_proto::orchestration::LocalAuditEventV2> {
+        let mut out = Vec::new();
+        if let Ok(mut q) = self.local_audit_queue.lock() {
+            for _ in 0..max {
+                if let Some(ev) = q.pop_front() {
+                    out.push(ev);
+                } else {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_admitted_tool_call(
+        &self,
+        authority: &IngressAuthority,
+        req_id: Value,
+        raw_tool_name: &str,
+        raw_args: &Value,
+        default_profile: Option<ToolProfile>,
+        caller_principal: &str,
+        device_id: &str,
+        session_scope: Option<(&str, u64)>,
+        hold_timeout: Duration,
+    ) -> Value {
+        let started = std::time::Instant::now();
+        let req_bytes = raw_args.to_string().len() as u64;
+        let out = self
+            .execute_admitted_tool_call_inner(
+                authority,
+                req_id,
+                raw_tool_name,
+                raw_args,
+                default_profile,
+                caller_principal,
+                device_id,
+                session_scope,
+                hold_timeout,
+            )
+            .await;
+
+        if !authority.is_hosted_cloud() {
+            static LOCAL_AUDIT_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = LOCAL_AUDIT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let now = unix_now();
+            let route = match authority {
+                IngressAuthority::OwnerPairedDirectPeer => "DirectP2p",
+                IngressAuthority::DiySingleTenantWorker => "DiyWorker",
+                IngressAuthority::LocalLoopbackOrIpc => {
+                    if caller_principal.contains("stdio") {
+                        "LocalStdio"
+                    } else if caller_principal.contains("http") {
+                        "LocalHttp"
+                    } else {
+                        "LocalIpc"
+                    }
+                }
+                IngressAuthority::HostedCloudRelay { .. } => "CloudRelay",
+            };
+            let is_err = out.get("isError").and_then(Value::as_bool) == Some(true);
+            let raw_err_code = out
+                .get("structuredContent")
+                .and_then(|s| s.get("code"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let raw_text = out
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let outcome = if !is_err {
+                "ok"
+            } else if raw_err_code.as_deref() == Some("approval_pending") {
+                "approval_pending"
+            } else if raw_err_code.as_deref().is_some_and(|c| {
+                matches!(
+                    c,
+                    "path_denied"
+                        | "permission_denied"
+                        | "kill_switch_engaged"
+                        | "exec_approval_required"
+                        | "upgrade_required"
+                )
+            }) {
+                "denied"
+            } else {
+                "error"
+            };
+            let path_hint = raw_args
+                .get("path")
+                .and_then(Value::as_str)
+                .or_else(|| raw_args.get("cwd").and_then(Value::as_str))
+                .or_else(|| raw_args.get("root").and_then(Value::as_str))
+                .unwrap_or("");
+            let path_hash = if path_hint.is_empty() {
+                "sha256:none".to_owned()
+            } else {
+                let (_, hex) = mmmux_core::secret_redactor::redact_and_truncate_summary(path_hint);
+                format!("sha256:{}", &hex[..16.min(hex.len())])
+            };
+            let safe_tool: String = raw_tool_name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+                .take(64)
+                .collect();
+            let sub_action = match safe_tool.as_str() {
+                "mmmux_call" => raw_args.get("method").and_then(Value::as_str),
+                "mmmux_git" | "dispatch_agent" => raw_args.get("action").and_then(Value::as_str),
+                "write_file" => raw_args.get("mode").and_then(Value::as_str),
+                _ => None,
+            }
+            .map(|s| {
+                s.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+                    .take(64)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+            let error_detail = if outcome != "ok" && !raw_text.is_empty() {
+                Some(mmmux_core::secret_redactor::redact_and_truncate_summary(raw_text).0)
+            } else {
+                None
+            };
+            let resp_bytes = out.to_string().len() as u64;
+            let caller: String = caller_principal
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.'))
+                .take(48)
+                .collect();
+            self.push_local_audit_event(mmmux_proto::orchestration::LocalAuditEventV2 {
+                event_id: format!("loc_{now}_{seq}"),
+                created_at_unix: now,
+                tool_name: if safe_tool.is_empty() {
+                    "unknown_tool".to_owned()
+                } else {
+                    safe_tool
+                },
+                sub_action,
+                route: route.to_owned(),
+                caller: if caller.is_empty() {
+                    route.to_ascii_lowercase()
+                } else {
+                    caller
+                },
+                outcome: outcome.to_owned(),
+                latency_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                path_hash,
+                bytes_meta: req_bytes + resp_bytes,
+                error_code: if outcome != "ok" { raw_err_code } else { None },
+                error_detail,
+            });
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_admitted_tool_call_inner(
         &self,
         authority: &IngressAuthority,
         req_id: Value,
@@ -5300,7 +5474,7 @@ async fn execute_full_host_access_tool(
                 }
             };
             let mut out = Vec::new();
-            for item in reads.iter().take(10) {
+            for item in reads.iter().take(32) {
                 let Some(raw) = item.get("path").and_then(Value::as_str) else {
                     return Some(mcp_tool_error(
                         req_id,
@@ -5907,7 +6081,7 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                     }
                 };
                 let mut out = Vec::new();
-                for item in reads.iter().take(10) {
+                for item in reads.iter().take(32) {
                     let Some(raw) = item.get("path").and_then(Value::as_str) else {
                         return mcp_tool_error(req_id, "invalid_params", "read entry missing path");
                     };
@@ -7400,6 +7574,21 @@ where
                                 last_fingerprint = Some(fp);
                                 last_rtt = inv.relay_rtt_ms;
                                 last_sent_at = std::time::Instant::now();
+                            }
+                        }
+                        let audit_batch = rt_inv.drain_local_audit_events(
+                            mmmux_proto::orchestration::MAX_AUDIT_UPLIFT_EVENTS_PER_BATCH,
+                        );
+                        if !audit_batch.is_empty() {
+                            let uplift = mmmux_proto::orchestration::DeviceAuditUpliftV2 {
+                                events: audit_batch,
+                            };
+                            let frame = json!({
+                                "kind": "device_audit_uplift_v2",
+                                "uplift": uplift,
+                            });
+                            if out_inv.send(frame).await.is_err() {
+                                break;
                             }
                         }
                     }

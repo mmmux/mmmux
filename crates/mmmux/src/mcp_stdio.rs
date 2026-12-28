@@ -244,7 +244,7 @@ pub async fn handle_jsonrpc_request_with_caller(
                         }),
                         json!({
                             "name": "task_wait",
-                            "description": "Wait up to timeout_ms (<=60000) for any task to reach a terminal state, returning still_running cleanly on timeout.",
+                            "description": "Wait up to timeout_ms (server-clamped <=45000ms to stay safely inside 60s client MCP limits) for any task terminal transition, returning still_running cleanly on timeout.",
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -272,11 +272,28 @@ pub async fn handle_jsonrpc_request_with_caller(
                         }),
                         json!({
                             "name": "mmmux_fs_read",
-                            "description": "Read a file inside an authorized workspace directory.",
+                            "description": "Read one file slice (path) or up to 32 file slices in one call (reads[]).",
                             "inputSchema": {
                                 "type": "object",
-                                "properties": { "path": { "type": "string" } },
-                                "required": ["path"]
+                                "properties": {
+                                    "path": { "type": "string" },
+                                    "start_line": { "type": "integer", "minimum": 1 },
+                                    "end_line": { "type": "integer", "minimum": 1 },
+                                    "reads": {
+                                        "type": "array",
+                                        "maxItems": 32,
+                                        "minItems": 1,
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "path": { "type": "string" },
+                                                "start_line": { "type": "integer", "minimum": 1 },
+                                                "end_line": { "type": "integer", "minimum": 1 }
+                                            },
+                                            "required": ["path"]
+                                        }
+                                    }
+                                }
                             }
                         }),
                         json!({
