@@ -24,7 +24,7 @@
   }
   let initialTheme = "light";
   try {
-    const saved = localStorage.getItem("mmmux-site-theme");
+    const saved = localStorage.getItem("mmmux_theme") || localStorage.getItem("mmmux-site-theme");
     if (saved === "dark" || saved === "light") initialTheme = saved;
     else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) initialTheme = "dark";
   } catch { /* storage unavailable */ }
@@ -32,7 +32,7 @@
   themeBtn?.addEventListener("click", () => {
     const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
     applySiteTheme(next);
-    try { localStorage.setItem("mmmux-site-theme", next); } catch { /* storage unavailable */ }
+    try { localStorage.setItem("mmmux_theme", next); } catch { /* storage unavailable */ }
   });
 
   const navToggle = document.querySelector("[data-nav-toggle]");

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="mmmux (MM MUX) — 多模型 × 多机器复用器。免费开源、可自托管的本地执行与无网卡 P2P MCP 服务。">
-  <meta name="color-scheme" content="dark">
+  <meta name="description" content="MM MUX (mmmux) — 不是终端。超越终端，超越多路复用。30 秒把个人 Bot、日常对话 Chat 和开发 ADE 接到你的每一台电脑。">
+  <meta name="color-scheme" content="light dark">
   <link rel="icon" type="image/png" href="../favicon.png">
   <title>mmmux · MM MUX — 多模型 × 多机器复用器</title>
   <link rel="canonical" href="https://mmmux.com/zh-CN/index.html">
@@ -17,34 +17,77 @@
   <a class="skip-link" href="#main-content">跳转到正文</a>
   <header class="topbar">
     <div class="brand-cell"><a class="brand" href="../" aria-label="mmmux 首页">mmmux</a><!--MMMUX_VERSION_BADGE--></div>
-    <nav class="topnav" aria-label="Primary"><a href="../docs/zh-CN/">文档</a><a href="../docs/zh-CN/self-hosting.html">自托管</a><a href="https://github.com/mmmux/mmmux">GitHub</a></nav>
+    <nav class="topnav" aria-label="Primary">
+      <a href="../docs/zh-CN/">文档</a>
+      <a href="../docs/zh-CN/self-hosting.html">自托管</a>
+      <a href="#pricing">定价</a>
+      <a href="https://app.mmmux.com" rel="noopener">控制台</a>
+      <a href="https://github.com/mmmux/mmmux">GitHub</a>
+    </nav>
     <div class="topbar-actions">
       <nav class="lang-switcher" data-lang-switch aria-label="切换语言"><a href="../" hreflang="en" data-locale="en">English</a><a href="./index.html" hreflang="zh-CN" data-locale="zh-CN" aria-current="true">简体中文</a></nav>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="切换主题"><span data-theme-icon aria-hidden="true">☾</span></button>
       <!--MMMUX_SEARCH_TRIGGER-->
-
     </div>
   </header>
 
   <main class="landing-shell" id="main-content" tabindex="-1">
+    <!-- 1. Hero 全景首屏 -->
     <section class="landing-hero-split" aria-labelledby="landing-heading">
       <header class="hero landing-hero">
-        <h1 id="landing-heading">让 AI 帮你读电脑里的文件</h1>
-        <p class="lead">先选择允许 AI 访问的文件夹，再用你熟悉的 AI 查找文件或阅读资料。写文件、执行命令或派发任务时，在对应电脑上审批。</p>
-        <p class="free-promise">只读免费，不用绑卡。</p>
+        <span class="eyebrow">MM MUX · 多模型 × 多机器复用器</span>
+        <h1 id="landing-heading">不是终端。<br>超越终端，超越多路复用。</h1>
+        <p class="lead"><strong>左边三类入口，中间一条链路，右边你的所有机器。</strong>30 秒把你已在用的个人 Bot、对话 Chat 和开发 ADE 接到自己的每一台电脑上。</p>
+        <div class="hero-pills" aria-label="核心保障">
+          <span class="mm-pill">默认只读</span>
+          <span class="mm-pill">写前审批</span>
+          <span class="mm-pill">历史消息接力</span>
+          <span class="mm-pill">零公网入站端口</span>
+          <span class="mm-pill">MIT 开源可自托管</span>
+        </div>
         <div class="actions">
           <a class="primary" href="../docs/zh-CN/quick-start.html">快速开始</a>
-          <a href="#access">比较访问权限</a>
+          <a href="https://app.mmmux.com" rel="noopener">打开控制台</a>
+          <a href="#pricing">查看定价</a>
         </div>
       </header>
 
       <aside class="terminal-card" aria-labelledby="terminal-title">
         <div class="terminal-card-bar">
-          <span class="terminal-meta" id="terminal-title">在电脑上启动</span>
+          <span class="terminal-meta" id="terminal-title">30 秒接入 · 实时遥测预览</span>
+          <span class="status-pill status-ok">在线</span>
         </div>
         <div class="terminal-card-body">
-          <p>安装后，在本机终端运行以下命令。</p>
-          <pre class="agent-prompt" tabindex="0"><!--MMMUX_COPY_BUTTON--><code>mm status
-mmmuxd serve</code></pre>
+          <pre class="agent-prompt" tabindex="0"><!--MMMUX_COPY_BUTTON--><code>curl -fsSL https://mmmux.com/install.sh | sh
+mm login
+mm status</code></pre>
+          <div class="live-preview-card" aria-label="mm status 输出示例">
+            <div class="live-preview-row">
+              <span class="mono-strong">studio-arm64</span>
+              <span class="mm-pill mm-pill-mono">v26.1228.1 (2026-12-28)</span>
+              <span class="mm-pill mm-pill-ok">LAN 直连</span>
+              <span class="mm-num">14 ms</span>
+            </div>
+            <div class="live-preview-row">
+              <span class="mono-strong">linux-build-01</span>
+              <span class="mm-pill mm-pill-mono">v26.1228.1 (2026-12-28)</span>
+              <span class="mm-pill mm-pill-accent">P2P 直连</span>
+              <span class="mm-num">28 ms</span>
+            </div>
+            <div class="live-preview-row">
+              <span class="mono-strong">vps-edge-ap</span>
+              <span class="mm-pill mm-pill-mono">v26.1228.1 (2026-12-28)</span>
+              <span class="mm-pill">云端中继</span>
+              <span class="mm-num">52 ms</span>
+            </div>
+            <div class="status-flow-strip" aria-label="任务状态流转">
+              <span class="status-pill status-amber">Needs input 待审批</span>
+              <span class="flow-arrow" aria-hidden="true">→</span>
+              <span class="status-pill status-accent">Working 执行中</span>
+              <span class="flow-arrow" aria-hidden="true">→</span>
+              <span class="status-pill status-ok">Done 完成</span>
+            </div>
+          </div>
           <div class="terminal-card-foot">
             <a href="../docs/zh-CN/cli-reference.html">命令参考 →</a>
             <a href="../docs/zh-CN/architecture.html">系统架构 →</a>
@@ -53,37 +96,301 @@ mmmuxd serve</code></pre>
       </aside>
     </section>
 
-    <section id="access" aria-labelledby="access-heading">
+    <!-- 2. 三类并行入口场景矩阵 -->
+    <section id="entries" class="landing-section" aria-labelledby="entries-heading">
       <div class="landing-section-header">
-        <h2 id="access-heading">先选文件夹，再决定权限</h2>
-        <p id="access-intro">AI 可以直接读取已允许的文件夹。请求超出范围时，在运行 mmmux 的电脑上打开菜单栏图标的 Guard 面板，或运行 <code>mm guard list</code> 查看。</p>
+        <span class="eyebrow">并行协作 · 不是三选一</span>
+        <h2 id="entries-heading">一天之内，三类入口共用同一条机器链路</h2>
+        <p>手机上用个人 Bot 长期盯盘，浏览器原生标签页做日常检索，本地 ADE 做深度编码——全部共享同一套机器授权、审批与上下文。</p>
       </div>
-      <table class="access-comparison" aria-labelledby="access-heading" aria-describedby="access-intro">
-        <thead><tr><th scope="col">访问权限</th><th scope="col">免费只读</th><th scope="col">写入与执行</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">读取批准的文件夹</th><td>列出、读取和搜索文件</td><td>包含相同的读取权限</td></tr>
-          <tr><th scope="row">修改文件与执行命令</th><td>保持只读</td><td>经许可后可修改文件、执行命令或派发任务</td></tr>
-        </tbody>
-      </table>
+      <div class="grid tier-grid">
+        <article class="tier-card">
+          <div class="tier-head">
+            <span class="eyebrow">Tier 1 · 个人 Bot</span>
+            <span class="status-pill status-ok">整段托管</span>
+          </div>
+          <h3>云端自治 Agent 与 Bot</h3>
+          <p><strong>Muse、GrokBot、ChatGPT Dot、Gemini Agent</strong> 通过 OAuth 2.1 MCP + HMAC Webhook Wake + 桌面监工台，实现手机与网页随时统筹多机长任务。</p>
+          <ul class="compact-list">
+            <li>长任务持续陪跑与主动唤醒</li>
+            <li><code>[mmmux wake]</code> 零轮询回执省 Token</li>
+            <li>托盘或控制台随时审批写入</li>
+          </ul>
+        </article>
+
+        <article class="tier-card">
+          <div class="tier-head">
+            <span class="eyebrow">Tier 2 · 对话 Chat</span>
+            <span class="status-pill status-accent">绝不走套壳浏览器路线</span>
+          </div>
+          <h3>零门槛复用日常原生标签页</h3>
+          <p>直接留在 <strong>ChatGPT、Grok、Gemini、Perplexity、Notion AI、DeepSeek、豆包</strong> 原生页面——明确<strong>不走套壳浏览器</strong>，免费只读体验，支持会话内热解锁。</p>
+          <ul class="compact-list">
+            <li>Chrome MV3 2.0.0 扩展桥接原生标签页</li>
+            <li>默认 <code>SemiAutoDraft</code> / 严格空闲 <code>AutoSendWhenIdle</code></li>
+            <li>紧凑 <code>[mmmux wake]</code> 回执不污染主上下文</li>
+          </ul>
+        </article>
+
+        <article class="tier-card">
+          <div class="tier-head">
+            <span class="eyebrow">Tier 3 · 开发 ADE</span>
+            <span class="status-pill">Pro 20 工具档</span>
+          </div>
+          <h3>编码主场跨机指挥</h3>
+          <p>在 <strong>Cursor、Antigravity、Codex、Trae、Qoder、Orca、T3 Code、BB</strong> 中接入 <code>?profile=pro</code> 20 工具档位，无缝透传你的自有 Skill 与外部 MCP。</p>
+          <ul class="compact-list">
+            <li>跨机文件、Git、命令执行与 Agent 派发</li>
+            <li>无网卡 UDP P2P 优先，自动回落出站 WSS</li>
+            <li>无需 VPN 或公网开放任何入站端口</li>
+          </ul>
+        </article>
+      </div>
     </section>
 
-    <section aria-labelledby="bento-heading">
+    <!-- 3. 上下层架构关系图 -->
+    <section id="architecture" class="landing-section" aria-labelledby="arch-heading">
       <div class="landing-section-header">
-        <h2 id="bento-heading">使用你熟悉的 AI</h2>
+        <span class="eyebrow">分层架构</span>
+        <h2 id="arch-heading">三类上层入口 ⇄ mmmux 中间层 ⇄ 下层执行底座 ⇄ 你的所有机器</h2>
+        <p>mmmux 专注调度、授权、审批与三通道唤醒，与下层终端复用器上下配合、互不替代。</p>
       </div>
-      <div class="grid landing-bento-grid">
-        <article><span class="eyebrow">Tier 1 · 最推荐主力</span><h3>云端自治 Agent 与 Bot</h3><p><strong>Muse、GrokBot、ChatGPT Dot、Gemini Agent</strong> 搭配 Engine 1 OAuth 2.1 MCP + Webhook Wake + 桌面监工台，实现手机/网页随时统筹多机并行。</p></article>
-        <article><span class="eyebrow">Tier 2 · 回合制 Web Chat</span><h3>Engine 2 扩展（不走套壳浏览器）</h3><p>原生直连 ChatGPT、Grok、Perplexity、Notion AI、Gemini Enterprise（Mistral Le Chat、Manus、Microsoft Copilot Studio、Slackbot 核验中），或留在 ChatGPT、Gemini、DeepSeek、豆包原生标签页，Chrome MV3 2.0.0 扩展以默认 <code>SemiAutoDraft</code> 或严格空闲 <code>AutoSendWhenIdle</code> 自动注入 <code>[mmmux wake]</code> 回执。</p></article>
-        <article><span class="eyebrow">Tier 3 · 本地 IDE / CLI</span><h3>Pro 18 工具跨机 P2P 网格</h3><p>在 Cursor、Codex、Antigravity、Trae、Qoder、Orca、T3 Code 或 BB 中，通过无网卡 UDP P2P 与出站 WSS 安全调度远程 macOS/Linux/Windows。</p></article>
-        <article><span class="eyebrow">Token 价值与安全边界</span><h3>零空转轮询 · 3 级本地护栏</h3><p>紧凑 inbox + <code>[mmmux wake]</code> + 监工台原地解阻塞大幅节省主对话上下文；配合 <code>openat</code> 隔离、沙箱执行与一键急停。</p></article>
+      <div class="arch-diagram" role="img" aria-label="分层架构图：三类上层入口通过 mmmux 中间层连接 herdr、hc、rex、tmux 执行底座与所有机器">
+        <div class="arch-node">
+          <span class="arch-step">01 · 上层入口</span>
+          <h3>三类 AI 并行</h3>
+          <ul>
+            <li>Bot：Muse · GrokBot · Dot · Gemini</li>
+            <li>对话 Chat：原生网页标签页</li>
+            <li>开发 ADE：Cursor · Antigravity · Codex</li>
+          </ul>
+        </div>
+        <div class="arch-link" aria-hidden="true">
+          <svg viewBox="0 0 40 24"><path d="M4 8h32m-6-5 6 5-6 5M36 16H4m6-5-6 5 6 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <div class="arch-node arch-node-core">
+          <span class="arch-step">02 · mmmux 中间层</span>
+          <h3>调度 · 授权 · 唤醒</h3>
+          <ul>
+            <li>OAuth 2.1 MCP 与细粒度 PAT</li>
+            <li>20s 挂起 → 300s 审批续跑票据</li>
+            <li><code>[mmmux wake]</code> 三通道唤醒与 Kill Switch</li>
+          </ul>
+        </div>
+        <div class="arch-link" aria-hidden="true">
+          <svg viewBox="0 0 40 24"><path d="M4 8h32m-6-5 6 5-6 5M36 16H4m6-5-6 5 6 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <div class="arch-node">
+          <span class="arch-step">03 · 执行底座</span>
+          <h3>会话保活与逃生舱</h3>
+          <ul>
+            <li><code>herdr</code> / <code>hc</code> / <code>rex</code> / <code>tmux</code></li>
+            <li>无损接管既有终端窗格</li>
+            <li>随时切回原生真终端接管</li>
+          </ul>
+        </div>
+        <div class="arch-link" aria-hidden="true">
+          <svg viewBox="0 0 40 24"><path d="M4 8h32m-6-5 6 5-6 5M36 16H4m6-5-6 5 6 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <div class="arch-node">
+          <span class="arch-step">04 · 你的机群</span>
+          <h3>全平台个人设备</h3>
+          <ul>
+            <li>开发 Mac / Linux / Windows</li>
+            <li>办公电脑与家用常驻主机</li>
+            <li>云端 VPS（零公网入站端口）</li>
+          </ul>
+        </div>
       </div>
     </section>
 
-    <section class="grid landing-links-grid">
-      <article><h2>客户端与 ADE</h2><p>查看 Tier 1 云端自治 Agent（Muse、GrokBot、ChatGPT Dot、Gemini Agent）、Tier 2 扩展桥接与 Tier 3 专业 18 工具接入指南。</p><p><a href="../docs/zh-CN/clients.html">客户端指南 →</a></p></article>
-      <article><h2>安全与隐私</h2><p>了解如何限制 AI 能访问的文件夹，以及如何一键暂停访问。</p><p><a href="../docs/zh-CN/security-and-privacy.html">安全模型 →</a></p></article>
-      <article><h2>诊断与排障</h2><p>运行 <code>mm doctor</code> 检查 <code>~/.config/mmmux/</code> 与本地守护进程状态。</p><p><a href="../docs/zh-CN/migration-and-troubleshooting.html">排障指南 →</a></p></article>
+    <!-- 4. 四档诚实客户端支持矩阵 -->
+    <section id="clients" class="landing-section" aria-labelledby="clients-heading">
+      <div class="landing-section-header">
+        <span class="eyebrow">诚实客户端支持矩阵</span>
+        <h2 id="clients-heading">四档验证状态，严禁混为一谈</h2>
+        <p>明确区分生产已验证、扩展桥接已验证与正在实测核验中的客户端与连接器。</p>
+      </div>
+      <div class="grid support-matrix-grid">
+        <article class="support-card">
+          <div class="tier-head">
+            <h3>1. 原生 OAuth MCP 已验证</h3>
+            <span class="status-pill status-ok">6 款已验证</span>
+          </div>
+          <p class="support-list"><strong>ChatGPT</strong>（Plus/Pro/Team）· <strong>Grok</strong> · <strong>Perplexity</strong> · <strong>Notion AI</strong> · <strong>Gemini Enterprise</strong> · <strong>Claude</strong>（Pro/Max/Team）</p>
+          <p class="support-note">直接通过 OAuth 2.1 连接 <code>https://app.mmmux.com/mcp</code>，具体可用性受对应平台 MCP 套餐权限约束。</p>
+        </article>
+
+        <article class="support-card">
+          <div class="tier-head">
+            <h3>2. Chrome MV3 2.0.0 扩展桥接已验证</h3>
+            <span class="status-pill status-accent">4 款已验证</span>
+          </div>
+          <p class="support-list"><strong>ChatGPT</strong> · <strong>Gemini</strong> · <strong>DeepSeek</strong> · <strong>豆包</strong></p>
+          <p class="support-note">直接在原生标签页内协作，默认 <code>SemiAutoDraft</code> 填草稿，或严格空闲检测的 <code>AutoSendWhenIdle</code>。</p>
+        </article>
+
+        <article class="support-card">
+          <div class="tier-head">
+            <h3>3. MCP Connector 实测核验中</h3>
+            <span class="status-pill status-amber">核验中</span>
+          </div>
+          <p class="support-list"><strong>Mistral Le Chat</strong> · <strong>Manus</strong> · <strong>Microsoft Copilot Studio</strong> · <strong>Slackbot</strong></p>
+          <p class="support-note">标准 OAuth 2.1 / Streamable HTTP 端点对接，持续进行真机互通回归核验。</p>
+        </article>
+
+        <article class="support-card">
+          <div class="tier-head">
+            <h3>4. 个人 Bot 与 ADE 核验中</h3>
+            <span class="status-pill status-amber">核验中</span>
+          </div>
+          <p class="support-list"><strong>Muse</strong> · <strong>GrokBot</strong> · <strong>ChatGPT Dot</strong> · <strong>Gemini Agent</strong> · <strong>Antigravity</strong> · <strong>Codex</strong> · <strong>Trae</strong> · <strong>Qoder</strong> · <strong>Orca</strong> · <strong>T3 Code</strong> · <strong>BB</strong></p>
+          <p class="support-note">持续补全端到端唤醒回执与 <code>?profile=pro</code> 20 工具档位实测验证。</p>
+        </article>
+      </div>
     </section>
+
+    <!-- 5. 安全护栏双模式 & 托管 vs DIY 对比 -->
+    <section id="security" class="landing-section" aria-labelledby="security-heading">
+      <div class="landing-section-header">
+        <span class="eyebrow">安全护栏与诚实边界</span>
+        <h2 id="security-heading">双模式安全护栏 · 托管中继 vs DIY 免费自托管</h2>
+        <p>默认严守只读与三级沙箱；仅在人类显式知情同意后开放全宿主权限，并支持一键熔断回退。</p>
+      </div>
+      <div class="grid dual-mode-grid">
+        <article class="mode-card">
+          <div class="tier-head">
+            <h3>默认三级沙箱护栏</h3>
+            <span class="status-pill status-ok">默认开启</span>
+          </div>
+          <ul class="compact-list">
+            <li>授权目录内只读直通，越界访问自动拦截</li>
+            <li><code>openat</code> 防符号链接越界 + 系统 <code>sandbox-exec</code> 沙箱隔离</li>
+            <li>写入/执行 20s 挂起转 300s 续跑票据，逐次由本机审批</li>
+            <li>支持一键<strong>撤销全部信任</strong>与全局 <strong>Kill Switch</strong> 急停</li>
+          </ul>
+        </article>
+        <article class="mode-card">
+          <div class="tier-head">
+            <h3>知情同意 Full Access Mode</h3>
+            <span class="status-pill status-amber">显式签署开启</span>
+          </div>
+          <ul class="compact-list">
+            <li>需人类阅读风险披露并手动输入确认短语后方可开启</li>
+            <li>面向受控自动化主机解除沙箱与逐次写入审批限制</li>
+            <li>触发 <strong>Kill Switch</strong> 或<strong>撤销全部信任</strong>后自动清零并恢复沙箱</li>
+            <li>仅限 Personal / Pro / 自托管环境，绝不默认开启</li>
+          </ul>
+        </article>
+      </div>
+
+      <div class="table-wrap" id="access">
+        <table class="access-comparison" aria-label="DIY Cloudflare Worker 与托管云中继对比">
+          <thead>
+            <tr>
+              <th scope="col">能力与边界</th>
+              <th scope="col">DIY Cloudflare Worker（$0 自托管）</th>
+              <th scope="col">Managed Cloud Relay（$0 / $9.9 / $19.9）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">部署与代码</th>
+              <td>MIT 开源，部署在自己的 Cloudflare 账号下</td>
+              <td>托管多区域中继（<code>na-1</code> / <code>ap-1</code>）与 <code>app.mmmux.com</code> 控制台</td>
+            </tr>
+            <tr>
+              <th scope="row">中间通道可见元数据</th>
+              <td>自有 Worker 可见路由头、设备 ID 与请求耗时</td>
+              <td>Hub 可见路由元数据、工具名、状态码与耗时（默认不留存文件与提示词明文）</td>
+            </tr>
+            <tr>
+              <th scope="row">不在 E2E 范围内的 3 项边界</th>
+              <td colspan="2">诚实边界：（1）中继路由与会话元数据、（2）Wake 唤醒推送与 Webhook 头部、（3）审计与计费统计字段不在端到端加密载荷内。</td>
+            </tr>
+            <tr>
+              <th scope="row">云端主动推送与多区容灾</th>
+              <td>开箱不含托管多区域中继与云端主动推送唤醒</td>
+              <td>内置多区域中继容灾、SSE 三通道唤醒与托管 OAuth 2.1 控制台</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 6. 四档透明定价与页脚 -->
+    <section id="pricing" class="landing-section" aria-labelledby="pricing-heading">
+      <div class="landing-section-header">
+        <span class="eyebrow">透明定价</span>
+        <h2 id="pricing-heading">免费起步，可永久自托管，也可按需升级托管云</h2>
+        <p>无隐藏席位费，不加收模型 Token 差价，直接复用你已有的 AI 订阅与个人设备。</p>
+      </div>
+      <div class="grid pricing-grid">
+        <article class="price-card">
+          <span class="eyebrow">完全开源</span>
+          <h3>DIY 自托管</h3>
+          <div class="price-amount mm-num">$0</div>
+          <p class="price-sub">MIT 协议 · 自有 Cloudflare Worker</p>
+          <ul class="compact-list">
+            <li>完整守护进程、CLI 与 Chrome 扩展</li>
+            <li>自有基础设施下不限机器数</li>
+            <li>GitHub 社区支持</li>
+          </ul>
+        </article>
+
+        <article class="price-card">
+          <span class="eyebrow">托管云起步</span>
+          <h3>Free Starter</h3>
+          <div class="price-amount mm-num">$0</div>
+          <p class="price-sub">无需绑卡</p>
+          <ul class="compact-list">
+            <li>托管 OAuth 2.1 MCP 与云端控制台</li>
+            <li>Consumer 只读与设备检视工具</li>
+            <li>默认三级本地护栏与急停开关</li>
+          </ul>
+        </article>
+
+        <article class="price-card price-card-featured">
+          <span class="eyebrow">个人主力</span>
+          <h3>Personal</h3>
+          <div class="price-amount mm-num">$9.9<span>/月</span></div>
+          <p class="price-sub">$99/年 · 个人重度协作</p>
+          <ul class="compact-list">
+            <li>审批后支持写入、执行与派发任务</li>
+            <li>多机路由与三通道 Wake 唤醒</li>
+            <li>支持知情同意 Full Access 与审计日志</li>
+          </ul>
+        </article>
+
+        <article class="price-card">
+          <span class="eyebrow">全栈自动化</span>
+          <h3>Pro</h3>
+          <div class="price-amount mm-num">$19.9<span>/月</span></div>
+          <p class="price-sub">$199/年 · 20 工具 ADE 网格</p>
+          <ul class="compact-list">
+            <li><code>?profile=pro</code> 20 工具档与细粒度 PAT</li>
+            <li>多区中继优先路由与 Agent 监工台</li>
+            <li>Webhook 唤醒回执与 CSV/JSON 导出</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <footer class="landing-footer" aria-label="生态导航">
+      <div class="footer-brand">
+        <strong>MM MUX (mmmux)</strong>
+        <span>MIT 开源 · CalVer 日期版本号（<code>YY.MMDD.N</code>）</span>
+      </div>
+      <nav class="footer-links" aria-label="页脚导航">
+        <a href="../docs/zh-CN/">中文文档</a>
+        <a href="../docs/en/">English Docs</a>
+        <a href="../docs/zh-CN/clients.html">客户端矩阵</a>
+        <a href="../docs/zh-CN/security-and-privacy.html">安全与隐私</a>
+        <a href="../docs/zh-CN/self-hosting.html">自托管指南</a>
+        <a href="https://github.com/mmmux/mmmux/releases" rel="noopener">GitHub Releases（CalVer）</a>
+        <a href="https://app.mmmux.com" rel="noopener">app.mmmux.com</a>
+      </nav>
+    </footer>
   </main>
 
   <!--MMMUX_SEARCH_UI-->
