@@ -174,7 +174,9 @@ pub fn run_login(args: &[String]) -> Result<String, String> {
     let Some(options) = LoginOptions::parse(args)? else {
         return Ok(format!("Usage: {LOGIN_USAGE}"));
     };
-    login(options, &CloudCredentials::path()?)
+    let out = login(options, &CloudCredentials::path()?)?;
+    crate::native_host_install::auto_refresh_if_browsers_present();
+    Ok(out)
 }
 
 #[cfg(target_os = "macos")]

@@ -5,6 +5,8 @@ pub mod cloud_client;
 pub mod host;
 pub mod mcp_http;
 pub mod mcp_stdio;
+pub mod native_host;
+pub mod native_host_install;
 pub mod pool_slot;
 pub mod raw_tty;
 #[cfg(target_os = "macos")]
