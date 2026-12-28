@@ -31,3 +31,22 @@ impl BinaryRole {
         }
     }
 }
+
+/// Parse a SemVer-compatible `YY.MDD.BUILD` CalVer string (`major >= 26`,
+/// `101 <= minor <= 1231`) into `(year, month, day)`.
+pub fn parse_calver_date(version: &str) -> Option<(u16, u8, u8)> {
+    let core = version.trim().split('-').next()?;
+    let mut parts = core.split('.');
+    let major: u16 = parts.next()?.parse().ok()?;
+    let minor: u16 = parts.next()?.parse().ok()?;
+    let _patch: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || major < 26 || !(101..=1231).contains(&minor) {
+        return None;
+    }
+    let month = u8::try_from(minor / 100).ok()?;
+    let day = u8::try_from(minor % 100).ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((2000 + major, month, day))
+}

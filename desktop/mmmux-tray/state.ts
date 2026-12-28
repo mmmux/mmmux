@@ -75,6 +75,7 @@ export interface DaemonStatusResult {
   kill_switch_engaged: boolean;
   kill_switch_epoch?: string | number;
   full_access_enabled?: boolean;
+  relay_rtt_ms?: number | null;
   active_p2p_state: P2pMeshState;
   p2p_rtt_ms: number | null;
   active_region?: string | null;
@@ -572,6 +573,7 @@ export function createTrayStore(
   const toolProfile = signal<ToolProfile>("consumer6");
   const copiedMcpEndpoint = signal<boolean>(false);
   const fullAccessEnabled = signal<boolean>(false);
+  const relayRttMs = signal<number | null>(null);
 
   let latestIssuedSeq = 0;
   let lastKillSwitchSettledSeq = 0;
@@ -996,6 +998,7 @@ export function createTrayStore(
       p2pRttMs.set(status.p2p_rtt_ms);
       activeRegion.set(status.active_region ?? null);
       fullAccessEnabled.set(Boolean(status.full_access_enabled) && !status.kill_switch_engaged);
+      relayRttMs.set(typeof status.relay_rtt_ms === "number" ? status.relay_rtt_ms : null);
       setSyncOk(seq, "tray.subscribe");
     },
     trayDisconnected() {
@@ -1278,5 +1281,6 @@ export function createTrayStore(
       return res;
     },
     fullAccessEnabled,
+    relayRttMs,
   };
 }

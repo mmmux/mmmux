@@ -1981,10 +1981,21 @@ impl LocalGuardPipeline {
                 args.get("action").and_then(Value::as_str),
                 None | Some("read" | "list" | "manifest")
             );
+        let call_is_readonly = tool_name == "mmmux_call"
+            && matches!(
+                args.get("method").and_then(Value::as_str).map(str::trim),
+                Some(
+                    "mmmux.terminals.list"
+                        | "mmmux.terminals.get"
+                        | "mmmux.terminals.read"
+                        | "mmmux.agent.task.status"
+                )
+            );
         let is_pathless_discovery = (matches!(
             tool_name,
             "list_computers" | "mmmux_devices" | "mmmux_methods" | "mmmux_inspect" | "mmmux_since"
-        ) || skill_is_readonly)
+        ) || skill_is_readonly
+            || call_is_readonly)
             && canonical_paths.is_empty();
 
         let all_inside_workspace = {

@@ -1,10 +1,10 @@
 ---
 name: mmmux
-version: 2.2.0
+version: 26.1228.1
 description: Unified mmmux middleware orchestration skill for Run / Task / Dispatch / Decision Gate / SessionStream across hc, rex, and tmux backends, with upper Web Chat, IDE/ADE, Bot, and passthrough MCP support.
 ---
 
-# mmmux Orchestration Skill (`2.2.0`)
+# mmmux Orchestration Skill (`26.1228.1`)
 
 `mmmux` is the **middleware control plane** between any upper orchestrator (Web Chat, IDE/ADE, Bot, or Webhook) and local or remote execution backends (`hc`, `rex`, `tmux`). Keep this entrypoint compact; load `references/*.md` on demand.
 
