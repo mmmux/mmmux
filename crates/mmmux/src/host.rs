@@ -3562,7 +3562,6 @@ where
     (result, bg_handle)
 }
 
-#[cfg(unix)]
 fn extract_bg_run_id(args: &Value) -> Option<String> {
     for key in ["run_id", "session_id", "continue_run_id", "stop_run_id"] {
         if let Some(s) = args
@@ -3577,6 +3576,7 @@ fn extract_bg_run_id(args: &Value) -> Option<String> {
     None
 }
 
+#[cfg(unix)]
 fn workspace_command_dir(
     args: &Value,
     runtime: &HostV2Runtime,
