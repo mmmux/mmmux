@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.5";
+const H2W_CONTENT_VERSION = "26.1228.6";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -1724,7 +1724,7 @@ function normalizeHerdrMentionAlias(value) {
       .map((app) => String(app || '').trim().toLowerCase())
       .filter(Boolean))];
     if (!requested.length) return { ok: true, apps: [] };
-    if (ADAPTER.name !== 'chatgpt'
+    if (!['chatgpt', 'gemini'].includes(ADAPTER.name)
         || typeof ADAPTER.getSelectedComposerApps !== 'function'
         || typeof ADAPTER.getComposerAppCandidates !== 'function'
         || typeof ADAPTER.getComposerTextWithoutAppPills !== 'function'
@@ -2461,6 +2461,7 @@ function normalizeHerdrMentionAlias(value) {
   let lastPermClickAt = 0;
   let permVerifyInFlight = false;
   let permVerifyPending = false;
+  let permWatchOptions = null;
   function permissionTryClick() {
     if ((typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive())
         || !runtimeAlive()
@@ -2469,9 +2470,14 @@ function normalizeHerdrMentionAlias(value) {
       permissionStop();
       return;
     }
+    if (ADAPTER.name === "gemini" && registeredConversationBound !== true) {
+      return;
+    }
     // Fast-exit with zero identity read when no unclicked Allow button exists.
-    if (typeof PERM?.findAllowAction === "function") {
-      const candidate = PERM.findAllowAction(document);
+    if (typeof permClicker.findCandidate === "function" || typeof PERM?.findAllowAction === "function") {
+      const candidate = typeof permClicker.findCandidate === "function"
+        ? permClicker.findCandidate(document)
+        : PERM.findAllowAction(document, permWatchOptions);
       if (!candidate || permClicker.isClicked(candidate.button)) return;
     }
     if (permVerifyInFlight) {
@@ -2584,18 +2590,20 @@ function normalizeHerdrMentionAlias(value) {
     if (permObs) { try { permObs.disconnect(); } catch (e) {} permObs = null; }
     if (permScheduler) { try { permScheduler.cancel(); } catch (_) {} permScheduler = null; }
   }
-  function startPermissionWatch(durationMs = 90000) {
+  function startPermissionWatch(durationMs = 90000, options = null) {
     const persistent = !Number.isFinite(durationMs);
+    const sameOptions = Boolean(options?.requireMmmuxCard) === Boolean(permWatchOptions?.requireMmmuxCard);
     // A persistent observer already covers later finite watch requests.
-    if (permObs && (persistent || permDeadline === Number.POSITIVE_INFINITY)) {
+    if (permObs && sameOptions && (persistent || permDeadline === Number.POSITIVE_INFINITY)) {
       if (persistent) permDeadline = Number.POSITIVE_INFINITY;
       permissionTryClick();
       return;
     }
     if (permObs) permissionStop();
+    permWatchOptions = options || null;
     permDeadline = persistent ? Number.POSITIVE_INFINITY : (Date.now() + durationMs);
     // Mark only after a button is found and clicked so late-mounted buttons are not missed.
-    permClicker = PERM.createPermissionClicker();
+    permClicker = PERM.createPermissionClicker(permWatchOptions);
     permissionTryClick();
     permScheduler = BROWSER_PERFORMANCE?.createCoalescedScheduler
       ? BROWSER_PERFORMANCE.createCoalescedScheduler(permissionTryClick, {
@@ -2620,10 +2628,21 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   function syncAutomationPermissionWatch() {
-    if (ADAPTER.name !== "chatgpt" || !PERM) return;
-    // Always-on watcher: Herdr tool permission cards are accepted independently of
-    // the Auto continue/handoff switches, so this no longer stops with Auto off.
-    startPermissionWatch(Number.POSITIVE_INFINITY);
+    if (!PERM) return;
+    if (ADAPTER.name === "chatgpt") {
+      // Always-on watcher: Herdr/mmmux tool permission cards are accepted independently of
+      // the Auto continue/handoff switches, so this no longer stops with Auto off.
+      startPermissionWatch(Number.POSITIVE_INFINITY);
+      return;
+    }
+    if (ADAPTER.name === "gemini") {
+      if ((typeof isExperimentalSiteActive !== "function" || isExperimentalSiteActive())
+          && registeredConversationBound === true) {
+        startPermissionWatch(Number.POSITIVE_INFINITY, { requireMmmuxCard: true });
+      } else {
+        permissionStop();
+      }
+    }
   }
 
   // ---- Perform one wake-up ----
@@ -2699,17 +2718,20 @@ function normalizeHerdrMentionAlias(value) {
         error: wakePreCheck.reason || "browser_dispatch_account_mismatch",
       };
     }
-    const observedComposerApps = ADAPTER.name === "chatgpt"
+    const observedComposerApps = ['chatgpt', 'gemini'].includes(ADAPTER.name)
       && typeof ADAPTER.getSelectedComposerApps === "function"
       ? ADAPTER.getSelectedComposerApps()
       : [];
-    const learnedHerdrApps = ADAPTER.name === "chatgpt" ? currentHerdrRequiredApps() : [];
+    const learnedHerdrApps = ['chatgpt', 'gemini'].includes(ADAPTER.name) ? currentHerdrRequiredApps() : [];
     const explicitRequiredApps = Array.isArray(data.requiredApps) && data.requiredApps.length > 0
       ? data.requiredApps
       : null;
     const requiredAppInput = explicitRequiredApps
       || (learnedHerdrApps.length > 0 ? learnedHerdrApps : observedComposerApps);
     const requiredApps = [...new Set(requiredAppInput
+      .map((app) => normalizeHerdrMentionAlias(app).toLowerCase())
+      .filter(Boolean))];
+    const optionalApps = [...new Set((Array.isArray(data.optionalApps) ? data.optionalApps : [])
       .map((app) => normalizeHerdrMentionAlias(app).toLowerCase())
       .filter(Boolean))];
     // Short-window deduplication prevents repeated insertion from retries or duplicate timers.
@@ -2732,9 +2754,10 @@ function normalizeHerdrMentionAlias(value) {
     let resumeOnly = false;
     let clearBeforeInsert = false;
     let clearBeforeInsertSnapshot = null;
-    const requiredAppsOnly = requiredApps.length > 0
+    const appsForOnlyCheck = requiredApps.length > 0 ? requiredApps : optionalApps;
+    const requiredAppsOnly = appsForOnlyCheck.length > 0
       && typeof ADAPTER.composerHasOnlyAppPills === 'function'
-      && ADAPTER.composerHasOnlyAppPills(requiredApps);
+      && ADAPTER.composerHasOnlyAppPills(appsForOnlyCheck);
     if (ADAPTER.inputHasContent() && !data.llmNudge && !requiredAppsOnly) {
       if (ADAPTER.policy?.exactComposerMatch === true || boundedBrowserActuation) {
         return { ok: false, blocked: "user-typing" };
@@ -2768,7 +2791,7 @@ function normalizeHerdrMentionAlias(value) {
       // Permission-card acceptance is an independent safety-bounded capability.
       // `autoAllow:false` controls wake/continuation automation only; it must never
       // leave a Herdr tool invocation waiting for a manual Allow click.
-      startPermissionWatch();
+      startPermissionWatch(90000, ADAPTER.name === "gemini" ? { requireMmmuxCard: true } : null);
 
       // Route every ChatGPT submission through the single-shot path and return its
       // honest outcome: `attempted` records that a provider mutation was
@@ -2976,6 +2999,7 @@ function normalizeHerdrMentionAlias(value) {
       }
 
       let appSelection = { ok: true, apps: [] };
+      let mountedComposerApps = false;
       if (requiredApps.length > 0) {
         const preAppCheck = await verifyWakeGuard();
         if (!preAppCheck.ok) {
@@ -3002,6 +3026,37 @@ function normalizeHerdrMentionAlias(value) {
         if (!appSelection.ok) {
           return { ok: false, error: appSelection.error || "required-app-selection-unavailable" };
         }
+        mountedComposerApps = true;
+      } else if (optionalApps.length > 0 && ADAPTER.needsMainWorldInsert) {
+        const preOptCheck = await verifyWakeGuard();
+        if (!preOptCheck.ok) {
+          return {
+            ok: false,
+            attempted: false,
+            identityInvalidated: true,
+            site: ADAPTER.name,
+            error: preOptCheck.reason || "browser_dispatch_account_mismatch",
+          };
+        }
+        const optSelection = await ensureRequiredComposerApps(optionalApps);
+        if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
+        const postOptCheck = await verifyWakeGuard();
+        if (!postOptCheck.ok) {
+          return {
+            ok: false,
+            attempted: false,
+            identityInvalidated: true,
+            site: ADAPTER.name,
+            error: postOptCheck.reason || "browser_dispatch_account_mismatch",
+          };
+        }
+        if (optSelection.ok) {
+          mountedComposerApps = true;
+          if (typeof ADAPTER.getSelectedComposerApps === "function"
+              && ADAPTER.getSelectedComposerApps().includes("mmmux")) {
+            registeredHerdrAppKeyword = "mmmux";
+          }
+        }
       }
       let committedOk = false;
       if (ADAPTER.needsMainWorldInsert) {
@@ -3024,7 +3079,7 @@ function normalizeHerdrMentionAlias(value) {
           };
         }
         lastCommittedWriteMeta = null;
-        committedOk = requiredApps.length > 0
+        committedOk = mountedComposerApps
           ? await ensureTextAfterComposerAppSelection(text)
           : await ensureCommitted(
               text,
@@ -7361,6 +7416,8 @@ function normalizeHerdrMentionAlias(value) {
       if (msg?.type === "h2w_bound" || msg?.type === "h2w_unbound") {
         if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
         console.log(`[h2w] ${msg.type === "h2w_bound" ? "bound " + msg.pane : "unbound"}`);
+        registeredConversationBound = msg.type === "h2w_bound";
+        syncAutomationPermissionWatch();
         void registerCurrentConversation("binding-changed");
         if (usesOperationalHud()) void refreshPageHud();
         return;
@@ -8218,8 +8275,7 @@ function normalizeHerdrMentionAlias(value) {
         return null;
       }
     }
-    const browserAppKeywords = ADAPTER.name === "chatgpt"
-      && typeof ADAPTER.getLatestUserAppKeywords === "function"
+    const browserAppKeywords = typeof ADAPTER.getLatestUserAppKeywords === "function"
       ? ADAPTER.getLatestUserAppKeywords(latestTurnForRole("user"))
       : [];
     // Async project discovery can outlive an account or project switch, so the
@@ -8322,6 +8378,7 @@ function normalizeHerdrMentionAlias(value) {
         ? response.mmmux_app_keyword.trim().toLowerCase()
         : null;
       registeredConversationBound = response?.bound === true;
+      if (typeof syncAutomationPermissionWatch === "function") syncAutomationPermissionWatch();
       restoreBrowserResultAssignment(response?.browser_pending_dispatch);
       if (changed) {
         // A route change (SPA navigation away and back, or a reopened tab) starts
@@ -11659,6 +11716,8 @@ function normalizeHerdrMentionAlias(value) {
   function hudSiteLabel() {
     if (ADAPTER.name === "chatgpt") return "ChatGPT";
     if (ADAPTER.name === "claude") return "Claude";
+    if (ADAPTER.name === "gemini") return "Gemini";
+    if (ADAPTER.name === "grok") return "Grok";
     if (ADAPTER.name === "z.ai") return "z.ai";
     if (ADAPTER.name === "deepseek") return "DeepSeek";
     return ADAPTER.name || "Web";

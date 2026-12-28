@@ -1,7 +1,7 @@
 {
   "name": "mmmux",
   "id": "com.mmmux.app",
-  "version": "26.1228.5",
+  "version": "26.1228.6",
   "build": 1,
   "capabilities": {
     "host": [

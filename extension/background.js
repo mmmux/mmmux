@@ -73,7 +73,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.5";
+const H2W_SCRIPT_VERSION = "26.1228.6";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -691,6 +691,10 @@ async function syncDynamicContentScripts() {
 function conversationAutomationSiteForConversation(convKey) {
   const chatgpt = chatGptConversationInfo(convKey);
   if (chatgpt?.site === "chatgpt" && !chatgpt.project_id && chatgpt.conversation_id) return "chatgpt";
+  const gemini = PROVIDER_REGISTRY.gemini?.parseConversation?.(convKey);
+  if (gemini?.site === "gemini" && gemini.conversation_id) {
+    return experimentalSiteEnabled("gemini") ? "gemini" : null;
+  }
   return jsonBridgeSiteForConversation(convKey);
 }
 
@@ -764,7 +768,7 @@ function validateJsonBridgeSender(msg, sender) {
 async function authorizeConversationAutomation(msg, sender) {
   const convKey = String(msg?.convKey || "").trim();
   const site = String(msg?.site || "").trim();
-  if (["z.ai", "deepseek"].includes(site) && !experimentalSiteEnabled(site)) {
+  if (["z.ai", "deepseek", "gemini"].includes(site) && !experimentalSiteEnabled(site)) {
     return { ok: false, error: "experimental-site-disabled" };
   }
   const expectedSite = conversationAutomationSiteForConversation(convKey);
@@ -776,6 +780,11 @@ async function authorizeConversationAutomation(msg, sender) {
     if (expectedSite === "chatgpt") {
       const senderInfo = chatGptConversationInfo(senderUrl);
       if (!senderInfo || senderInfo.project_id || senderInfo.convKey !== convKey) {
+        return { ok: false, error: "conversation-automation-sender-mismatch" };
+      }
+    } else if (expectedSite === "gemini") {
+      const senderInfo = PROVIDER_REGISTRY.gemini?.parseConversation?.(senderUrl);
+      if (!senderInfo || senderInfo.convKey !== convKey) {
         return { ok: false, error: "conversation-automation-sender-mismatch" };
       }
     } else if (new URL(senderUrl).origin !== new URL(convKey).origin) {
@@ -5823,7 +5832,7 @@ async function sendBrowserActuationTabMessage(tabId, message, responseTimeoutMs 
 }
 
 async function handoffMessageWithRequiredApps(site, message) {
-  if (site !== "chatgpt"
+  if (!["chatgpt", "gemini"].includes(site)
       || Array.isArray(message?.requiredApps)
       || !["h2w_handoff_prompt", "h2w_handoff_seed"].includes(String(message?.type || ""))) {
     return message;
@@ -10310,13 +10319,16 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
   const rawText = String(template || "").trim();
 
   if (isLlmNudge) {
+    const reqApps = bindingRequiredApps(b);
+    const optApps = (!reqApps.length && b?.site === "gemini") ? ["mmmux"] : [];
     const payload = {
       type: "h2w_wake",
       data: {
         template: rawText,
         llmNudge: true,
         autoAllow: true,
-        requiredApps: bindingRequiredApps(b),
+        requiredApps: reqApps,
+        ...(optApps.length ? { optionalApps: optApps } : {}),
       },
     };
     return deliverWakeToTab(b, payload, { experimentalToken: routeExpToken });
@@ -10385,6 +10397,8 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
   if (idle_hint && !String(effectiveTemplate || "").includes("{idle_hint}") && !rendered.includes(idle_hint)) {
     rendered = `${rendered}\n\n${idle_hint}`.trim();
   }
+  const reqApps = bindingRequiredApps(b);
+  const optApps = (!reqApps.length && b?.site === "gemini") ? ["mmmux"] : [];
   const payload = {
     type: "h2w_wake",
     data: {
@@ -10400,7 +10414,8 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
       template: rendered,
       autoAllow: true,
       own_task: ownTask === true,
-      requiredApps: bindingRequiredApps(b),
+      requiredApps: reqApps,
+      ...(optApps.length ? { optionalApps: optApps } : {}),
     },
   };
 
@@ -10723,13 +10738,16 @@ async function manualDirectContinue(tabId, convKey, expToken = null) {
     : convBindings;
   const binding = actorBindings[0] || null;
   const target = binding || { tabId, convKey, site: expToken?.site || "chatgpt" };
+  const reqApps = bindingRequiredApps(binding);
+  const optApps = (!reqApps.length && target?.site === "gemini") ? ["mmmux"] : [];
   return deliverWakeToTab({ ...target, tabId, convKey }, {
     type: "h2w_wake",
     data: {
       template: configuredManualContinueMessage(),
       manual: true,
       autoAllow: false,
-      requiredApps: bindingRequiredApps(binding),
+      requiredApps: reqApps,
+      ...(optApps.length ? { optionalApps: optApps } : {}),
     },
   }, { experimentalToken: expToken, allowUrlRecovery: false });
 }
@@ -10828,6 +10846,7 @@ async function manualLlmJudgeContinue(tabId, convKey, userText, assistantText, e
   }
   const binding = primaryBindingForConv(bindings, convKey);
   const target = binding || { tabId, convKey, site: expToken?.site || "chatgpt" };
+  const optApps = (!bindingRequiredApps(binding).length && target?.site === "gemini") ? ["mmmux"] : [];
   const result = await deliverWakeToTab({ ...target, tabId, convKey }, {
     type: "h2w_wake",
     data: {
@@ -10836,6 +10855,7 @@ async function manualLlmJudgeContinue(tabId, convKey, userText, assistantText, e
       manual: true,
       autoAllow: false,
       requiredApps: bindingRequiredApps(binding),
+      ...(optApps.length ? { optionalApps: optApps } : {}),
     },
   }, { experimentalToken: expToken, allowUrlRecovery: false });
   if (!result?.ok) {
