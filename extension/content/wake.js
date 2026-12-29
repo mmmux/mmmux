@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.18";
+const H2W_CONTENT_VERSION = "26.1228.19";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -2802,7 +2802,7 @@ function normalizeHerdrMentionAlias(value) {
         error: "submit-unconfirmed",
       };
     }
-    if (!data.queueInsert && n && n === lastWakeNorm && Date.now() - lastWakeAt < 8000) {
+    if (!data.queueInsert && !data.allowAnomalyResend && n && n === lastWakeNorm && Date.now() - lastWakeAt < 8000) {
       return { ok: false, blocked: "dedupe" };
     }
     let resumeOnly = false;
@@ -10780,27 +10780,47 @@ function normalizeHerdrMentionAlias(value) {
     };
     const initialStruct = readTurnStructure();
     let lastSettledSig = assistantSignature(lastMessageByRole("assistant"));
+    let lastSettledTurnId = String(initialStruct?.turnId || "");
     let lastSettledKey = readTurnKey(lastSettledSig, initialStruct);
     let turnArmed = false;
     let turnStartedAt = 0;
     let wakeTriggeredTurn = false;
+    let idleMcpActivityBaseline = null;
     let turnStartMcpActivity = null;
     let turnActivityFetchSeq = 0;
     let stableTicks = 0;
     let abortedStableTicks = 0;
+    let emptyStableTicks = 0;
+    let lastEmptyTurnId = "";
     let lastCandidateLen = 0;
     let lastCandidateKey = "";
 
-    const captureTurnStartActivity = (fromWake = false) => {
+    const refreshIdleMcpActivityBaseline = () => {
+      if (typeof sendBg !== "function") return;
+      Promise.resolve()
+        .then(() => sendBg({ type: "h2w_mcp_activity" }))
+        .then((res) => {
+          if (res?.ok === true) {
+            idleMcpActivityBaseline = res;
+          }
+        })
+        .catch(() => {});
+    };
+
+    const captureTurnStartActivity = (fromWake = false, { preserveBaseline = false } = {}) => {
       wakeTriggeredTurn = Boolean(fromWake);
-      turnStartMcpActivity = null;
+      turnStartMcpActivity = idleMcpActivityBaseline;
+      if (preserveBaseline && idleMcpActivityBaseline) return;
       const reqSeq = ++turnActivityFetchSeq;
       if (typeof sendBg === "function") {
         Promise.resolve()
           .then(() => sendBg({ type: "h2w_mcp_activity" }))
           .then((res) => {
-            if (reqSeq === turnActivityFetchSeq && res?.ok === true) {
-              turnStartMcpActivity = res;
+            if (res?.ok === true) {
+              idleMcpActivityBaseline = res;
+              if (reqSeq === turnActivityFetchSeq && turnArmed) {
+                turnStartMcpActivity = res;
+              }
             }
           })
           .catch(() => {});
@@ -10810,16 +10830,18 @@ function normalizeHerdrMentionAlias(value) {
     const resetStability = () => {
       stableTicks = 0;
       abortedStableTicks = 0;
+      emptyStableTicks = 0;
+      lastEmptyTurnId = "";
       lastCandidateLen = 0;
       lastCandidateKey = "";
     };
 
-    const armTurn = (fromWake = false) => {
+    const armTurn = (fromWake = false, opts = {}) => {
       const wasArmed = turnArmed;
       turnArmed = true;
       if (!wasArmed || !turnStartedAt) {
         turnStartedAt = Date.now();
-        captureTurnStartActivity(fromWake);
+        captureTurnStartActivity(fromWake, opts);
       } else if (fromWake) {
         wakeTriggeredTurn = true;
       }
@@ -10831,6 +10853,7 @@ function normalizeHerdrMentionAlias(value) {
       captureTurnStartActivity(true);
       resetStability();
     };
+    refreshIdleMcpActivityBaseline();
 
     try {
       document.addEventListener("click", (event) => {
@@ -10854,8 +10877,8 @@ function normalizeHerdrMentionAlias(value) {
         return;
       }
       if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
-      if (document.hidden === true) return;
-      if (typeof permObs !== "undefined" && permObs && typeof permissionTryClick === "function") {
+      if (document.hidden === true && !turnArmed) return;
+      if (!document.hidden && typeof permObs !== "undefined" && permObs && typeof permissionTryClick === "function") {
         permissionTryClick();
       }
       const curConvKey = ADAPTER.getConversationKey() || "";
@@ -10865,15 +10888,18 @@ function normalizeHerdrMentionAlias(value) {
         if (!generatingNow) {
           const struct = readTurnStructure();
           lastSettledSig = assistantSignature(lastMessageByRole("assistant"));
+          lastSettledTurnId = String(struct?.turnId || "");
           lastSettledKey = readTurnKey(lastSettledSig, struct);
           turnArmed = false;
           turnStartedAt = 0;
           wakeTriggeredTurn = false;
           turnStartMcpActivity = null;
           resetStability();
+          refreshIdleMcpActivityBaseline();
           return;
         }
         lastSettledSig = "";
+        lastSettledTurnId = "";
         lastSettledKey = "";
         armTurn(false);
         return;
@@ -10882,13 +10908,88 @@ function normalizeHerdrMentionAlias(value) {
         armTurn(false);
         return;
       }
-      if (!turnArmed) return;
       const turnStructure = readTurnStructure();
-      const assistantText = normText(lastMessageByRole("assistant"));
-      if (!assistantText || ADAPTER.inputHasContent()) {
+      const curTurnId = String(turnStructure?.turnId || (typeof ADAPTER.getLatestTurnId === "function" ? ADAPTER.getLatestTurnId() : "") || "");
+      if (!turnArmed) {
+        if (curTurnId && curTurnId !== lastSettledTurnId) {
+          armTurn(false, { preserveBaseline: true });
+        } else {
+          return;
+        }
+      }
+      if (ADAPTER.inputHasContent()) {
         resetStability();
         return;
       }
+      const assistantText = normText(lastMessageByRole("assistant"));
+      const pendingPermission = typeof hasPendingPermissionCard === "function"
+        && Boolean(hasPendingPermissionCard());
+      if (!assistantText) {
+        if (
+          ADAPTER.name === "gemini"
+          && curTurnId
+          && curTurnId !== lastSettledTurnId
+          && turnStructure?.composerGenerating !== true
+          && !pendingPermission
+          && (turnStructure?.hasModelResponse === false || turnStructure?.responseCharCount === 0)
+        ) {
+          stableTicks = 0;
+          abortedStableTicks = 0;
+          lastCandidateLen = 0;
+          lastCandidateKey = "";
+          if (curTurnId === lastEmptyTurnId) {
+            emptyStableTicks += 1;
+          } else {
+            lastEmptyTurnId = curTurnId;
+            emptyStableTicks = 1;
+          }
+          if (emptyStableTicks < 6) return;
+          lastSettledTurnId = curTurnId;
+          lastSettledKey = `${curTurnId}:empty`;
+          turnArmed = false;
+          const endedAt = Date.now();
+          const startedAt = turnStartedAt || endedAt;
+          const capturedWake = wakeTriggeredTurn;
+          const capturedMcp = turnStartMcpActivity;
+          turnStartedAt = 0;
+          wakeTriggeredTurn = false;
+          turnStartMcpActivity = null;
+          resetStability();
+          refreshIdleMcpActivityBaseline();
+          if (automationEnabled !== true || !curConvKey) return;
+          void sendBg({
+            type: "h2w_turn_ended",
+            convKey: curConvKey,
+            conversation_id: typeof ADAPTER.getSessionIdentity === "function"
+              ? (ADAPTER.getSessionIdentity() || null)
+              : null,
+            session_ref: typeof registeredBrowserSessionRef === "string" && registeredBrowserSessionRef
+              ? registeredBrowserSessionRef
+              : null,
+            startedAt,
+            endedAt,
+            emptyResponse: true,
+            userText: normText(lastMessageByRole("user")),
+            assistantText: "",
+            ...(turnStructure ? { turnStructure } : {}),
+            ...(capturedWake ? { wakeTriggered: true } : {}),
+            ...(capturedMcp && typeof capturedMcp.mcp_call_seq === "number"
+              ? { turnStartMcpSeq: capturedMcp.mcp_call_seq }
+              : {}),
+            ...(capturedMcp && typeof capturedMcp.mcp_mutation_seq === "number"
+              ? { turnStartMutationSeq: capturedMcp.mcp_mutation_seq }
+              : {}),
+            ...(capturedMcp?.boot_id ? { turnStartBootId: capturedMcp.boot_id } : {}),
+          }).finally(() => {
+            void refreshPageHud();
+          });
+          return;
+        }
+        resetStability();
+        return;
+      }
+      emptyStableTicks = 0;
+      lastEmptyTurnId = "";
       const sig = assistantSignature(assistantText);
       const turnKey = readTurnKey(sig, turnStructure);
       const isAlreadySettled = turnKey
@@ -10901,8 +11002,6 @@ function normalizeHerdrMentionAlias(value) {
       const stopState = typeof ADAPTER.observeGenerationStopState === "function"
         ? ADAPTER.observeGenerationStopState()
         : "completed";
-      const pendingPermission = typeof hasPendingPermissionCard === "function"
-        && Boolean(hasPendingPermissionCard());
       const isNormalCompleted = stopState === "completed";
       const isAbortedShell = ADAPTER.name === "gemini"
         && turnStructure?.shellIncomplete === true
@@ -10938,6 +11037,7 @@ function normalizeHerdrMentionAlias(value) {
       }
 
       lastSettledSig = sig;
+      if (curTurnId) lastSettledTurnId = curTurnId;
       lastSettledKey = turnKey;
       turnArmed = false;
       const endedAt = Date.now();
@@ -10948,6 +11048,7 @@ function normalizeHerdrMentionAlias(value) {
       wakeTriggeredTurn = false;
       turnStartMcpActivity = null;
       resetStability();
+      refreshIdleMcpActivityBaseline();
       if (automationEnabled !== true || !curConvKey) return;
       void sendBg({
         type: "h2w_turn_ended",
