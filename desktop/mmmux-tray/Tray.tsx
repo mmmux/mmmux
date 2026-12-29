@@ -489,10 +489,8 @@ function GuardView() {
   const acct = () => flow.result()?.account ?? null;
   const installedAgents = () => (flow.result()?.detected_agents ?? []).filter((a) => a.available).length;
   const folderCount = () => store.authorizedFolders().length;
-  const versionText = () => store.daemonVersion() ? `v${store.daemonVersion()}` : "";
   const subtitleParts = () => [
     "macOS",
-    versionText(),
     store.relayRttMs() !== null ? `${store.relayRttMs()} ms` : "",
   ].filter(Boolean).join(" · ");
 
@@ -568,9 +566,11 @@ function GuardView() {
           class="flex-1 p-3.5 rounded-xl gap-1 items-start"
           style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
         >
-          <Text class="text-xs font-medium" style={{ color: c.muted }}>{t("navPermissions")}</Text>
+          <Text class="text-xs font-medium" style={{ color: c.muted }}>
+            {prefs.language() === "zh-CN" ? "已授权文件夹" : "Authorized Folders"}
+          </Text>
           <Text class="text-base font-semibold" style={{ color: c.onSurface }}>
-            {prefs.language() === "zh-CN" ? `${folderCount()} 个已授权文件夹` : `${folderCount()} folders`}
+            {prefs.language() === "zh-CN" ? `${folderCount()} 个目录` : `${folderCount()} folders`}
           </Text>
         </Button>
         <Button
@@ -578,9 +578,11 @@ function GuardView() {
           class="flex-1 p-3.5 rounded-xl gap-1 items-start"
           style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
         >
-          <Text class="text-xs font-medium" style={{ color: c.muted }}>{t("navAgents")}</Text>
+          <Text class="text-xs font-medium" style={{ color: c.muted }}>
+            {prefs.language() === "zh-CN" ? "本机已装 Agent" : "Detected Agents"}
+          </Text>
           <Text class="text-base font-semibold" style={{ color: c.onSurface }}>
-            {prefs.language() === "zh-CN" ? `${installedAgents()} 个已安装 Agent` : `${installedAgents()} installed`}
+            {prefs.language() === "zh-CN" ? `${installedAgents()} 个已安装` : `${installedAgents()} installed`}
           </Text>
         </Button>
       </View>
