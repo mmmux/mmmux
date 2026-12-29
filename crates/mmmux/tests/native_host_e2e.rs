@@ -757,3 +757,181 @@ async fn extension_host_boot_id_is_stable_across_contexts_and_advances_on_socket
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn push_mcp_activity_tracks_real_call_and_mutation_counters() {
+    let dir = temp_dir("mm_nh_mcp_activity");
+    let config_dir = dir.join("cfg");
+    fs::create_dir_all(&config_dir).unwrap();
+    let sock_path = dir.join("mmmuxd.sock");
+
+    let fake_hc = dir.join("hc");
+    fs::write(
+        &fake_hc,
+        "#!/bin/sh\nif [ \"$1\" = \"ls\" ]; then\n  echo '{\"machines\":[],\"terminals\":[]}'\n  exit 0\nfi\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&fake_hc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let daemon_rt = Arc::new(HostV2Runtime::new(
+        CrossDevicePoolSlot::default(),
+        Some("dev_act1".to_owned()),
+    ));
+    let ipc_handle = IpcServer::bind_unix(&sock_path, Arc::clone(&daemon_rt.ipc_state))
+        .await
+        .unwrap()
+        .spawn();
+
+    let origin = "chrome-extension://knpdclpdbbikgedpcclpmegmhgkifpgo/".to_owned();
+    let ctx = Arc::new(NativeHostContext {
+        config_dir: config_dir.clone(),
+        socket_path: sock_path.clone(),
+        caller_origin: Some(origin.clone()),
+        allowed_origins: vec![origin],
+        hc_binary: Some(fake_hc.display().to_string()),
+    });
+    let streams = Arc::new(Mutex::new(HashMap::new()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    dispatch_native_message(
+        &ctx,
+        &streams,
+        &tx,
+        json!({ "type": "request", "request_id": "st_1", "method": "GET", "path": "/push/state" }),
+    )
+    .await;
+    let state_body: Value =
+        serde_json::from_str(rx.recv().await.unwrap()["body"].as_str().unwrap()).unwrap();
+    let expected_boot_id = state_body["boot_id"].as_str().unwrap().to_owned();
+
+    let fetch_act = || {
+        let ctx = Arc::clone(&ctx);
+        let streams = Arc::clone(&streams);
+        let tx = tx.clone();
+        async move {
+            dispatch_native_message(
+                &ctx,
+                &streams,
+                &tx,
+                json!({
+                    "type": "request",
+                    "request_id": "act_req",
+                    "method": "GET",
+                    "path": "/push/mcp-activity",
+                }),
+            )
+            .await;
+        }
+    };
+
+    fetch_act().await;
+    let act0: Value =
+        serde_json::from_str(rx.recv().await.unwrap()["body"].as_str().unwrap()).unwrap();
+    assert_eq!(act0["ok"], true);
+    assert_eq!(act0["boot_id"].as_str().unwrap(), expected_boot_id);
+    assert_eq!(act0["mcp_call_seq"], 0);
+    assert_eq!(act0["mcp_mutation_seq"], 0);
+    assert!(act0["last_mcp_call_at_ms"].is_null());
+    assert!(act0["last_mcp_mutation_at_ms"].is_null());
+
+    let mk_ev =
+        |id: &str, tool: &str, outcome: &str| mmmux_proto::orchestration::LocalAuditEventV2 {
+            event_id: id.to_owned(),
+            created_at_unix: 1_700_000_000,
+            tool_name: tool.to_owned(),
+            sub_action: None,
+            route: "direct".to_owned(),
+            caller: "ext".to_owned(),
+            outcome: outcome.to_owned(),
+            latency_ms: 5,
+            path_hash: "deadbeef".to_owned(),
+            bytes_meta: 12,
+            error_code: None,
+            error_detail: None,
+        };
+
+    daemon_rt
+        .ipc_state
+        .push_local_audit_event(mk_ev("e1", "mmmux_fs_read", "ok"));
+    fetch_act().await;
+    let act1: Value =
+        serde_json::from_str(rx.recv().await.unwrap()["body"].as_str().unwrap()).unwrap();
+    assert_eq!(act1["mcp_call_seq"], 1);
+    assert_eq!(act1["mcp_mutation_seq"], 0);
+    assert!(act1["last_mcp_call_at_ms"].as_u64().is_some());
+    assert!(act1["last_mcp_mutation_at_ms"].is_null());
+
+    daemon_rt
+        .ipc_state
+        .push_local_audit_event(mk_ev("e2", "mmmux_exec", "ok"));
+    fetch_act().await;
+    let act2: Value =
+        serde_json::from_str(rx.recv().await.unwrap()["body"].as_str().unwrap()).unwrap();
+    assert_eq!(act2["mcp_call_seq"], 2);
+    assert_eq!(act2["mcp_mutation_seq"], 1);
+    assert!(act2["last_mcp_mutation_at_ms"].as_u64().is_some());
+
+    daemon_rt
+        .ipc_state
+        .push_local_audit_event(mk_ev("e3", "mmmux_exec", "denied"));
+    fetch_act().await;
+    let act3: Value =
+        serde_json::from_str(rx.recv().await.unwrap()["body"].as_str().unwrap()).unwrap();
+    assert_eq!(act3["mcp_call_seq"], 3);
+    assert_eq!(act3["mcp_mutation_seq"], 1);
+
+    ipc_handle.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bare_shell_terminal_with_null_status_normalizes_to_idle() {
+    let dir = temp_dir("mm_nh_bare_shell");
+    let config_dir = dir.join("cfg");
+    fs::create_dir_all(&config_dir).unwrap();
+    let sock_path = dir.join("mmmuxd.sock");
+
+    let fake_hc = dir.join("hc");
+    fs::write(
+        &fake_hc,
+        r#"#!/bin/sh
+if [ "$1" = "ls" ]; then
+  echo '{"machines":[],"terminals":[{"address":"t2sh","agent":"zsh","cwd":"/work/shell-only","status":null,"where":"tab1"},{"address":"t2ag","agent":"codex","cwd":"/work/agent-run","status":null,"where":"tab2"}]}'
+  exit 0
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&fake_hc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let origin = "chrome-extension://knpdclpdbbikgedpcclpmegmhgkifpgo/".to_owned();
+    let ctx = Arc::new(NativeHostContext {
+        config_dir,
+        socket_path: sock_path,
+        caller_origin: Some(origin.clone()),
+        allowed_origins: vec![origin],
+        hc_binary: Some(fake_hc.display().to_string()),
+    });
+    let streams = Arc::new(Mutex::new(HashMap::new()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    dispatch_native_message(
+        &ctx,
+        &streams,
+        &tx,
+        json!({ "type": "request", "request_id": "sh_1", "method": "GET", "path": "/push/state" }),
+    )
+    .await;
+    let body: Value =
+        serde_json::from_str(rx.recv().await.unwrap()["body"].as_str().unwrap()).unwrap();
+    let agents = body["agents"].as_array().unwrap();
+    let zsh_agent = agents.iter().find(|a| a["pane"] == "t2sh").unwrap();
+    let codex_agent = agents.iter().find(|a| a["pane"] == "t2ag").unwrap();
+    assert_eq!(zsh_agent["status"], "idle");
+    assert_eq!(codex_agent["status"], "working");
+
+    let _ = fs::remove_dir_all(&dir);
+}

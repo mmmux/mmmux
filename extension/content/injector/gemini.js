@@ -1009,6 +1009,60 @@ class GeminiAdapter extends BaseAdapter {
     return "in_progress";
   }
 
+  inspectLatestTurnStructure() {
+    const containers = this.allConversationContainers().filter((c) => this.elementVisible(c));
+    const latest = containers[containers.length - 1] || null;
+    const responses = latest
+      ? [...(latest.querySelectorAll?.("model-response") || [])].filter((mr) => this.elementVisible(mr))
+      : [];
+    const latestMr = responses[responses.length - 1] || null;
+    const target = latestMr || latest;
+    const footers = latestMr ? this.ownVisibleResponseFooters(latestMr) : [];
+    const hasFooter = footers.length > 0;
+    const hasAnimated = footers.some((f) => this.hasClassToken(f, "animated"));
+    const hasCompleteFooter = hasFooter && footers.every((f) => this.hasClassToken(f, "complete"));
+    const hasActions = Boolean(target && this.hasVisibleMessageActions(target));
+    const hasStoppedStatus = Boolean(latest && this.hasVisibleStoppedStatus(latest));
+    const composerGenerating = this.getStopButtonCandidates().length > 0 || hasAnimated;
+    const stopState = this.observeGenerationStopState();
+    const rawText = target ? String(target.innerText ?? target.textContent ?? "") : "";
+    const responseCharCount = rawText.replace(/\s+/g, " ").trim().length;
+    const q = (sel) => {
+      try { return Boolean(target?.querySelector?.(sel)); } catch (_) { return false; }
+    };
+    const hasCodeBlock = q("pre, code-block");
+    const hasStructuredList = q("ul, ol, table");
+    const hasToolCard = q(
+      "[data-test-id*='tool'], [data-test-id*='extension'], tool-call, extension-card, .extension-chip, [class*='tool-call'], [class*='mcp']",
+    );
+    const hasResponseContainer = Boolean(latestMr || latest);
+    const turnId = latest ? String(this.getContainerId(latest) || "") : "";
+    const shellIncomplete = Boolean(
+      hasResponseContainer
+      && !composerGenerating
+      && !hasCompleteFooter
+      && !hasActions
+      && !hasStoppedStatus
+      && stopState !== "completed",
+    );
+    return {
+      hasResponseContainer,
+      turnId,
+      hasFooter,
+      hasCompleteFooter,
+      hasCopyAction: hasActions,
+      hasActionBar: hasActions,
+      hasStoppedStatus,
+      composerGenerating,
+      stopState,
+      responseCharCount,
+      hasCodeBlock,
+      hasStructuredList,
+      hasToolCard,
+      shellIncomplete,
+    };
+  }
+
   noteStoppedTurn(userRef = null) {
     if (typeof userRef === "string" && userRef) {
       this._stoppedUserRefs.add(userRef);

@@ -204,11 +204,61 @@ pub struct DaemonIpcState {
     pub acked_task_event_ids: RwLock<BTreeSet<String>>,
     pub local_audit_queue:
         std::sync::Mutex<VecDeque<mmmux_proto::orchestration::LocalAuditEventV2>>,
+    mcp_call_seq: std::sync::atomic::AtomicU64,
+    mcp_mutation_seq: std::sync::atomic::AtomicU64,
+    last_mcp_call_at_ms: std::sync::atomic::AtomicU64,
+    last_mcp_mutation_at_ms: std::sync::atomic::AtomicU64,
     pub event_ledger: std::sync::Mutex<Option<SqliteEventLedger>>,
     pub event_ledger_path: std::sync::Mutex<Option<std::path::PathBuf>>,
     pub task_event_notify: tokio::sync::Notify,
     pub connect_mode: ConnectMode,
     pub started_at: Instant,
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn is_read_only_mcp_sub_action(sub_action: &str) -> bool {
+    let s = sub_action.trim().to_ascii_lowercase();
+    s.ends_with(".read")
+        || s.ends_with(".list")
+        || s.ends_with(".status")
+        || s.ends_with(".inspect")
+        || matches!(s.as_str(), "read" | "list" | "status" | "inspect" | "get")
+}
+
+fn is_mutating_mcp_audit_event(ev: &mmmux_proto::orchestration::LocalAuditEventV2) -> bool {
+    if ev.outcome == "denied" {
+        return false;
+    }
+    if matches!(
+        ev.tool_name.as_str(),
+        "mmmux_fs_write"
+            | "mmmux_fs_edit"
+            | "mmmux_fs_patch"
+            | "mmmux_exec"
+            | "mmmux_exec_start"
+            | "mmmux_exec_kill"
+            | "mmmux_prompt"
+            | "write_file"
+            | "run_command"
+            | "dispatch_agent"
+    ) {
+        return true;
+    }
+    if ev.tool_name == "mmmux_call" {
+        return ev
+            .sub_action
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|sub| !is_read_only_mcp_sub_action(sub));
+    }
+    false
 }
 
 fn generate_daemon_instance_id() -> String {
@@ -267,6 +317,10 @@ impl DaemonIpcState {
             task_events: RwLock::new(VecDeque::new()),
             acked_task_event_ids: RwLock::new(BTreeSet::new()),
             local_audit_queue: std::sync::Mutex::new(VecDeque::with_capacity(64)),
+            mcp_call_seq: std::sync::atomic::AtomicU64::new(0),
+            mcp_mutation_seq: std::sync::atomic::AtomicU64::new(0),
+            last_mcp_call_at_ms: std::sync::atomic::AtomicU64::new(0),
+            last_mcp_mutation_at_ms: std::sync::atomic::AtomicU64::new(0),
             event_ledger: std::sync::Mutex::new(None),
             event_ledger_path: std::sync::Mutex::new(None),
             task_event_notify: tokio::sync::Notify::new(),
@@ -331,6 +385,17 @@ impl DaemonIpcState {
     }
 
     pub fn push_local_audit_event(&self, ev: mmmux_proto::orchestration::LocalAuditEventV2) {
+        let now_ms = now_unix_ms();
+        self.mcp_call_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.last_mcp_call_at_ms
+            .store(now_ms, std::sync::atomic::Ordering::Release);
+        if is_mutating_mcp_audit_event(&ev) {
+            self.mcp_mutation_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.last_mcp_mutation_at_ms
+                .store(now_ms, std::sync::atomic::Ordering::Release);
+        }
         if let Ok(mut q) = self.local_audit_queue.lock() {
             while q.len() >= 256 {
                 q.pop_front();
@@ -578,6 +643,7 @@ impl DaemonIpcState {
 
         match req.method.as_str() {
             "daemon.status" => self.handle_daemon_status(id),
+            "mcp.activity" => self.handle_mcp_activity(id),
             "computers.list" => self.handle_computers_list(id),
             "workspaces.add" => self.handle_workspaces_add(id, req.params),
             "workspaces.revoke" => self.handle_workspaces_revoke(id, req.params),
@@ -645,6 +711,12 @@ impl DaemonIpcState {
             .map(|v| v.len())
             .unwrap_or(0);
         let (kill_switch_engaged, kill_switch_epoch) = self.guard.kill_switch.snapshot();
+        let last_call = self
+            .last_mcp_call_at_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        let last_mutation = self
+            .last_mcp_mutation_at_ms
+            .load(std::sync::atomic::Ordering::Acquire);
 
         JsonRpcResponse::ok(
             id,
@@ -664,6 +736,29 @@ impl DaemonIpcState {
                 "pending_approvals_count": pending_count,
                 "authorized_workspaces_count": workspaces_count,
                 "uptime_ms": self.started_at.elapsed().as_millis() as u64,
+                "mcp_call_seq": self.mcp_call_seq.load(std::sync::atomic::Ordering::Acquire),
+                "mcp_mutation_seq": self.mcp_mutation_seq.load(std::sync::atomic::Ordering::Acquire),
+                "last_mcp_call_at_ms": (last_call > 0).then_some(last_call),
+                "last_mcp_mutation_at_ms": (last_mutation > 0).then_some(last_mutation),
+            }),
+        )
+    }
+
+    fn handle_mcp_activity(&self, id: Value) -> JsonRpcResponse {
+        let last_call = self
+            .last_mcp_call_at_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        let last_mutation = self
+            .last_mcp_mutation_at_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "daemon_instance_id": self.daemon_instance_id,
+                "mcp_call_seq": self.mcp_call_seq.load(std::sync::atomic::Ordering::Acquire),
+                "mcp_mutation_seq": self.mcp_mutation_seq.load(std::sync::atomic::Ordering::Acquire),
+                "last_mcp_call_at_ms": (last_call > 0).then_some(last_call),
+                "last_mcp_mutation_at_ms": (last_mutation > 0).then_some(last_mutation),
             }),
         )
     }

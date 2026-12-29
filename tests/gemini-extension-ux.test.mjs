@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import {
   assistantDeclaresPendingWork,
+  classifyTurnActivityAnomaly,
   isIdleNudgeText,
   shouldAutoContinueWithoutLlm,
 } from "../extension/binding-core.js";
@@ -503,13 +504,13 @@ test("user automatically emits h2w_turn_ended for completed Gemini turns without
   assert.equal(sent.length, 0);
   intervalCb(); // tick 3 -> emits once
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].type, "h2w_turn_ended");
-  assert.equal(sent[0].convKey, convKey);
-  assert.equal(sent[0].conversation_id, sessionId);
-  assert.equal(sent[0].session_ref, "bs_demo");
-  assert.equal(sent[0].userText, "@Mmmux 继续");
-  assert.equal(sent[0].assistantText, "New reply finished, please reply continue.");
+  const turnEnded = sent.filter((m) => m.type === "h2w_turn_ended");
+  assert.equal(turnEnded.length, 1);
+  assert.equal(turnEnded[0].convKey, convKey);
+  assert.equal(turnEnded[0].conversation_id, sessionId);
+  assert.equal(turnEnded[0].session_ref, "bs_demo");
+  assert.equal(turnEnded[0].userText, "@Mmmux 继续");
+  assert.equal(turnEnded[0].assistantText, "New reply finished, please reply continue.");
   assert.ok(hudRefreshes >= 1);
 
   // 5. Auto-off suppresses emission while still advancing settled signature.
@@ -518,7 +519,7 @@ test("user automatically emits h2w_turn_ended for completed Gemini turns without
   assistantText = "Reply when Auto is off.";
   for (let i = 0; i < 4; i += 1) intervalCb();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(sent.length, 1);
+  assert.equal(sent.filter((m) => m.type === "h2w_turn_ended").length, 1);
 });
 
 test("user coordinates Gemini turn-end Auto with running workspaces and unbound pending-work tabs | Given maybeIdleNudgeInner extracted from background.js | When workspace is working without pending work versus unbound Gemini with explicit pending work versus unbound non-pending tab | Then working workspace defers to agent_settled, unbound Gemini continues, and non-pending unbound returns unbound", async () => {
@@ -827,4 +828,313 @@ test("user sees crisp 1px Porcelain card borders without flickering left inset s
   assert.match(ccCss, /\.pane\.pane-blocked:hover\s*\{\s*background:\s*var\(--blocked-soft\);\s*\}/);
   assert.match(ccCss, /\.pane\.pinned\s*\{\s*background:\s*var\(--working-soft\);\s*\}/);
   assert.match(ccCss, /\.pane\.pinned:hover\s*\{\s*background:\s*var\(--working-soft\);\s*\}/);
+});
+
+test("user detects aborted Gemini turn shell purely from structural incompleteness regardless of text | Given classifyTurnActivityAnomaly | When evaluating arbitrary gibberish XYZ-999 with shellIncomplete true versus false | Then only shellIncomplete true triggers aborted_shell safe_retry", () => {
+  const aborted = classifyTurnActivityAnomaly({
+    site: "gemini",
+    userText: "Check status",
+    assistantText: "XYZ-999",
+    turnStructure: { shellIncomplete: true, hasFooter: false, hasCopyAction: false },
+    deltaMcpCalls: 0,
+    deltaMutationCalls: 0,
+    bootIdChanged: false,
+    hasPendingPermission: false,
+    wakeTriggered: false,
+  });
+  assert.equal(aborted.anomalous, true);
+  assert.equal(aborted.kind, "aborted_shell");
+  assert.equal(aborted.retryMode, "safe_retry");
+
+  const normalSameText = classifyTurnActivityAnomaly({
+    site: "gemini",
+    userText: "Check status",
+    assistantText: "XYZ-999",
+    turnStructure: { shellIncomplete: false, hasFooter: true, hasCopyAction: true },
+    deltaMcpCalls: 1,
+    deltaMutationCalls: 0,
+    bootIdChanged: false,
+    hasPendingPermission: false,
+    wakeTriggered: false,
+  });
+  assert.equal(normalSameText.anomalous, false);
+});
+
+test("user splits zero-activity collapse and mutation reconcile_first retry modes from real MCP deltas | Given classifyTurnActivityAnomaly | When deltaMcpCalls is 0 vs 1, deltaMutationCalls is 1 on aborted shell, or permission card is pending | Then zero activity collapses safely, active MCP stays normal, mutations choose reconcile_first, and pending permission never triggers", () => {
+  const collapsed = classifyTurnActivityAnomaly({
+    site: "gemini",
+    userText: "@Mmmux run tests and inspect repo",
+    assistantText: "XYZ-999",
+    turnStructure: { shellIncomplete: false, hasFooter: true, hasCopyAction: true, hasToolCard: false },
+    deltaMcpCalls: 0,
+    deltaMutationCalls: 0,
+    bootIdChanged: false,
+    hasPendingPermission: false,
+    wakeTriggered: true,
+  });
+  assert.equal(collapsed.anomalous, true);
+  assert.equal(collapsed.kind, "zero_activity_collapse");
+  assert.equal(collapsed.retryMode, "safe_retry");
+
+  const withMcpCall = classifyTurnActivityAnomaly({
+    site: "gemini",
+    userText: "@Mmmux run tests and inspect repo",
+    assistantText: "XYZ-999",
+    turnStructure: { shellIncomplete: false, hasFooter: true, hasCopyAction: true, hasToolCard: false },
+    deltaMcpCalls: 1,
+    deltaMutationCalls: 0,
+    bootIdChanged: false,
+    hasPendingPermission: false,
+    wakeTriggered: true,
+  });
+  assert.equal(withMcpCall.anomalous, false);
+
+  const mutatedAbort = classifyTurnActivityAnomaly({
+    site: "gemini",
+    userText: "Apply edit",
+    assistantText: "XYZ-999",
+    turnStructure: { shellIncomplete: true, hasFooter: false, hasCopyAction: false },
+    deltaMcpCalls: 2,
+    deltaMutationCalls: 1,
+    bootIdChanged: false,
+    hasPendingPermission: false,
+    wakeTriggered: false,
+  });
+  assert.equal(mutatedAbort.anomalous, true);
+  assert.equal(mutatedAbort.kind, "aborted_shell");
+  assert.equal(mutatedAbort.retryMode, "reconcile_first");
+
+  const pendingPerm = classifyTurnActivityAnomaly({
+    site: "gemini",
+    userText: "Apply edit",
+    assistantText: "XYZ-999",
+    turnStructure: { shellIncomplete: true, hasFooter: false, hasCopyAction: false },
+    deltaMcpCalls: 0,
+    deltaMutationCalls: 0,
+    bootIdChanged: false,
+    hasPendingPermission: true,
+    wakeTriggered: false,
+  });
+  assert.equal(pendingPerm.anomalous, false);
+});
+
+test("user enforces bounded 2-retry backoff and exhaustion reset in maybeIdleNudgeInner | Given maybeIdleNudgeInner with anomaly retry state | When aborted_shell repeats 3 times then a normal completed turn settles | Then retries schedule 4000ms then 10000ms with safe_retry/reconcile_first, third attempt stops with anomaly_retry_exhausted, and normal turn resets count", async () => {
+  const fnStart = backgroundSource.indexOf("async function maybeIdleNudgeInner(msg)");
+  const fnEnd = backgroundSource.indexOf("\nfunction paceIntervalSec()", fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart);
+
+  const scheduled = [];
+  const badges = [];
+  const retryMap = new Map();
+  let mcpLive = { ok: true, boot_id: "boot_1", mcp_call_seq: 1, mcp_mutation_seq: 0 };
+
+  const ctx = {
+    Date,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Array,
+    Math,
+    Map,
+    MAX_ANOMALY_RETRIES_PER_GOAL: 2,
+    ANOMALY_RETRY_DELAYS_MS: [4000, 10000],
+    anomalyRetryStateByConv: retryMap,
+    clearAnomalyRetryTimer: (k) => { const p = retryMap.get(k); if (p) p.timerId = null; },
+    resetAnomalyRetryState: (k) => { retryMap.delete(k); },
+    anomalyRetryPrompt: (mode) => (mode === "reconcile_first" ? "RECONCILE_PROMPT" : "SAFE_PROMPT"),
+    fetchLocalMcpActivity: async () => mcpLive,
+    classifyTurnActivityAnomaly,
+    setActionBadge: (text) => { badges.push(text); },
+    setTimeout: (_fn, ms) => { scheduled.push(ms); return scheduled.length; },
+    routeWake: async () => ({ ok: true }),
+    lastTurnEndedPayload: new Map(),
+    lastJudgedAssistantFp: new Map(),
+    lastIdleNudgeAt: new Map(),
+    queuedInsertActorAccountRef: () => ({ accountRef: "bra_1", identityStatus: "verified" }),
+    loadBindings: async () => ({}),
+    bindingsForConv: () => [],
+    filterBindingsForTabActor: (rows) => rows,
+    bindingOwningAccountRef: () => null,
+    queuedInsertStateForConversation: async () => ({ count: 0 }),
+    automationScopeForConversation: () => ({ enabled: true }),
+    paceIntervalSec: () => 30,
+    rememberConversationNudgeState: (map, k, v) => { map.set(k, v); },
+    rememberIdleNudge: (_k, r) => r,
+    browserConversationInfoFromSupportedUrl: () => ({ site: "gemini" }),
+    assistantDeclaresPendingWork,
+    runtimeSemanticCapabilities: async () => ({ chat_available: false }),
+    requestOwnedTabSnapshot: async () => ({ generating: false, turnInProgress: false }),
+    looksLikeSubstantiveReply: () => true,
+    isIdleNudgeText,
+    assistantNudgeFingerprint: (t) => `fp:${String(t).length}`,
+    workingPaneMap: () => ({}),
+    scheduleIdleNudgeRetry: () => {},
+    clearIdleNudgeRetry: () => {},
+    runGoalSupervisor: async () => ({ owned: false }),
+    autoContinueWithoutLlm: async () => ({ nudged: false, reason: "fallback_complete" }),
+    callLog: () => {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(backgroundSource.slice(fnStart, fnEnd), ctx);
+
+  const convKey = "https://gemini.google.com/app/9988776655443322";
+  const r1 = await ctx.maybeIdleNudgeInner({
+    convKey,
+    _senderTabId: 21,
+    userText: "Run check",
+    assistantText: "XYZ-999",
+    turnStructure: { shellIncomplete: true, hasFooter: false, hasCopyAction: false },
+    turnStartMcpSeq: 1,
+    turnStartMutationSeq: 0,
+    turnStartBootId: "boot_1",
+  });
+  assert.equal(r1.reason, "anomaly_retry_scheduled");
+  assert.equal(r1.attempt, 1);
+  assert.equal(r1.delay_ms, 4000);
+  assert.equal(r1.retry_mode, "safe_retry");
+  assert.equal(r1.send, "SAFE_PROMPT");
+
+  mcpLive = { ok: true, boot_id: "boot_1", mcp_call_seq: 3, mcp_mutation_seq: 1 };
+  const r2 = await ctx.maybeIdleNudgeInner({
+    convKey,
+    _senderTabId: 21,
+    userText: "Run check",
+    assistantText: "XYZ-999",
+    turnStructure: { shellIncomplete: true, hasFooter: false, hasCopyAction: false },
+    turnStartMcpSeq: 1,
+    turnStartMutationSeq: 0,
+    turnStartBootId: "boot_1",
+  });
+  assert.equal(r2.reason, "anomaly_retry_scheduled");
+  assert.equal(r2.attempt, 2);
+  assert.equal(r2.delay_ms, 10000);
+  assert.equal(r2.retry_mode, "reconcile_first");
+  assert.equal(r2.send, "RECONCILE_PROMPT");
+
+  const r3 = await ctx.maybeIdleNudgeInner({
+    convKey,
+    _senderTabId: 21,
+    userText: "Run check",
+    assistantText: "XYZ-999",
+    turnStructure: { shellIncomplete: true, hasFooter: false, hasCopyAction: false },
+    turnStartMcpSeq: 3,
+    turnStartMutationSeq: 1,
+    turnStartBootId: "boot_1",
+  });
+  assert.equal(r3.nudged, false);
+  assert.equal(r3.reason, "anomaly_retry_exhausted");
+  assert.deepEqual(badges, ["!"]);
+  assert.deepEqual(scheduled, [4000, 10000]);
+
+  // Normal completed turn clears retry count for subsequent goals.
+  ctx.loadBindings = async () => ({ [convKey]: { convKey, site: "gemini", status: "idle", tabId: 21 } });
+  ctx.bindingsForConv = (all, k) => (all[k] ? [all[k]] : []);
+  const rNormal = await ctx.maybeIdleNudgeInner({
+    convKey,
+    _senderTabId: 21,
+    userText: "Summarize",
+    assistantText: "Here is a complete normal response with plenty of substantive detail for the user.",
+    turnStructure: { shellIncomplete: false, hasFooter: true, hasCopyAction: true },
+    turnStartMcpSeq: 3,
+    turnStartMutationSeq: 1,
+    turnStartBootId: "boot_1",
+  });
+  assert.equal(rNormal.reason, "fallback_complete");
+  assert.equal(retryMap.has(convKey), false);
+});
+
+test("user emits h2w_turn_ended for incomplete Gemini shell after 4 ticks using turnId keys and pauses on pending permission | Given startProviderTurnEndWatch | When two aborted turns share identical text with distinct turnIds and a permission card appears | Then pending permission suppresses emission while distinct turnIds each emit after 4 ticks with MCP baseline", async () => {
+  const startFn = wakeSource.indexOf("function startProviderTurnEndWatch()");
+  const endFn = wakeSource.indexOf("\n  // ---- Idle nudge:", startFn);
+  assert.ok(startFn > 0 && endFn > startFn);
+
+  let intervalCb = null;
+  const sent = [];
+  let turnId = "turn-0";
+  let assistantText = "XYZ-999";
+  let pendingPermission = false;
+  let shellIncomplete = true;
+  let mcpSeq = 5;
+
+  const ctx = {
+    providerTurnEndWatchStarted: false,
+    providerTurnEndArmHook: null,
+    registeredBrowserSessionRef: "bs_ab",
+    document: { hidden: false, addEventListener() {} },
+    Date,
+    Promise,
+    setInterval(fn) { intervalCb = fn; return 1; },
+    clearInterval() {},
+    runtimeAlive: () => true,
+    isExperimentalSiteActive: () => true,
+    isTurnInProgress: () => false,
+    isComposerGenerating: () => false,
+    hasPendingPermissionCard: () => pendingPermission,
+    lastMessageByRole: (role) => (role === "assistant" ? assistantText : "Do task"),
+    assistantSignature: (t) => `${String(t || "").length}:${String(t || "")}`,
+    normText: (t) => String(t || "").replace(/\s+/g, " ").trim(),
+    isSendButton: () => false,
+    findSendButton: () => null,
+    sendBg: async (msg) => {
+      sent.push(msg);
+      if (msg.type === "h2w_mcp_activity") {
+        return { ok: true, boot_id: "boot_1", mcp_call_seq: mcpSeq, mcp_mutation_seq: 0 };
+      }
+      return { ok: true };
+    },
+    refreshPageHud: async () => {},
+    ADAPTER: {
+      name: "gemini",
+      getConversationKey: () => "https://gemini.google.com/app/aborted1234567890",
+      getSessionIdentity: () => "aborted1234567890",
+      getInputEl: () => null,
+      observeGenerationStopState: () => "in_progress",
+      inspectLatestTurnStructure: () => ({
+        turnId,
+        hasResponseContainer: true,
+        hasFooter: !shellIncomplete,
+        hasCopyAction: !shellIncomplete,
+        shellIncomplete,
+      }),
+      inputHasContent: () => false,
+    },
+    automationEnabled: true,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${wakeSource.slice(startFn, endFn)}\nstartProviderTurnEndWatch();`, ctx);
+
+  // Turn 1 with pending permission must not emit on aborted-shell path.
+  turnId = "turn-1";
+  pendingPermission = true;
+  ctx.providerTurnEndArmHook();
+  await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 6; i += 1) intervalCb();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.filter((m) => m.type === "h2w_turn_ended").length, 0);
+
+  // Clearing permission requires 4 consecutive ticks to emit.
+  pendingPermission = false;
+  intervalCb();
+  intervalCb();
+  intervalCb();
+  assert.equal(sent.filter((m) => m.type === "h2w_turn_ended").length, 0);
+  intervalCb();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // Turn 2 with identical assistantText ("XYZ-999") but new turnId emits again.
+  turnId = "turn-2";
+  mcpSeq = 8;
+  ctx.providerTurnEndArmHook();
+  await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 4; i += 1) intervalCb();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const emitted = sent.filter((m) => m.type === "h2w_turn_ended");
+  assert.equal(emitted.length, 2);
+  assert.equal(emitted[0].turnStructure.shellIncomplete, true);
+  assert.equal(emitted[0].turnStartMcpSeq, 5);
+  assert.equal(emitted[0].wakeTriggered, true);
+  assert.equal(emitted[1].turnStructure.turnId, "turn-2");
+  assert.equal(emitted[1].turnStartMcpSeq, 8);
 });

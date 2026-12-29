@@ -239,6 +239,63 @@ fn normalize_hc_status(raw: Option<&str>) -> &'static str {
     }
 }
 
+fn normalize_hc_terminal_status(raw_status: Option<&str>, agent: Option<&str>) -> &'static str {
+    if raw_status
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        let agent_norm = agent.unwrap_or("").trim().to_ascii_lowercase();
+        let base = agent_norm.rsplit('/').next().unwrap_or(&agent_norm);
+        if matches!(
+            base,
+            "" | "shell"
+                | "sh"
+                | "zsh"
+                | "bash"
+                | "fish"
+                | "dash"
+                | "ksh"
+                | "tcsh"
+                | "nu"
+                | "pwsh"
+                | "powershell"
+                | "cmd"
+        ) {
+            return "idle";
+        }
+    }
+    normalize_hc_status(raw_status)
+}
+
+async fn build_push_mcp_activity(ctx: &NativeHostContext) -> Value {
+    let act_res = ipc_call(&ctx.socket_path, "mcp.activity", json!({})).await;
+    let daemon_online = act_res.is_ok();
+    let act_val = act_res.unwrap_or_else(|_| json!({}));
+    let mcp_call_seq = act_val
+        .get("mcp_call_seq")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mcp_mutation_seq = act_val
+        .get("mcp_mutation_seq")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let last_mcp_call_at_ms = act_val.get("last_mcp_call_at_ms").and_then(Value::as_u64);
+    let last_mcp_mutation_at_ms = act_val
+        .get("last_mcp_mutation_at_ms")
+        .and_then(Value::as_u64);
+    let boot_id = daemon_boot_id(ctx, &act_val);
+    json!({
+        "ok": daemon_online,
+        "boot_id": boot_id,
+        "mcp_call_seq": mcp_call_seq,
+        "mcp_mutation_seq": mcp_mutation_seq,
+        "last_mcp_call_at_ms": last_mcp_call_at_ms,
+        "last_mcp_mutation_at_ms": last_mcp_mutation_at_ms,
+        "mcp_calls": mcp_call_seq,
+    })
+}
+
 async fn build_push_state(ctx: &NativeHostContext) -> Value {
     let (daemon_res, ent_res, pending_res, hc_snap) = tokio::join!(
         ipc_call(&ctx.socket_path, "daemon.status", json!({})),
@@ -277,7 +334,7 @@ async fn build_push_state(ctx: &NativeHostContext) -> Value {
             let cwd = t.cwd.clone().unwrap_or_default();
             let ws_id = stable_workspace_id(&cwd);
             let label = workspace_label(&cwd);
-            let mut status = normalize_hc_status(t.status.as_deref());
+            let mut status = normalize_hc_terminal_status(t.status.as_deref(), t.agent.as_deref());
             if blocked_panes.contains(&t.address) {
                 status = "blocked";
             }
@@ -892,6 +949,7 @@ async fn handle_http_request(ctx: &NativeHostContext, req: &Value) -> Value {
 
     let (status, payload) = match (method.as_str(), path) {
         ("GET", "/push/state") | ("GET", "/health") => (200, build_push_state(ctx).await),
+        ("GET", "/push/mcp-activity") => (200, build_push_mcp_activity(ctx).await),
         ("GET", "/extension/fleet") => (200, build_extension_fleet(ctx).await),
         ("POST", "/extension/browser/registry") => {
             handle_browser_registry(ctx, parse_request_body_json(req)).await
@@ -904,8 +962,7 @@ async fn handle_http_request(ctx: &NativeHostContext, req: &Value) -> Value {
             if p.starts_with("/extension/browser/")
                 || p.starts_with("/extension/agent/tasks")
                 || p == "/extension/semantic/status"
-                || p.starts_with("/extension/continuity/")
-                || p == "/push/mcp-activity" =>
+                || p.starts_with("/extension/continuity/") =>
         {
             (
                 200,
@@ -954,7 +1011,8 @@ pub async fn poll_and_emit_sse_transitions(
         let ws = stable_workspace_id(&cwd);
         next_workspaces.insert(ws.clone());
         let agent = t.agent.clone().unwrap_or_else(|| "shell".to_owned());
-        let status = normalize_hc_status(t.status.as_deref()).to_owned();
+        let status =
+            normalize_hc_terminal_status(t.status.as_deref(), t.agent.as_deref()).to_owned();
         next_panes.insert(t.address.clone(), (ws, agent, status));
     }
 
