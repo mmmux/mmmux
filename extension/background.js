@@ -75,7 +75,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.17";
+const H2W_SCRIPT_VERSION = "26.1228.18";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -8604,7 +8604,7 @@ function scheduleSettledWakeRetry(storeKey, ctx) {
       }
       const failReason = String(retryRouted?.reason || retryRouted?.error || retryRouted?.blocked || "wake_failed");
       if (convKey && failReason !== "disabled" && typeof rememberIdleNudge === "function") {
-        rememberIdleNudge(convKey, { nudged: false, reason: "wake_failed", error: failReason });
+        rememberIdleNudge(convKey, { nudged: false, reason: "wake_failed", cause: failReason, error: failReason });
       }
       if (failReason !== "disabled") setActionBadge("!", "#d97706", 6000);
       if (attempt + 1 < SETTLED_WAKE_RETRY_DELAYS_MS.length && isRetryableSettledWakeFailure(retryRouted)) {
@@ -8621,7 +8621,7 @@ function noteSettledWakeFailure(b, routed, { fields, effectiveTemplate, wakeKind
     || "";
   const failReason = String(routed?.reason || routed?.error || routed?.blocked || "wake_failed");
   if (convKey && failReason !== "disabled" && typeof rememberIdleNudge === "function") {
-    rememberIdleNudge(convKey, { nudged: false, reason: "wake_failed", error: failReason });
+    rememberIdleNudge(convKey, { nudged: false, reason: "wake_failed", cause: failReason, error: failReason });
   }
   if (isRetryableSettledWakeFailure(routed)) {
     scheduleSettledWakeRetry(storeKey, {

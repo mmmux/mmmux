@@ -378,11 +378,44 @@ class GeminiAdapter extends BaseAdapter {
     if (!input) return [];
     const out = [];
     const seen = new Set();
-    for (const chip of this.getVerifiedAppChipNodes(input)) {
-      const kw = this._extractVerifiedChipKeyword(chip);
+    const addKw = (kw) => {
       if (kw && !seen.has(kw)) {
         seen.add(kw);
         out.push(kw);
+      }
+    };
+    for (const chip of this.getVerifiedAppChipNodes(input)) {
+      addKw(this._extractVerifiedChipKeyword(chip));
+    }
+    const scope = typeof this.getComposerScope === "function" ? this.getComposerScope() : null;
+    if (scope && scope !== input) {
+      for (const chip of this.getVerifiedAppChipNodes(scope)) {
+        if (typeof input.contains === "function" && input.contains(chip)) continue;
+        if (!this.elementVisible(chip)) continue;
+        addKw(this._extractVerifiedChipKeyword(chip));
+      }
+      const candidates = typeof scope.querySelectorAll === "function"
+        ? scope.querySelectorAll('mat-chip, mat-chip-row, [role="button"], button')
+        : [];
+      for (const el of candidates) {
+        if (!el || (typeof input.contains === "function" && input.contains(el))) continue;
+        if (!this.elementVisible(el)) continue;
+        if (typeof this.isSendButton === "function" && this.isSendButton(el)) continue;
+        const aria = String(el.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+        const text = String(el.textContent || "").replace(/\s+/g, " ").trim();
+        if (/(?:stop|send|发送|停止|mic|microphone|voice|语音|麦克风|upload|attach|上传|附件|add file|open upload)/i.test(aria)) {
+          continue;
+        }
+        const exactMatch = aria.match(/^(?:@?(mmmux|herdr)|(?:remove|取消选择|移除|unselect)\s+@?(mmmux|herdr))$/i)
+          || text.match(/^(?:@?(mmmux|herdr)|(?:remove|取消选择|移除|unselect)\s+@?(mmmux|herdr))$/i);
+        if (exactMatch) {
+          addKw(String(exactMatch[1] || exactMatch[2]).toLowerCase());
+          continue;
+        }
+        if (text && text.length <= 28) {
+          const pillMatch = text.match(/(?:^|\s)@?(mmmux|herdr)(?:\s|[×x✕]|$)/i);
+          if (pillMatch) addKw(String(pillMatch[1]).toLowerCase());
+        }
       }
     }
     return out;

@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.17";
+const H2W_CONTENT_VERSION = "26.1228.18";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -606,7 +606,10 @@ function normalizeHerdrMentionAlias(value) {
       });
     }
   }
+  let activeSearchSelfWriteOpId = null;
   async function insertMainWorld(text, selector, append = false, extraOptions = null) {
+    const inheritedSelfWriteOpId = activeSearchSelfWriteOpId;
+    activeSearchSelfWriteOpId = null;
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
       return { ok: false, error: "experimental-site-disabled" };
     }
@@ -625,6 +628,11 @@ function normalizeHerdrMentionAlias(value) {
           append,
           ...activeActuationScopePayload(guardCheck.guard),
         };
+        const resolvedSelfWriteOpId = (extraOptions && typeof extraOptions.selfWriteOpId === "string" && extraOptions.selfWriteOpId)
+          || inheritedSelfWriteOpId;
+        if (resolvedSelfWriteOpId) {
+          msgPayload.selfWriteOpId = resolvedSelfWriteOpId;
+        }
         if (extraOptions && typeof extraOptions === "object") {
           if (typeof extraOptions.expectedDraftText === "string") {
             msgPayload.expectedDraftText = extraOptions.expectedDraftText;
@@ -651,9 +659,6 @@ function normalizeHerdrMentionAlias(value) {
           }
           if (typeof extraOptions.clearOpId === "string" && extraOptions.clearOpId) {
             msgPayload.clearOpId = extraOptions.clearOpId;
-          }
-          if (typeof extraOptions.selfWriteOpId === "string" && extraOptions.selfWriteOpId) {
-            msgPayload.selfWriteOpId = extraOptions.selfWriteOpId;
           }
         }
         chrome.runtime.sendMessage(msgPayload, (resp) => {
@@ -697,7 +702,12 @@ function normalizeHerdrMentionAlias(value) {
     if (ADAPTER.policy?.exactComposerMatch === true) {
       const canonical = typeof canonicalAcceptanceText === "function" ? canonicalAcceptanceText : normText;
       const wanted = canonical(text);
-      return Boolean(wanted) && canonical(el.innerText || el.textContent || "") === wanted;
+      const hasSelectedAppPills = typeof ADAPTER.getSelectedComposerApps === "function"
+        && ADAPTER.getSelectedComposerApps().length > 0;
+      const liveText = hasSelectedAppPills && typeof ADAPTER.getComposerTextWithoutAppPills === "function"
+        ? ADAPTER.getComposerTextWithoutAppPills()
+        : (el.innerText || el.textContent || "");
+      return Boolean(wanted) && canonical(liveText) === wanted;
     }
     const target = normText(text);
     if (!target) return false;
@@ -1877,7 +1887,17 @@ function normalizeHerdrMentionAlias(value) {
             || (typeof ADAPTER.getInputEl === "function" && ADAPTER.getInputEl() !== appSearchBaseEl)) {
           return { ok: false, error: 'required-app-not-found' };
         }
-        const prefix = selector ? await insertMainWorld('@', selector, ADAPTER.getSelectedComposerApps().length > 0) : null;
+        const prefixSw = typeof registerSelfWriteOp === "function"
+          ? registerSelfWriteOp(appSearchBaseEl)
+          : null;
+        let prefix = null;
+        try {
+          activeSearchSelfWriteOpId = prefixSw?.selfWriteOpId || null;
+          prefix = selector ? await insertMainWorld('@', selector, ADAPTER.getSelectedComposerApps().length > 0) : null;
+        } finally {
+          activeSearchSelfWriteOpId = null;
+          prefixSw?.cleanup?.();
+        }
         const postPrefixText = ADAPTER.getComposerTextWithoutAppPills().trim();
         const postPrefixSnapshot = prefix?.ok
             && !readIsComposing()
@@ -1915,7 +1935,17 @@ function normalizeHerdrMentionAlias(value) {
           setAppSearchReceipt(null);
           return { ok: false, error: 'required-app-not-found' };
         }
-        const search = await insertMainWorld(app, selector, true);
+        const searchSw = typeof registerSelfWriteOp === "function"
+          ? registerSelfWriteOp(appSearchBaseEl)
+          : null;
+        let search = null;
+        try {
+          activeSearchSelfWriteOpId = searchSw?.selfWriteOpId || null;
+          search = await insertMainWorld(app, selector, true);
+        } finally {
+          activeSearchSelfWriteOpId = null;
+          searchSw?.cleanup?.();
+        }
         const postSearchText = ADAPTER.getComposerTextWithoutAppPills();
         const postSearchSnapshot = search?.ok
             && !readIsComposing()
@@ -2783,10 +2813,26 @@ function normalizeHerdrMentionAlias(value) {
       && typeof ADAPTER.composerHasOnlyAppPills === 'function'
       && ADAPTER.composerHasOnlyAppPills(appsForOnlyCheck);
     if (ADAPTER.inputHasContent() && !data.llmNudge && !requiredAppsOnly) {
-      if (ADAPTER.policy?.exactComposerMatch === true || boundedBrowserActuation) {
+      if (boundedBrowserActuation) {
         return { ok: false, blocked: "user-typing" };
       }
-      if (composerHasSameWake(text)) {
+      if (ADAPTER.policy?.exactComposerMatch === true) {
+        const curInputEl = typeof ADAPTER.getInputEl === "function" ? ADAPTER.getInputEl() : null;
+        const ownedOp = typeof automationDraftOpByEl !== "undefined" && curInputEl
+          ? automationDraftOpByEl.get(curInputEl)
+          : null;
+        const hasValidAutomationLease = Boolean(
+          ownedOp
+          && typeof composerEditRevision === "number"
+          && ownedOp.editRevision === composerEditRevision
+          && !(typeof composerIsComposing === "boolean" && composerIsComposing),
+        );
+        if (hasValidAutomationLease && composerHasSameWake(text)) {
+          resumeOnly = true;
+        } else {
+          return { ok: false, blocked: "user-typing" };
+        }
+      } else if (composerHasSameWake(text)) {
         resumeOnly = true;
       } else if (isExtensionStaleComposer(composerNorm())) {
         clearBeforeInsert = true;
@@ -11669,8 +11715,9 @@ function normalizeHerdrMentionAlias(value) {
     const cause = String(last?.cause || "").trim();
     const causeLabel = cause ? hudText(`reason_${cause}`, null, cause) : "";
     const retry = reason === "llm_ambiguous" || reason === "wake_failed";
+    const retryResult = retry && causeLabel && cause !== reason ? `${result} (${causeLabel})` : result;
     const message = retry
-      ? hudText("auto_result_retry", { result }, `Auto: ${result}; no message sent, will retry.`)
+      ? hudText("auto_result_retry", { result: retryResult }, `Auto: ${retryResult}; no message sent, will retry.`)
       : causeLabel && cause !== reason
         ? hudText("auto_result_with_cause", { result, cause: causeLabel }, `Auto: ${result} (${causeLabel})`)
         : hudText("auto_result", { result }, `Auto: ${result}`);
@@ -11680,7 +11727,7 @@ function normalizeHerdrMentionAlias(value) {
       tone: marker[1],
       reason,
       message,
-      key: `${turnKey}:${reason}`,
+      key: `${turnKey}:${reason}${cause ? `:${cause}` : ""}`,
       at: Number(last?.at || 0),
     };
   }
