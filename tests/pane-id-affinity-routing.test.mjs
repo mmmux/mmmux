@@ -314,3 +314,60 @@ test("user gets one unambiguous MMmux mention candidate and clicks persistent Al
     assert.equal(otherDeny.clickCount, 0);
   }
 });
+
+test("user mounts @MMmux on Gemini even when the browser window is unfocused and mounts watcher on core startup | Given Gemini DOM with document.hasFocus returning false while visible and activeElement on editor with @mmmux plus wake.js main startup IIFE | When getComposerAppCandidates runs unstubbed and wake.js startup branch is inspected | Then unfocused visible page resolves the single collapsed mat-option while hidden page returns empty, and core startup calls startAutoMountMmmuxWatch", () => {
+  const innerBtn = makeNode({ tag: "button", text: "MMmux" });
+  const outerOpt = makeNode({ tag: "mat-option", attrs: { role: "option" }, children: [innerBtn] });
+  const overlay = makeNode({ tag: "div", attrs: { class: "cdk-overlay-pane" }, children: [outerOpt] });
+  const editor = makeNode({ tag: "div", attrs: { contenteditable: "true" }, text: "@mmmux" });
+  const doc = {
+    hidden: false,
+    activeElement: editor,
+    hasFocus: () => false,
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: (sel) => (String(sel).includes("cdk-overlay-pane") ? [overlay] : []),
+  };
+  const origMatches = overlay.matches.bind(overlay);
+  overlay.matches = (sel) => String(sel).includes("cdk-overlay-pane") || origMatches(sel);
+
+  const gemCtx = {
+    BaseAdapter: class {},
+    registerH2WAdapter: () => {},
+    console,
+    Date,
+    RegExp,
+    String,
+    Array,
+    Set,
+    Map,
+    Object,
+    Boolean,
+    Number,
+    Math,
+    URL,
+    document: doc,
+    window: { location: { href: "https://gemini.google.com/app/demo", origin: "https://gemini.google.com" } },
+    location: { href: "https://gemini.google.com/app/demo", origin: "https://gemini.google.com" },
+  };
+  vm.createContext(gemCtx);
+  vm.runInContext(`${geminiSource}\nglobalThis.__GeminiAdapter = GeminiAdapter;`, gemCtx);
+  const adapter = new gemCtx.__GeminiAdapter();
+  adapter.getInputEl = () => editor;
+  adapter.getComposerScope = () => null;
+  adapter.elementVisible = () => true;
+  adapter.getComposerTextWithoutAppPills = () => "@mmmux";
+
+  const unfocusedCandidates = adapter.getComposerAppCandidates("mmmux");
+  assert.equal(unfocusedCandidates.length, 1);
+  assert.equal(unfocusedCandidates[0], outerOpt);
+
+  doc.hidden = true;
+  assert.equal(adapter.getComposerAppCandidates("mmmux").length, 0);
+
+  const wakeSource = readFileSync(new URL("../extension/content/wake.js", import.meta.url), "utf8");
+  const startupAnchor = wakeSource.indexOf("// Talk-without-tools: watch turn boundaries");
+  assert.ok(startupAnchor > 0);
+  const geminiBranch = wakeSource.slice(startupAnchor, startupAnchor + 900);
+  assert.match(geminiBranch, /else if \(ADAPTER\.name === "gemini"\)\s*\{[^}]*startProviderTurnEndWatch\(\);[^}]*startAutoMountMmmuxWatch\(\);/s);
+});
