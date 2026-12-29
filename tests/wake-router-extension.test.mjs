@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import vm from "node:vm";
 import {
   bindRunControllerTab,
   createWakeRouterState,
@@ -184,4 +186,231 @@ test("user enables AutoSendWhenIdle safely without interrupting active generatio
   });
   assert.equal(nonTerm.status, "failed");
   assert.equal(nonTerm.domAction, "none");
+});
+
+const backgroundSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+
+test("user receives foreground agent_settled wake without waiting on a slow background tab | Given handlePushBlock extracted from background.js with a slow background binding ordered before an active foreground binding on the same workspace | When agent_settled arrives | Then the foreground binding runs first and finishes before the background binding settles", async () => {
+  const blockStart = backgroundSource.indexOf("async function handlePushBlock(block, streamCtrl = null)");
+  const blockEnd = backgroundSource.indexOf("\nasync function onPushHello", blockStart);
+  assert.ok(blockStart > 0 && blockEnd > blockStart);
+
+  const callOrder = [];
+  let releaseBg = null;
+  const fgDone = { value: false };
+  const bgKey = "a_bg::ws_demo";
+  const fgKey = "z_fg::ws_demo";
+
+  const bindings = {
+    [bgKey]: {
+      convKey: "https://gemini.google.com/app/bg1",
+      workspace_id: "ws_demo",
+      last_seen_at: 200,
+      execution_state: { state: "background", reachable: true, discarded: false },
+    },
+    [fgKey]: {
+      convKey: "https://gemini.google.com/app/fg1",
+      workspace_id: "ws_demo",
+      last_seen_at: 100,
+      execution_state: { active: true, state: "foreground", reachable: true },
+    },
+  };
+
+  const ctx = {
+    Promise,
+    Number,
+    String,
+    Object,
+    Array,
+    Math,
+    Date,
+    JSON,
+    pushStream: { ctrl: null, bootId: null },
+    controlCenterWorkerInstanceId: "w_1",
+    controlCenterSessionEpoch: 1,
+    controlCenterSyncSeq: 1,
+    broadcastControlMessage: () => {},
+    captureControlRequestFence: () => ({}),
+    currentStateFetchKey: () => "ep_1",
+    isControlRequestFenceCurrent: () => true,
+    loadBindings: async () => bindings,
+    normalizeWorkspaceId: (b) => b?.workspace_id || "",
+    pendingOutputByPane: new Map(),
+    pendingKey: (s, p) => `${s}:${p}`,
+    refreshAutoBindWatches: async () => {},
+    callLog: () => {},
+    onPushHello: async () => {},
+    onPushWorking: async () => {},
+    onPushSettled: async (storeKey) => {
+      callOrder.push(storeKey);
+      if (storeKey === bgKey) {
+        await new Promise((resolve) => { releaseBg = resolve; });
+      } else {
+        fgDone.value = true;
+      }
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(backgroundSource.slice(blockStart, blockEnd), ctx);
+
+  const block = [
+    "event: agent_settled",
+    `data: ${JSON.stringify({ workspace: "ws_demo", pane: "t2m2", status: "done", seq: 5 })}`,
+  ].join("\n");
+
+  const fanoutPromise = ctx.handlePushBlock(block);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(callOrder, [fgKey, bgKey]);
+  assert.equal(fgDone.value, true);
+  assert.equal(typeof releaseBg, "function");
+
+  releaseBg();
+  await fanoutPromise;
+});
+
+test("user retries transient agent_settled failures with bounded backoff and stays fail-closed on attempted or policy refusals | Given onPushWorking, onPushSettled, and settled-wake retry helpers extracted from background.js | When transient failures occur, a new working round arrives, or attempted/uncertain/account_mismatch returns | Then retries run at 3s then 8s without fake green checkmarks until confirmed, working cancels pending retry, and fail-closed refusals never retry", async () => {
+  const pushStart = backgroundSource.indexOf("async function onPushHello(");
+  const pushEnd = backgroundSource.indexOf("\n// ---- Auto watcher", pushStart);
+  const retryStart = backgroundSource.indexOf("const SETTLED_WAKE_RETRY_DELAYS_MS =");
+  const retryEnd = backgroundSource.indexOf("\n// #1037:", retryStart);
+  assert.ok(pushStart > 0 && pushEnd > pushStart && retryStart > 0 && retryEnd > retryStart);
+
+  const storeKey = "fg::ws_demo";
+  const convKey = "https://gemini.google.com/app/fg-retry";
+  const bindings = {
+    [storeKey]: {
+      convKey,
+      workspace_id: "ws_demo",
+      status: "working",
+      pane: "t2m2",
+      lastSettle: null,
+    },
+  };
+  const badges = [];
+  const hudLast = new Map();
+  const timers = [];
+  let routeResponses = [];
+  let routeCalls = 0;
+  let seq = 1;
+
+  const pendingOutput = new Map();
+  const ctx = {
+    Map,
+    Set,
+    Number,
+    String,
+    Object,
+    Array,
+    Math,
+    Date,
+    Promise,
+    CFG: { wakeTemplate: "wake!" },
+    lastIdleNudgeResult: hudLast,
+    pendingOutputByPane: pendingOutput,
+    pendingKey: (s, p) => `${s}:${p}`,
+    loadBindings: async () => bindings,
+    mutateBindingsSerialized: async (fn) => {
+      const snapshot = { ...bindings };
+      const res = fn(snapshot);
+      if (res.changed) {
+        for (const k of Object.keys(bindings)) delete bindings[k];
+        Object.assign(bindings, res.nextBindings);
+      }
+      return { committed: true, changed: res.changed, result: res.result, bindings };
+    },
+    normalizeWorkspaceId: (b) => b?.workspace_id || "",
+    agentsInWorkspace: () => [],
+    workingPaneMap: (b) => { if (!b.workingPanes) b.workingPanes = {}; return b.workingPanes; },
+    syntheticWorkingAgents: () => [],
+    decideWorkspaceWake: (prev, kind, data) => {
+      if (kind === "settled") {
+        return { wake: true, kind: "round", status: "done", lastSettle: { seq: data.seq }, working_count: 0 };
+      }
+      return { wake: false, kind: "none", status: "working", lastSettle: prev.lastSettle, working_count: 1 };
+    },
+    automationEnabledForBinding: () => true,
+    armProgressTimer: () => {},
+    clearProgressTimer: () => {},
+    routeAgentTaskInboxWake: async () => ({ matched: false }),
+    bindingDeliveryConvKey: (b) => b?.convKey || "",
+    bindingOwningAccountRef: () => null,
+    supervisorCarry: () => null,
+    runGoalSupervisor: async () => false,
+    defaultWakeTemplate: () => "wake!",
+    defaultPartialTemplate: () => "partial!",
+    rememberIdleNudge: (k, v) => { hudLast.set(k, v); return v; },
+    setActionBadge: (text) => { badges.push(text); },
+    callLog: () => {},
+    setInterval,
+    clearInterval,
+    setTimeout: (fn, ms) => {
+      const rec = { fn, ms, cleared: false };
+      timers.push(rec);
+      return rec;
+    },
+    clearTimeout: (rec) => { if (rec) rec.cleared = true; },
+    routeWake: async () => {
+      routeCalls += 1;
+      return routeResponses.shift() || { ok: true };
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${backgroundSource.slice(pushStart, pushEnd)}\n${backgroundSource.slice(retryStart, retryEnd)}`,
+    ctx,
+  );
+
+  // Scenario A: transient failures -> bounded retries (3000ms -> 8000ms) -> success
+  routeResponses = [
+    { ok: false, reason: "identity_unobserved" },
+    { ok: false, blocked: "composer-busy" },
+    { ok: true },
+  ];
+  pendingOutput.set(`${storeKey}:t2m2`, "done");
+  await ctx.onPushSettled(storeKey, { workspace: "ws_demo", pane: "t2m2", status: "done", seq: seq++ });
+  assert.equal(badges.includes("✓"), false);
+  assert.equal(badges.at(-1), "!");
+  assert.equal(hudLast.get(convKey)?.reason, "wake_failed");
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 3000);
+
+  timers[0].fn();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(badges.includes("✓"), false);
+  assert.equal(timers.length, 2);
+  assert.equal(timers[1].ms, 8000);
+
+  timers[1].fn();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(badges.at(-1), "✓");
+  assert.equal(hudLast.has(convKey), false);
+  assert.equal(routeCalls, 3);
+
+  // Scenario B: new onPushWorking cancels pending retry
+  timers.length = 0;
+  bindings[storeKey].status = "working";
+  pendingOutput.set(`${storeKey}:t2m2`, "done");
+  routeResponses = [{ ok: false, blocked: "user-typing" }];
+  await ctx.onPushSettled(storeKey, { workspace: "ws_demo", pane: "t2m2", status: "done", seq: seq++ });
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].cleared, false);
+  await ctx.onPushWorking(storeKey, { workspace: "ws_demo", pane: "t2m2", agent: "codex" });
+  assert.equal(timers[0].cleared, true);
+
+  // Scenario C: Fail-closed refusals never schedule retries or paint green checkmark
+  for (const refused of [
+    { ok: false, attempted: true, error: "submit-failed" },
+    { ok: false, uncertain: true, blocked: "submit-uncertain" },
+    { ok: false, reason: "account_mismatch" },
+  ]) {
+    timers.length = 0;
+    badges.length = 0;
+    bindings[storeKey].status = "working";
+    pendingOutput.set(`${storeKey}:t2m2`, "done");
+    routeResponses = [refused];
+    await ctx.onPushSettled(storeKey, { workspace: "ws_demo", pane: "t2m2", status: "done", seq: seq++ });
+    assert.equal(timers.length, 0, `must not retry ${JSON.stringify(refused)}`);
+    assert.equal(badges.includes("✓"), false);
+  }
 });
