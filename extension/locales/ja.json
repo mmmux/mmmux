@@ -420,6 +420,8 @@
   "cc_upgrade_default_message": "現在のマネージドセッションは読み取り専用モードです。アカウントコンソールで書き込み・実行機能を有効にすると、ファイル編集・コマンド実行・ローカル Agent 指示を即座に解除できます。",
   "cc_upgrade_retry_same_session_hint": "同一セッションでのホットアンロックに対応 — 決済後にそのまま会話で「続ける」と送信するだけで再接続なしに続行できます。",
   "cc_upgrade_dismiss": "アップグレード通知を閉じる",
+  "cc_pane_pinned_badge": "固定",
+  "cc_pin_for_conversation_hint": "クリックして現在の会話にこのペイン ID を固定または解除します",
   "cc_outcome_upgrade_required_for_write_and_exec": "読み取り専用シールドが作動中 — 書き込み・実行にはアップグレードが必要です",
   "options_dual_engine_section": "デュアルエンジン MCP エンドポイント",
   "options_dual_engine_hint": "mmmux マネージドクラウドプリセットと個人用シングルテナント Cloudflare Worker を切り替えます。",

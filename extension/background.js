@@ -15,6 +15,7 @@ import {
   isIdleNudgeText, looksLikeSubstantiveReply, buildLlmJudgeUserMessage, interpretLlmJudgeReply,
   assistantNudgeFingerprint, assistantDeclaresPendingWork, shouldAutoContinueWithoutLlm,
   classifyTurnActivityAnomaly, conversationInfoFromSupportedUrl,
+  normalizePinnedPaneId, collectBindingOwnedPaneIds, filterScopeAgentsForBinding, selectBindingsForPaneEvent,
 } from "./binding-core.js";
 import {
   buildHandoffFallbackPrompt, buildHandoffRequest, buildHandoffSeed, chatGptConversationInfo,
@@ -73,7 +74,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.14";
+const H2W_SCRIPT_VERSION = "26.1228.15";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -1664,10 +1665,15 @@ function primaryBindingForConv(bindings, convKey) {
 }
 
 function bindingView(b) {
+  const pin = typeof normalizePinnedPaneId === "function"
+    ? normalizePinnedPaneId(b?.pinned_pane_id)
+    : (typeof b?.pinned_pane_id === "string" && b.pinned_pane_id.trim() ? b.pinned_pane_id.trim() : null);
   return {
     ...b,
     workspace_id: b.workspace_id || normalizeWorkspaceId(b),
     workspace_label: b.workspace_label || null,
+    pinned_pane_id: pin,
+    owned_panes: Array.isArray(b.owned_panes) ? b.owned_panes : [],
     working_count: Object.keys(workingPaneMap(b)).length,
   };
 }
@@ -1683,6 +1689,8 @@ async function buildWorkspaceBindingRecord({
   workspaceId,
   workspaceLabel,
   pane = null,
+  pinnedPaneId = null,
+  ownedPanes = [],
   agent = null,
   localProjectKey = null,
   roots = [],
@@ -1697,10 +1705,19 @@ async function buildWorkspaceBindingRecord({
   const pendingRoot = pageInfo?.site === "chatgpt" && pageInfo?.is_new_chat_root === true;
   const hasConversationTarget = Boolean(pageInfo?.conversation_id);
   const deliveryTabId = projectScoped && !hasConversationTarget ? null : tabId;
+  const normPinFn = typeof normalizePinnedPaneId === "function"
+    ? normalizePinnedPaneId
+    : (v) => (v == null ? null : (String(v).trim() || null));
+  const normalizedPin = normPinFn(pinnedPaneId);
+  const normalizedOwned = Array.isArray(ownedPanes)
+    ? [...new Set(ownedPanes.map(normPinFn).filter(Boolean))].slice(0, 32)
+    : [];
   const b = {
     workspace_id: workspaceId,
     workspace_label: workspaceLabel,
-    pane,
+    pane: pane || normalizedPin || null,
+    pinned_pane_id: normalizedPin,
+    owned_panes: normalizedOwned,
     focus_agent: agent,
     agent: null, // The binding targets a workspace, not an individual agent.
     workingPanes: {},
@@ -6107,11 +6124,59 @@ async function automationStateForConversation(convKey) {
   };
 }
 
+const cachedPaneParentsByWorkspace = new Map(); // ws -> Map(paneId -> { pane, parent, terminal_name })
+
+function noteCachedWorkspacePaneParent(ws, paneId, parentId, terminalName = null) {
+  const cleanWs = String(ws || "").trim();
+  const cleanPane = normalizePinnedPaneId(paneId);
+  const cleanParent = normalizePinnedPaneId(parentId);
+  if (!cleanWs || !cleanPane || !cleanParent) return;
+  let wsMap = cachedPaneParentsByWorkspace.get(cleanWs);
+  if (!wsMap) {
+    wsMap = new Map();
+    cachedPaneParentsByWorkspace.set(cleanWs, wsMap);
+  }
+  wsMap.set(cleanPane, {
+    pane: cleanPane,
+    parent: cleanParent,
+    ...(terminalName ? { terminal_name: String(terminalName) } : {}),
+  });
+}
+
+function cachedWorkspaceAgents(ws) {
+  const cleanWs = String(ws || "").trim();
+  if (!cleanWs) return [];
+  const wsMeta = pushWorkspaceCatalog.find((w) => String(w?.id || "") === cleanWs) || null;
+  const merged = new Map();
+  if (Array.isArray(wsMeta?.panes)) {
+    for (const p of wsMeta.panes) {
+      const id = normalizePinnedPaneId(p?.pane || p?.pane_id || p?.id);
+      if (id) merged.set(id, { ...p, pane: id });
+    }
+  }
+  const extra = cachedPaneParentsByWorkspace.get(cleanWs);
+  if (extra) {
+    for (const [id, meta] of extra.entries()) {
+      const prev = merged.get(id) || { pane: id, pane_id: id, id, workspace: cleanWs };
+      merged.set(id, { ...prev, ...meta, parent: meta.parent || prev.parent || null });
+    }
+  }
+  return [...merged.values()];
+}
+
 function cachePushWorkspaceCatalog(workspaces) {
   if (!Array.isArray(workspaces)) return;
   pushWorkspaceCatalog = workspaces
     .filter((w) => w && typeof w === "object" && typeof w.id === "string" && w.id)
     .map((w) => ({ ...w }));
+  for (const w of pushWorkspaceCatalog) {
+    if (!Array.isArray(w.panes)) continue;
+    for (const p of w.panes) {
+      if (p?.parent) {
+        noteCachedWorkspacePaneParent(w.id, p.pane || p.pane_id || p.id, p.parent, p.terminal_name || null);
+      }
+    }
+  }
   pushWorkspaceCatalogAt = Date.now();
 }
 
@@ -8102,24 +8167,36 @@ async function handlePushBlock(block, streamCtrl = null) {
   const scoped = data.workspace
     ? entries.filter(([, b]) => normalizeWorkspaceId(b) === data.workspace)
     : entries;
+  if ((event === "agent_working" || event === "agent_settled") && data.workspace && data.pane && data.parent) {
+    if (typeof noteCachedWorkspacePaneParent === "function") {
+      noteCachedWorkspacePaneParent(data.workspace, data.pane, data.parent, data.terminal_name || null);
+    }
+  }
+  const paneScoped = (data.pane && typeof selectBindingsForPaneEvent === "function")
+    ? selectBindingsForPaneEvent(
+      scoped,
+      data.pane,
+      typeof cachedWorkspaceAgents === "function" ? cachedWorkspaceAgents(data.workspace) : [],
+    )
+    : scoped;
   if (event === "hello") {
     for (const [storeKey] of entries) await onPushHello(storeKey, data);
   } else if (event === "agent_working") {
-    for (const [storeKey] of scoped) await onPushWorking(storeKey, data);
+    for (const [storeKey] of paneScoped) await onPushWorking(storeKey, data);
   } else if (event === "agent_settled") {
     const rankBinding = (b) => {
       if (b?.execution_state?.active === true || b?.execution_state?.state === "foreground") return 0;
       if (b?.execution_state?.reachable === true && b?.execution_state?.discarded !== true) return 1;
       return 2;
     };
-    const orderedScoped = [...scoped].sort(([, a], [, b]) => {
+    const orderedScoped = [...paneScoped].sort(([, a], [, b]) => {
       const dr = rankBinding(a) - rankBinding(b);
       if (dr !== 0) return dr;
       return Number(b?.last_seen_at || 0) - Number(a?.last_seen_at || 0);
     });
     await Promise.allSettled(orderedScoped.map(([storeKey]) => onPushSettled(storeKey, data)));
   } else if (event === "agent_output" && data.pane) {
-    for (const [storeKey] of scoped) {
+    for (const [storeKey] of paneScoped) {
       pendingOutputByPane.set(pendingKey(storeKey, data.pane), data.output || "");
     }
   }
@@ -8138,7 +8215,10 @@ async function onPushHello(storeKey, data) {
     const b = { ...cur };
     const ws = normalizeWorkspaceId(b);
     b.workspace_id = ws;
-    const scope = agentsInWorkspace(data.agents || [], ws);
+    const rawScope = agentsInWorkspace(data.agents || [], ws);
+    const scope = typeof filterScopeAgentsForBinding === "function"
+      ? filterScopeAgentsForBinding(b, rawScope)
+      : rawScope;
     const wp = workingPaneMap(b);
     for (const k of Object.keys(wp)) delete wp[k];
     for (const a of scope) {
@@ -8195,6 +8275,14 @@ async function onPushWorking(storeKey, data) {
     const ws = cur ? normalizeWorkspaceId(cur) : "";
     if (!cur || !ws) return { changed: false, nextBindings: bindings, result: null };
     if (data.workspace && data.workspace !== ws) return { changed: false, nextBindings: bindings, result: null };
+    if (data.pane && typeof collectBindingOwnedPaneIds === "function") {
+      const wsAgents = typeof cachedWorkspaceAgents === "function" ? cachedWorkspaceAgents(ws) : [];
+      const evalAgents = data.parent ? [...wsAgents, { pane: data.pane, parent: data.parent }] : wsAgents;
+      const owned = collectBindingOwnedPaneIds(cur, evalAgents);
+      if (owned !== null && !owned.has(data.pane)) {
+        return { changed: false, nextBindings: bindings, result: null };
+      }
+    }
     const b = { ...cur };
     if (data.pane) workingPaneMap(b)[data.pane] = true;
     b.pane = data.pane || b.pane;
@@ -8217,6 +8305,14 @@ async function onPushSettled(storeKey, data) {
     const ws = cur ? normalizeWorkspaceId(cur) : "";
     if (!cur || !ws) return { changed: false, nextBindings: bindings, result: null };
     if (data.workspace && data.workspace !== ws) return { changed: false, nextBindings: bindings, result: null };
+    if (data.pane && typeof collectBindingOwnedPaneIds === "function") {
+      const wsAgents = typeof cachedWorkspaceAgents === "function" ? cachedWorkspaceAgents(ws) : [];
+      const evalAgents = data.parent ? [...wsAgents, { pane: data.pane, parent: data.parent }] : wsAgents;
+      const owned = collectBindingOwnedPaneIds(cur, evalAgents);
+      if (owned !== null && !owned.has(data.pane)) {
+        return { changed: false, nextBindings: bindings, result: null };
+      }
+    }
     const b = { ...cur };
     if (data.pane) delete workingPaneMap(b)[data.pane];
     b.pane = data.pane || b.pane;
@@ -10501,7 +10597,8 @@ async function tickProgress(storeKey, ts) {
     if (!output) {
       try {
         const st = await fetchState();
-        const scope = agentsInWorkspace(st.agents || [], ws);
+        const rawScope = agentsInWorkspace(st.agents || [], ws);
+        const scope = filterScopeAgentsForBinding(b, rawScope);
         const working = scope.filter((a) => a.status === "working");
         const pick = working[0] || scope[0];
         output = (pick && (pick.summary || pick.output || pick.status_text)) || "";
@@ -10682,7 +10779,10 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
   }
 
   const ws = normalizeWorkspaceId(b) || "";
-  const focusPane = extra.pane ?? b.pane ?? null;
+  const pinnedPaneId = typeof normalizePinnedPaneId === "function"
+    ? normalizePinnedPaneId(b?.pinned_pane_id)
+    : (typeof b?.pinned_pane_id === "string" && b.pinned_pane_id.trim() ? b.pinned_pane_id.trim() : null);
+  const focusPane = extra.pane ?? pinnedPaneId ?? b.pane ?? null;
   let roster = extra.roster || "";
   let idle_hint = extra.idle_hint || "";
   let working_count = extra.working_count ?? Object.keys(workingPaneMap(b)).length;
@@ -10700,7 +10800,13 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
       if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(routeExpToken)) {
         return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
       }
-      const scope = agentsInWorkspace(st.agents || [], ws);
+      const rawScope = agentsInWorkspace(st.agents || [], ws);
+      const ownedSet = typeof collectBindingOwnedPaneIds === "function"
+        ? collectBindingOwnedPaneIds(b, rawScope)
+        : null;
+      const scope = (ownedSet !== null && typeof filterScopeAgentsForBinding === "function")
+        ? filterScopeAgentsForBinding(b, rawScope)
+        : rawScope;
       const meta = (st.workspaces || []).find((w) => w.id === ws) || null;
       if (meta) {
         workspace_label = canonicalWorkspaceLabel(b, st.workspaces || []) || workspace_label;
@@ -10743,6 +10849,14 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
   }
   if (idle_hint && !String(effectiveTemplate || "").includes("{idle_hint}") && !rendered.includes(idle_hint)) {
     rendered = `${rendered}\n\n${idle_hint}`.trim();
+  }
+  if (
+    pinnedPaneId
+    && extra?.status !== "llm_continue_nudge"
+    && !isIdleNudgeText(rendered)
+    && !rendered.includes(`Pinned target pane for this conversation: ${pinnedPaneId}`)
+  ) {
+    rendered = `${rendered}\n\nPinned target pane for this conversation: ${pinnedPaneId} (pass target="${pinnedPaneId}" on mmmux_prompt / task_wait).`.trim();
   }
   const bindingApps = bindingRequiredApps(b);
   const isGemini = b?.site === "gemini";
@@ -17535,6 +17649,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           workspace_id: b.workspace_id || normalizeWorkspaceId(b),
           workspace_label: b.workspace_label || null,
           pane: b.pane,
+          pinned_pane_id: typeof normalizePinnedPaneId === "function"
+            ? normalizePinnedPaneId(b.pinned_pane_id)
+            : (typeof b.pinned_pane_id === "string" && b.pinned_pane_id.trim() ? b.pinned_pane_id.trim() : null),
+          owned_panes: Array.isArray(b.owned_panes) ? b.owned_panes : [],
           focus_agent: b.focus_agent || b.agent || null,
           status: b.status,
           site: b.site,
@@ -17719,6 +17837,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         workspaceId: workspace_id,
         workspaceLabel: workspace_label,
         pane: msg.pane || null,
+        pinnedPaneId: msg.pinned_pane_id ?? null,
+        ownedPanes: msg.owned_panes ?? [],
         agent: msg.agent || null,
         localProjectKey: msg.local_project_key || null,
         roots: msg.roots,
@@ -17763,7 +17883,88 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         project_id: b.project_id,
         workspace_id,
         workspace_label,
+        pinned_pane_id: b.pinned_pane_id || null,
       });
+    })();
+    return true;
+  }
+  if (msg?.type === "h2w_set_binding_pane") {
+    void (async () => {
+      const tabId = Number.isInteger(msg.tabId)
+        ? msg.tabId
+        : (Number.isInteger(sender.tab?.id) ? sender.tab.id : null);
+      let convInfo = null;
+      if (tabId && !browserTabScopes.has(tabId)) {
+        convInfo = await conversationInfoForTab(tabId, { refreshObservation: true });
+      } else if (tabId) {
+        convInfo = await conversationInfoForTab(tabId, { refreshObservation: false });
+      }
+      const requestedBindingKey = String(msg.binding_key || msg.convKey || "").trim();
+      const effectiveBindingKey = requestedBindingKey || bindingKeyForConversationInfo(convInfo);
+      const workspace_id = String(msg.workspace_id || "").trim();
+      if (!effectiveBindingKey || !workspace_id) {
+        sendResponse({ ok: false, error: "binding_scope_required" });
+        return;
+      }
+      const storeKey = bindingStoreKey(effectiveBindingKey, workspace_id);
+      const browserScope = tabId ? browserTabScopes.get(tabId) : null;
+      const actorAccountRef = browserScope?.accountRef || null;
+      const tabIdentityState = tabId ? getTabIdentityStatus(tabId) : "unobserved";
+      const confirmedMissing = tabIdentityState === "missing" || tabIdentityState === "switching";
+      const nextPin = normalizePinnedPaneId(msg.pinned_pane_id);
+
+      let wsAgents = cachedWorkspaceAgents(workspace_id);
+      if (!wsAgents.length) {
+        try {
+          const st = await fetchState();
+          wsAgents = agentsInWorkspace(st.agents || [], workspace_id);
+        } catch (_) {}
+      }
+
+      const out = await mutateBindingsSerialized((currentBindings) => {
+        const cur = currentBindings[storeKey];
+        if (!cur) return { changed: false, nextBindings: currentBindings, result: { error: "not-bound" } };
+        if (tabId !== null && !evaluateBindingAccountOwnership(cur, actorAccountRef, { confirmedMissing }).allowed) {
+          return { changed: false, nextBindings: currentBindings, result: { error: "account_mismatch" } };
+        }
+        const b = { ...cur };
+        b.pinned_pane_id = nextPin;
+        if (nextPin) b.pane = nextPin;
+        const scope = filterScopeAgentsForBinding(b, wsAgents);
+        const nextWp = {};
+        for (const a of scope) {
+          const pid = normalizePinnedPaneId(a?.pane || a?.pane_id || a?.id);
+          if (a?.status === "working" && pid) nextWp[pid] = true;
+        }
+        b.workingPanes = nextWp;
+        if (Object.keys(nextWp).length > 0) b.status = "working";
+        else if (scope.some((a) => a?.status === "blocked")) b.status = "blocked";
+        else if (scope.some((a) => a?.status === "done")) b.status = "done";
+        else if (scope.length > 0) b.status = "idle";
+        else b.status = "unknown";
+        b.revision = bindingRevision(b);
+        currentBindings[storeKey] = b;
+        return { changed: true, nextBindings: currentBindings, result: { binding: b } };
+      }, { endpointKey: "__set_binding_pane__" });
+
+      if (!out.result?.binding) {
+        sendResponse({ ok: false, error: out.result?.error || "update-failed" });
+        return;
+      }
+      reconcileProgressTimers(out.bindings);
+      broadcastControlMessage({ type: "mmmux_control_binding_changed" });
+      if (tabId) {
+        try {
+          void chrome.tabs.sendMessage(tabId, {
+            type: "h2w_bound",
+            pane: out.result.binding.workspace_label || workspace_id,
+            workspace_id,
+            workspace_label: out.result.binding.workspace_label || workspace_id,
+            pinned_pane_id: nextPin,
+          }).catch(() => {});
+        } catch (_) {}
+      }
+      sendResponse({ ok: true, binding: bindingView(out.result.binding) });
     })();
     return true;
   }

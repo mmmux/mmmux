@@ -420,6 +420,8 @@
   "cc_upgrade_default_message": "当前受管会话处于只读模式；在账号控制台启用写与执行能力后即可热解锁改文件、运行命令与本地智能体调度。",
   "cc_upgrade_retry_same_session_hint": "支持同会话热解锁 — 付款后在原对话回复“继续”即可立即执行，无需重连。",
   "cc_upgrade_dismiss": "收起升级提示",
+  "cc_pane_pinned_badge": "已锁定",
+  "cc_pin_for_conversation_hint": "点击可为当前对话锁定或解除锁定此窗格 ID",
   "cc_outcome_upgrade_required_for_write_and_exec": "只读保护已拦截 — 需升级后执行写操作或命令",
   "options_dual_engine_section": "双擎 MCP 连接端点",
   "options_dual_engine_hint": "在 mmmux 官方托管云端预设与个人单租户 Cloudflare Worker 之间切换。",
