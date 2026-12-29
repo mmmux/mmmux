@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.8";
+const H2W_CONTENT_VERSION = "26.1228.9";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -1820,7 +1820,7 @@ function normalizeHerdrMentionAlias(value) {
       // Prefer trusted keystrokes (DEV only): ChatGPT opens its native mention
       // picker only for real key input. Fall back to editor insertion when the
       // trusted path is unavailable (store builds).
-      const trusted = selector && ADAPTER.getSelectedComposerApps().length === 0
+      const trusted = ADAPTER.name === "chatgpt" && selector && ADAPTER.getSelectedComposerApps().length === 0
         ? await new Promise((resolve) => {
           try {
             chrome.runtime.sendMessage({ type: 'h2w_type_trusted_mention', keyword: app, ...scopePayload }, (resp) => {
@@ -2031,14 +2031,16 @@ function normalizeHerdrMentionAlias(value) {
     const chatGpt = ADAPTER.name === "chatgpt";
     const exactTurnRef = !chatGpt && ADAPTER.policy?.exactTurnReference === true;
     const composer = composerNorm();
-    const messageText = chatGpt && typeof ADAPTER.getComposerTextWithoutAppPills === "function"
+    const selectedApps = ["chatgpt", "gemini"].includes(ADAPTER.name)
+      && typeof ADAPTER.getSelectedComposerApps === "function"
+      ? ADAPTER.getSelectedComposerApps()
+      : [];
+    const messageText = (chatGpt || selectedApps.length > 0)
+        && typeof ADAPTER.getComposerTextWithoutAppPills === "function"
       ? normText(ADAPTER.getComposerTextWithoutAppPills())
       : (exactTurnRef && typeof options.expectedMessage === "string" && options.expectedMessage
         ? normText(options.expectedMessage)
         : "");
-    const selectedApps = chatGpt && typeof ADAPTER.getSelectedComposerApps === "function"
-      ? ADAPTER.getSelectedComposerApps()
-      : [];
     const requiredApps = (Array.isArray(options.requiredApps) ? options.requiredApps : [])
       .map((app) => String(app || "").trim().toLowerCase())
       .filter(Boolean);
@@ -2214,7 +2216,9 @@ function normalizeHerdrMentionAlias(value) {
         return { ok: false, attempted: false, error: "composer-draft-changed" };
       }
       const canonical = typeof canonicalAcceptanceText === "function" ? canonicalAcceptanceText : normText;
-      const curComposer = ADAPTER.policy?.exactComposerMatch !== true
+      const hasSelectedAppPills = typeof ADAPTER.getSelectedComposerApps === "function"
+        && ADAPTER.getSelectedComposerApps().length > 0;
+      const curComposer = (ADAPTER.policy?.exactComposerMatch !== true || hasSelectedAppPills)
           && typeof ADAPTER.getComposerTextWithoutAppPills === "function"
         ? ADAPTER.getComposerTextWithoutAppPills()
         : (typeof composerTextRaw === "function"
@@ -2470,9 +2474,6 @@ function normalizeHerdrMentionAlias(value) {
       permissionStop();
       return;
     }
-    if (ADAPTER.name === "gemini" && registeredConversationBound !== true) {
-      return;
-    }
     // Fast-exit with zero identity read when no unclicked Allow button exists.
     if (typeof permClicker.findCandidate === "function" || typeof PERM?.findAllowAction === "function") {
       const candidate = typeof permClicker.findCandidate === "function"
@@ -2510,42 +2511,45 @@ function normalizeHerdrMentionAlias(value) {
           if (guard.identityInvalidated) return;
         } else if (typeof ADAPTER?.getAccountObservation === "function"
             || typeof ADAPTER?.getAccountNativeIdentity === "function") {
-          if (typeof registeredAccountNativeIdentity !== "undefined" && !expectedAccount) return;
-          let timer = null;
-          const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
-          let liveIdentity = null;
-          try {
-            const readTask = (async () => {
-              if (typeof ADAPTER.getAccountObservation === "function") {
-                const observed = await ADAPTER.getAccountObservation(1500);
-                return typeof observed?.nativeIdentity === "string" && observed.nativeIdentity.trim()
-                  ? observed.nativeIdentity.trim()
-                  : null;
-              }
-              const value = await ADAPTER.getAccountNativeIdentity(1500);
-              return typeof value === "string" && value.trim() ? value.trim() : null;
-            })().catch(() => null);
-            liveIdentity = hasTimers
-              ? await Promise.race([
-                  readTask,
-                  new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1500); }),
-                ])
-              : await readTask;
-          } finally {
-            if (timer !== null) clearTimeout(timer);
-          }
-          if (!liveIdentity) {
-            if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
-            return;
-          }
-          if (expectedAccount && liveIdentity !== expectedAccount) {
-            if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(liveIdentity);
-            return;
-          }
-          if (typeof registeredAccountNativeIdentity !== "undefined") {
-            if (!registeredAccountNativeIdentity || registeredAccountNativeIdentity !== liveIdentity) {
+          const allowUnhydratedGemini = ADAPTER.name === "gemini" && !expectedAccount;
+          if (!allowUnhydratedGemini) {
+            if (typeof registeredAccountNativeIdentity !== "undefined" && !expectedAccount) return;
+            let timer = null;
+            const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+            let liveIdentity = null;
+            try {
+              const readTask = (async () => {
+                if (typeof ADAPTER.getAccountObservation === "function") {
+                  const observed = await ADAPTER.getAccountObservation(1500);
+                  return typeof observed?.nativeIdentity === "string" && observed.nativeIdentity.trim()
+                    ? observed.nativeIdentity.trim()
+                    : null;
+                }
+                const value = await ADAPTER.getAccountNativeIdentity(1500);
+                return typeof value === "string" && value.trim() ? value.trim() : null;
+              })().catch(() => null);
+              liveIdentity = hasTimers
+                ? await Promise.race([
+                    readTask,
+                    new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1500); }),
+                  ])
+                : await readTask;
+            } finally {
+              if (timer !== null) clearTimeout(timer);
+            }
+            if (!liveIdentity) {
+              if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
+              return;
+            }
+            if (expectedAccount && liveIdentity !== expectedAccount) {
               if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(liveIdentity);
               return;
+            }
+            if (typeof registeredAccountNativeIdentity !== "undefined") {
+              if (!registeredAccountNativeIdentity || registeredAccountNativeIdentity !== liveIdentity) {
+                if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(liveIdentity);
+                return;
+              }
             }
           }
         }
@@ -2620,7 +2624,7 @@ function normalizeHerdrMentionAlias(value) {
     // childList catches late mounts; attributes catches buttons that later become enabled.
     try {
       permObs.observe(document.body, {
-        childList: true, subtree: true,
+        childList: true, subtree: true, characterData: true,
         attributes: true, attributeFilter: ["disabled", "hidden", "aria-disabled", "aria-hidden"],
       });
     } catch (e) {}
@@ -2636,11 +2640,8 @@ function normalizeHerdrMentionAlias(value) {
       return;
     }
     if (ADAPTER.name === "gemini") {
-      if ((typeof isExperimentalSiteActive !== "function" || isExperimentalSiteActive())
-          && registeredConversationBound === true) {
+      if (typeof isExperimentalSiteActive !== "function" || isExperimentalSiteActive()) {
         startPermissionWatch(Number.POSITIVE_INFINITY, { requireMmmuxCard: true });
-      } else {
-        permissionStop();
       }
     }
   }
@@ -2657,11 +2658,14 @@ function normalizeHerdrMentionAlias(value) {
   // observed. The latch is the cross-caller guard for handoff, queue, recovery,
   // and generic wake; an uncertain ack is never re-sent.
   let uncertainSubmitWakeNorm = "";
+  let providerTurnEndArmHook = null;
+  let providerTurnEndWatchStarted = false;
   function noteWakeResult(textNorm, sent) {
     if (sent) {
       lastWakeNorm = textNorm;
       lastWakeAt = Date.now();
       lastFailedWakeNorm = "";
+      providerTurnEndArmHook?.();
     } else if (textNorm) {
       lastFailedWakeNorm = textNorm;
     }
@@ -2726,12 +2730,19 @@ function normalizeHerdrMentionAlias(value) {
     const explicitRequiredApps = Array.isArray(data.requiredApps) && data.requiredApps.length > 0
       ? data.requiredApps
       : null;
+    const softGeminiWakeApps = ADAPTER.name === "gemini"
+      && data.browserActuation !== true
+      && !explicitRequiredApps;
     const requiredAppInput = explicitRequiredApps
-      || (learnedHerdrApps.length > 0 ? learnedHerdrApps : observedComposerApps);
+      || (softGeminiWakeApps ? [] : (learnedHerdrApps.length > 0 ? learnedHerdrApps : observedComposerApps));
     const requiredApps = [...new Set(requiredAppInput
       .map((app) => normalizeHerdrMentionAlias(app).toLowerCase())
       .filter(Boolean))];
-    const optionalApps = [...new Set((Array.isArray(data.optionalApps) ? data.optionalApps : [])
+    const optionalAppInput = [
+      ...(Array.isArray(data.optionalApps) ? data.optionalApps : []),
+      ...(softGeminiWakeApps ? (learnedHerdrApps.length > 0 ? learnedHerdrApps : observedComposerApps) : []),
+    ];
+    const optionalApps = [...new Set(optionalAppInput
       .map((app) => normalizeHerdrMentionAlias(app).toLowerCase())
       .filter(Boolean))];
     // Short-window deduplication prevents repeated insertion from retries or duplicate timers.
@@ -2846,7 +2857,9 @@ function normalizeHerdrMentionAlias(value) {
             && typeof composerEditRevision === "number"
             && composerEditRevision !== insertReceipt.editRevision;
           const canonical = typeof canonicalAcceptanceText === "function" ? canonicalAcceptanceText : normText;
-          const liveStripped = ADAPTER.policy?.exactComposerMatch !== true
+          const hasSelectedAppPills = typeof ADAPTER.getSelectedComposerApps === "function"
+            && ADAPTER.getSelectedComposerApps().length > 0;
+          const liveStripped = (ADAPTER.policy?.exactComposerMatch !== true || hasSelectedAppPills)
               && typeof ADAPTER.getComposerTextWithoutAppPills === "function"
             ? ADAPTER.getComposerTextWithoutAppPills()
             : composerTextRaw();
@@ -3496,7 +3509,33 @@ function normalizeHerdrMentionAlias(value) {
     return false;
   }
 
+  function hasPendingPermissionCard() {
+    if (typeof PERM === "undefined" || !PERM || typeof PERM.findAllowAction !== "function") return false;
+    const opts = ADAPTER.name === "gemini"
+      ? { requireMmmuxCard: true }
+      : (typeof permWatchOptions !== "undefined" ? permWatchOptions : null);
+    try {
+      const found = PERM.findAllowAction(document, opts);
+      if (!found) return false;
+      if (typeof permClicker !== "undefined"
+          && permClicker
+          && typeof permClicker.isClicked === "function"
+          && permClicker.isClicked(found.button)) {
+        return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function isTurnInProgress() {
+    if (hasPendingPermissionCard()) {
+      if (typeof permObs !== "undefined" && permObs && typeof permissionTryClick === "function") {
+        permissionTryClick();
+      }
+      return true;
+    }
     return isComposerGenerating() || assistantToolsInProgress();
   }
 
@@ -10471,6 +10510,9 @@ function normalizeHerdrMentionAlias(value) {
     if (usesOperationalHud()) {
       startPageHud();
     }
+    if (ADAPTER.name === "gemini") {
+      startProviderTurnEndWatch();
+    }
   }
 
   async function runDeferredExperimentalWakeStartup(siteEpoch) {
@@ -10560,6 +10602,8 @@ function normalizeHerdrMentionAlias(value) {
         }
         // Resume a self-archive persisted before a page reload.
         if (readPendingSelfArchives().length > 0) schedulePendingSelfArchiveDrain();
+      } else if (ADAPTER.name === "gemini") {
+        startProviderTurnEndWatch();
       }
     } finally {
       if (typeof wakeStartupInFlightEpoch !== "undefined" && wakeStartupInFlightEpoch === startupEpoch) {
@@ -10567,6 +10611,128 @@ function normalizeHerdrMentionAlias(value) {
       }
     }
   })();
+
+  function startProviderTurnEndWatch() {
+    if (providerTurnEndWatchStarted) return;
+    providerTurnEndWatchStarted = true;
+    let watchedConvKey = ADAPTER.getConversationKey() || "";
+    let lastSettledSig = assistantSignature(lastMessageByRole("assistant"));
+    let turnArmed = false;
+    let turnStartedAt = 0;
+    let stableTicks = 0;
+    let lastCandidateLen = 0;
+
+    const armTurn = () => {
+      turnArmed = true;
+      if (!turnStartedAt) turnStartedAt = Date.now();
+      stableTicks = 0;
+      lastCandidateLen = 0;
+    };
+    providerTurnEndArmHook = () => {
+      turnArmed = true;
+      turnStartedAt = Date.now();
+      stableTicks = 0;
+      lastCandidateLen = 0;
+    };
+
+    try {
+      document.addEventListener("click", (event) => {
+        if (!runtimeAlive()) return;
+        if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
+        const btn = event?.target?.closest?.("button") || null;
+        if (btn && (isSendButton(btn) || btn === findSendButton())) armTurn();
+      }, true);
+      document.addEventListener("keydown", (event) => {
+        if (!runtimeAlive()) return;
+        if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
+        if (event?.key !== "Enter" || event.shiftKey || event.isComposing) return;
+        const input = ADAPTER.getInputEl?.();
+        if (input && (event.target === input || input.contains?.(event.target))) armTurn();
+      }, true);
+    } catch (_) {}
+
+    const watchTimer = setInterval(() => {
+      if (!runtimeAlive()) {
+        clearInterval(watchTimer);
+        return;
+      }
+      if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
+      if (document.hidden === true) return;
+      if (typeof permObs !== "undefined" && permObs && typeof permissionTryClick === "function") {
+        permissionTryClick();
+      }
+      const curConvKey = ADAPTER.getConversationKey() || "";
+      const generatingNow = isTurnInProgress() || isComposerGenerating();
+      if (curConvKey !== watchedConvKey) {
+        watchedConvKey = curConvKey;
+        if (!generatingNow) {
+          lastSettledSig = assistantSignature(lastMessageByRole("assistant"));
+          turnArmed = false;
+          turnStartedAt = 0;
+          stableTicks = 0;
+          lastCandidateLen = 0;
+          return;
+        }
+        lastSettledSig = "";
+        armTurn();
+        return;
+      }
+      if (generatingNow) {
+        armTurn();
+        return;
+      }
+      if (!turnArmed) return;
+      if (typeof ADAPTER.observeGenerationStopState === "function"
+          && ADAPTER.observeGenerationStopState() !== "completed") {
+        stableTicks = 0;
+        lastCandidateLen = 0;
+        return;
+      }
+      const assistantText = normText(lastMessageByRole("assistant"));
+      if (!assistantText || ADAPTER.inputHasContent()) {
+        stableTicks = 0;
+        lastCandidateLen = 0;
+        return;
+      }
+      const sig = assistantSignature(assistantText);
+      if (sig === lastSettledSig) {
+        stableTicks = 0;
+        lastCandidateLen = 0;
+        return;
+      }
+      if (assistantText.length === lastCandidateLen) {
+        stableTicks += 1;
+      } else {
+        lastCandidateLen = assistantText.length;
+        stableTicks = 1;
+      }
+      if (stableTicks < 3) return;
+      lastSettledSig = sig;
+      turnArmed = false;
+      stableTicks = 0;
+      lastCandidateLen = 0;
+      const endedAt = Date.now();
+      const startedAt = turnStartedAt || endedAt;
+      turnStartedAt = 0;
+      if (automationEnabled !== true || !curConvKey) return;
+      void sendBg({
+        type: "h2w_turn_ended",
+        convKey: curConvKey,
+        conversation_id: typeof ADAPTER.getSessionIdentity === "function"
+          ? (ADAPTER.getSessionIdentity() || null)
+          : null,
+        session_ref: typeof registeredBrowserSessionRef === "string" && registeredBrowserSessionRef
+          ? registeredBrowserSessionRef
+          : null,
+        startedAt,
+        endedAt,
+        userText: normText(lastMessageByRole("user")),
+        assistantText,
+      }).finally(() => {
+        void refreshPageHud();
+      });
+    }, 1000);
+  }
 
   // ---- Idle nudge: zero openai-mcp tools/call on an action/claim turn ----
   function startIdleNudgeWatch() {
@@ -11599,7 +11765,45 @@ function normalizeHerdrMentionAlias(value) {
             border-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1),
             color 120ms ease-out;
         }
-        .manual-handoff:not([hidden]) + .quick { grid-column: 1 / -1; }
+        .quick {
+          grid-column: 1 / -1;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          position: relative;
+          min-height: 34px;
+          padding: 5px 48px 5px 10px;
+          border-radius: 8px;
+          text-align: left;
+          font-weight: 600;
+        }
+        .quick::before {
+          content: "";
+          position: absolute;
+          right: 9px;
+          top: 50%;
+          transform: translateY(-50%);
+          width: 32px;
+          height: 18px;
+          border-radius: 999px;
+          background: var(--mm-border);
+          transition: background-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1);
+        }
+        .quick::after {
+          content: "";
+          position: absolute;
+          right: 25px;
+          top: 50%;
+          transform: translate(0, -50%);
+          width: 14px;
+          height: 14px;
+          border-radius: 999px;
+          background: #ffffff;
+          box-shadow: 0 1px 2px rgba(16, 32, 27, 0.22);
+          transition: transform 180ms cubic-bezier(0.2, 0.7, 0.2, 1);
+        }
+        .quick.on::before { background: var(--mm-done); }
+        .quick.on::after { transform: translate(14px, -50%); }
         button:enabled:hover { border-color: var(--mm-primary); background: var(--mm-raised); }
         .quick.on { color: var(--mm-done); background: var(--mm-done-soft); border-color: var(--mm-done); }
         .quick.off { color: var(--mm-muted); background: var(--mm-surface); }
@@ -11646,7 +11850,7 @@ function normalizeHerdrMentionAlias(value) {
           .toast.err { border-color: #ff6b6b; background: #311717; color: #ff6b6b; }
         }
         @media (prefers-reduced-motion: reduce) {
-          .handle, .bar, .handle::after, .quick, .manual { transition-duration: 0.01ms !important; }
+          .handle, .bar, .handle::after, .quick, .quick::before, .quick::after, .manual { transition-duration: 0.01ms !important; }
         }
       </style>
       <div class="toast" role="status" hidden></div>
@@ -11673,7 +11877,7 @@ function normalizeHerdrMentionAlias(value) {
           <button type="button" class="manual manual-status"></button>
           <button type="button" class="manual manual-judge"></button>
           <button type="button" class="manual manual-handoff"></button>
-          <button type="button" class="quick" aria-label=""></button>
+          <button type="button" class="quick" role="switch" aria-checked="false" aria-label=""></button>
         </div>
       </div>
     `;
@@ -11885,6 +12089,7 @@ function normalizeHerdrMentionAlias(value) {
       ? `${hudText("automation_on", null, "Auto on")}${autoJudging ? " …" : (autoFeedback ? ` ${autoFeedback.symbol}` : "")}`
       : hudText("automation_off", null, "Auto off");
     ui.quick.className = `quick ${preferenceEnabled ? "on" : "off"}${autoFeedback ? ` decision-${autoFeedback.tone}` : ""}`;
+    ui.quick.setAttribute("aria-checked", String(preferenceEnabled));
     ui.quick.setAttribute("aria-pressed", String(preferenceEnabled));
     ui.quick.setAttribute("aria-label", hudText("aria_toggle_automation"));
     const conversationAutomation = hud?.conversation_automation_available === true && !hud?.project_id;
@@ -11924,7 +12129,12 @@ function normalizeHerdrMentionAlias(value) {
     startDocumentTitleSync();
     void refreshPageHud();
     setInterval(() => {
-      if (!document.hidden) void refreshPageHud();
+      if (!document.hidden) {
+        if (typeof permObs !== "undefined" && permObs && typeof permissionTryClick === "function") {
+          permissionTryClick();
+        }
+        void refreshPageHud();
+      }
     }, 5000);
     try {
       document.addEventListener("visibilitychange", () => {

@@ -1068,7 +1068,7 @@ pub async fn dispatch_native_message(
                 &msg,
             ));
         }
-        "stream_open" => {
+        "stream" | "stream_open" => {
             let stream_id = msg
                 .get("stream_id")
                 .and_then(Value::as_str)

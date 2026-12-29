@@ -2,6 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import {
+  assistantDeclaresPendingWork,
+  isIdleNudgeText,
+  shouldAutoContinueWithoutLlm,
+} from "../extension/binding-core.js";
 
 const baseSource = readFileSync(new URL("../extension/content/base.js", import.meta.url), "utf8");
 const geminiSource = readFileSync(new URL("../extension/content/injector/gemini.js", import.meta.url), "utf8");
@@ -343,4 +348,472 @@ test("user toggles conversation-scoped Auto continuation on bound Gemini chats s
     { tab: { url: "https://gemini.google.com/app/fedcba0987654321" } },
   );
   assert.deepEqual({ ...spoofAuth }, { ok: false, error: "conversation-automation-sender-mismatch" });
+
+  // Trusted Control Center Side Panel sender (no tab) may toggle conversation Auto.
+  bgCtx.chrome = { runtime: { getURL: (p) => `chrome-extension://ext-id/${p}` } };
+  const ccAuth = await bgCtx.authorizeConversationAutomation(
+    { convKey, site: "gemini" },
+    { url: "chrome-extension://ext-id/control-center.html" },
+  );
+  assert.deepEqual({ ...ccAuth }, { ok: true, convKey, site: "gemini" });
+});
+
+test("user never leaks native stream ports when handshake fails | Given openLocalHerdrStream in extension/local-auth.js | When the native host responds with an error frame | Then the native port is disconnected immediately and both opened and done reject cleanly", async () => {
+  let disconnectCount = 0;
+  let onMessageListener = null;
+  const fakePort = {
+    onMessage: { addListener(fn) { onMessageListener = fn; } },
+    onDisconnect: { addListener() {} },
+    postMessage() {
+      queueMicrotask(() => {
+        onMessageListener?.({ ok: false, error: "unsupported_native_message_type:stream" });
+      });
+    },
+    disconnect() {
+      disconnectCount += 1;
+    },
+  };
+  const origChrome = globalThis.chrome;
+  globalThis.chrome = {
+    runtime: {
+      connectNative: () => fakePort,
+      lastError: null,
+    },
+  };
+  try {
+    const { openLocalHerdrStream } = await import("../extension/local-auth.js");
+    const stream = openLocalHerdrStream({ baseUrl: "http://127.0.0.1:8772", path: "/push/events" });
+    await assert.rejects(() => stream.opened, /unsupported_native_message_type:stream/);
+    await assert.rejects(() => stream.done, /unsupported_native_message_type:stream/);
+    assert.equal(disconnectCount, 1);
+  } finally {
+    if (origChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = origChrome;
+  }
+});
+
+test("user keeps Gemini wake soft-mounted, debugger-free, pill-safe, and multi-account recoverable | Given wake.js and background.js Gemini wake paths | When checking mention typing, required/optional app promotion, draft comparison, and URL recovery | Then debugger trusted mention is ChatGPT-only, Gemini auto-wake demotes apps to optionalApps, pill-stripped draft checks run when pills exist, and deliverWakeToTab queries /u/*/app/*", () => {
+  assert.match(wakeSource, /const trusted = ADAPTER\.name === "chatgpt" && selector && ADAPTER\.getSelectedComposerApps\(\)\.length === 0/);
+  assert.match(wakeSource, /const softGeminiWakeApps = ADAPTER\.name === "gemini"\s*&& data\.browserActuation !== true\s*&& !explicitRequiredApps;/);
+  assert.match(wakeSource, /const hasSelectedAppPills = typeof ADAPTER\.getSelectedComposerApps === "function"\s*&& ADAPTER\.getSelectedComposerApps\(\)\.length > 0;/);
+  assert.match(wakeSource, /const curComposer = \(ADAPTER\.policy\?\.exactComposerMatch !== true \|\| hasSelectedAppPills\)/);
+  assert.match(wakeSource, /const liveStripped = \(ADAPTER\.policy\?\.exactComposerMatch !== true \|\| hasSelectedAppPills\)/);
+  assert.match(backgroundSource, /url\.origin === "https:\/\/gemini\.google\.com" && url\.pathname\.startsWith\("\/app\/"\)/);
+  assert.match(backgroundSource, /\$\{url\.origin\}\/u\/\*\$\{url\.pathname\}\*/);
+});
+
+test("user strips connector mentions and detects step-exhaustion or reply-continue signals safely | Given binding-core nudge helpers | When evaluating @Mmmux-prefixed continue turns and assistant reply-continue or step-limit tails | Then prefixed continue turns stop looping on done replies, chain on pending work, and avoid firing on optional advice", () => {
+  assert.equal(isIdleNudgeText("@Mmmux 继续"), true);
+  assert.equal(isIdleNudgeText("@herdr continue"), true);
+  assert.equal(isIdleNudgeText("@Mmmux 请继续验证 Convex"), false);
+
+  const configured = "继续，按当前目标推进。";
+  assert.equal(shouldAutoContinueWithoutLlm(`@Mmmux ${configured}`, "全部任务已完成。", configured), false);
+  assert.equal(shouldAutoContinueWithoutLlm("@Mmmux 继续", "全部任务已完成。", configured), false);
+
+  assert.equal(assistantDeclaresPendingWork("本轮已完成阶段 1，请回复“继续”以执行下一阶段。"), true);
+  assert.equal(assistantDeclaresPendingWork("Please reply with continue to proceed to step 2."), true);
+  assert.equal(assistantDeclaresPendingWork("单轮工具调用步数已达上限，剩余检查尚未执行。"), true);
+  assert.equal(assistantDeclaresPendingWork("下一轮我将立即校验回归报告。"), true);
+  assert.equal(assistantDeclaresPendingWork("处理完成。下一步建议用户可以自行添加监控告警。"), false);
+  assert.equal(shouldAutoContinueWithoutLlm(`@Mmmux ${configured}`, "本轮工具调用配额已用尽，请回复继续。", configured), true);
+});
+
+test("user automatically emits h2w_turn_ended for completed Gemini turns without re-firing history | Given startProviderTurnEndWatch extracted from wake.js | When mounted on existing history, switched across convKey, armed by wake or generation, and settled for 3 stable ticks with empty composer | Then history never fires, pending composer or Auto-off blocks emission, and completed Auto-on turn emits h2w_turn_ended once and refreshes HUD", async () => {
+  const startFn = wakeSource.indexOf("function startProviderTurnEndWatch()");
+  const endFn = wakeSource.indexOf("\n  // ---- Idle nudge:", startFn);
+  assert.ok(startFn > 0 && endFn > startFn);
+
+  let intervalCb = null;
+  const sent = [];
+  let hudRefreshes = 0;
+  let convKey = "https://gemini.google.com/app/1111222233334444";
+  let sessionId = "1111222233334444";
+  let assistantText = "Old historical reply before mount.";
+  let userText = "Old question";
+  let generating = false;
+  let stopState = "completed";
+  let hasInput = false;
+  let automationEnabled = true;
+
+  const ctx = {
+    providerTurnEndWatchStarted: false,
+    providerTurnEndArmHook: null,
+    registeredBrowserSessionRef: "bs_demo",
+    document: { hidden: false, addEventListener() {} },
+    Date,
+    setInterval(fn) { intervalCb = fn; return 1; },
+    clearInterval() {},
+    runtimeAlive: () => true,
+    isExperimentalSiteActive: () => true,
+    isTurnInProgress: () => generating,
+    isComposerGenerating: () => generating,
+    lastMessageByRole: (role) => (role === "assistant" ? assistantText : userText),
+    assistantSignature: (t) => `${String(t || "").length}:${String(t || "")}`,
+    normText: (t) => String(t || "").replace(/\s+/g, " ").trim(),
+    isSendButton: () => false,
+    findSendButton: () => null,
+    sendBg: async (msg) => { sent.push(msg); return { ok: true }; },
+    refreshPageHud: async () => { hudRefreshes += 1; },
+    ADAPTER: {
+      getConversationKey: () => convKey,
+      getSessionIdentity: () => sessionId,
+      getInputEl: () => null,
+      observeGenerationStopState: () => stopState,
+      inputHasContent: () => hasInput,
+    },
+  };
+  Object.defineProperty(ctx, "automationEnabled", { get: () => automationEnabled });
+  vm.createContext(ctx);
+  vm.runInContext(`${wakeSource.slice(startFn, endFn)}\nstartProviderTurnEndWatch();`, ctx);
+  assert.equal(typeof intervalCb, "function");
+
+  // 1. Existing history must never trigger on startup.
+  for (let i = 0; i < 5; i += 1) intervalCb();
+  assert.equal(sent.length, 0);
+
+  // 2. Switching convKey while idle resets baseline without firing.
+  convKey = "https://gemini.google.com/app/aaaabbbbccccdddd";
+  sessionId = "aaaabbbbccccdddd";
+  assistantText = "Existing reply in second conversation.";
+  for (let i = 0; i < 4; i += 1) intervalCb();
+  assert.equal(sent.length, 0);
+
+  // 3. Arm via wake hook, stay in_progress while streaming, block when composer has draft.
+  ctx.providerTurnEndArmHook();
+  generating = true;
+  intervalCb();
+  generating = false;
+  stopState = "in_progress";
+  assistantText = "New reply still streaming";
+  intervalCb();
+  assert.equal(sent.length, 0);
+
+  stopState = "completed";
+  hasInput = true;
+  assistantText = "New reply finished, please reply continue.";
+  for (let i = 0; i < 4; i += 1) intervalCb();
+  assert.equal(sent.length, 0);
+
+  // 4. Empty composer requires 3 consecutive stable ticks.
+  hasInput = false;
+  userText = "@Mmmux 继续";
+  intervalCb(); // tick 1
+  intervalCb(); // tick 2
+  assert.equal(sent.length, 0);
+  intervalCb(); // tick 3 -> emits once
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, "h2w_turn_ended");
+  assert.equal(sent[0].convKey, convKey);
+  assert.equal(sent[0].conversation_id, sessionId);
+  assert.equal(sent[0].session_ref, "bs_demo");
+  assert.equal(sent[0].userText, "@Mmmux 继续");
+  assert.equal(sent[0].assistantText, "New reply finished, please reply continue.");
+  assert.ok(hudRefreshes >= 1);
+
+  // 5. Auto-off suppresses emission while still advancing settled signature.
+  automationEnabled = false;
+  ctx.providerTurnEndArmHook();
+  assistantText = "Reply when Auto is off.";
+  for (let i = 0; i < 4; i += 1) intervalCb();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.length, 1);
+});
+
+test("user coordinates Gemini turn-end Auto with running workspaces and unbound pending-work tabs | Given maybeIdleNudgeInner extracted from background.js | When workspace is working without pending work versus unbound Gemini with explicit pending work versus unbound non-pending tab | Then working workspace defers to agent_settled, unbound Gemini continues, and non-pending unbound returns unbound", async () => {
+  const fnStart = backgroundSource.indexOf("async function maybeIdleNudgeInner(msg)");
+  const fnEnd = backgroundSource.indexOf("\nfunction paceIntervalSec()", fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart);
+
+  const judgedFps = new Map();
+  const remembered = [];
+  const continuedTargets = [];
+  let bindingsByConv = {};
+
+  const ctx = {
+    Date,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Array,
+    Math,
+    Map,
+    lastTurnEndedPayload: new Map(),
+    lastJudgedAssistantFp: judgedFps,
+    lastIdleNudgeAt: new Map(),
+    queuedInsertActorAccountRef: () => ({ accountRef: "bra_demo", identityStatus: "verified" }),
+    loadBindings: async () => bindingsByConv,
+    bindingsForConv: (all, key) => (all[key] ? [all[key]] : []),
+    filterBindingsForTabActor: (rows) => rows,
+    bindingOwningAccountRef: (b) => b?.browser_account_ref || null,
+    queuedInsertStateForConversation: async () => ({ count: 0 }),
+    automationScopeForConversation: () => ({ enabled: true }),
+    paceIntervalSec: () => 30,
+    rememberConversationNudgeState: (map, key, val) => { map.set(key, val); },
+    rememberIdleNudge: (_key, res) => { remembered.push(res); return res; },
+    browserConversationInfoFromSupportedUrl: (url) => (
+      String(url).includes("gemini.google.com") ? { site: "gemini" } : { site: "chatgpt" }
+    ),
+    assistantDeclaresPendingWork,
+    runtimeSemanticCapabilities: async () => ({ chat_available: false }),
+    requestOwnedTabSnapshot: async () => ({ generating: false, turnInProgress: false }),
+    looksLikeSubstantiveReply: () => true,
+    isIdleNudgeText,
+    assistantNudgeFingerprint: (t) => `fp:${String(t).length}`,
+    workingPaneMap: (b) => b?.working_panes || {},
+    scheduleIdleNudgeRetry: () => {},
+    clearIdleNudgeRetry: () => {},
+    runGoalSupervisor: async () => ({ owned: false }),
+    autoContinueWithoutLlm: async (_convKey, target) => {
+      continuedTargets.push(target);
+      return { nudged: true, reason: "fallback_continue" };
+    },
+    callLog: () => {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${backgroundSource.slice(fnStart, fnEnd)}`, ctx);
+
+  // 1. Bound working workspace without explicit pending work defers to agent_settled SSE.
+  const gemConv = "https://gemini.google.com/app/1234567890abcdef";
+  bindingsByConv = {
+    [gemConv]: { convKey: gemConv, site: "gemini", status: "working", tabId: 10 },
+  };
+  const rWorking = await ctx.maybeIdleNudgeInner({
+    convKey: gemConv,
+    _senderTabId: 10,
+    userText: "Run tests",
+    assistantText: "I started the worker agent and am waiting for the result.",
+  });
+  assert.equal(rWorking.nudged, false);
+  assert.equal(rWorking.reason, "workspace_working");
+  assert.ok(judgedFps.get(gemConv));
+
+  // 2. Unbound Gemini tab with explicit pending work builds a temporary target and continues.
+  bindingsByConv = {};
+  const rUnboundGemini = await ctx.maybeIdleNudgeInner({
+    convKey: gemConv,
+    _senderTabId: 11,
+    userText: "Continue",
+    assistantText: "单轮步数已用尽，请回复继续。",
+  });
+  assert.equal(rUnboundGemini.nudged, true);
+  assert.equal(continuedTargets.length, 1);
+  assert.equal(continuedTargets[0].tabId, 11);
+  assert.equal(continuedTargets[0].site, "gemini");
+  assert.equal(continuedTargets[0].browser_account_ref, "bra_demo");
+
+  // 3. Unbound non-pending tab preserves reason="unbound".
+  const rUnboundOther = await ctx.maybeIdleNudgeInner({
+    convKey: "https://chatgpt.com/c/12345678-1234-1234-1234-1234567890ab",
+    _senderTabId: 12,
+    userText: "Hello",
+    assistantText: "Everything is finished.",
+  });
+  assert.equal(rUnboundOther.nudged, false);
+  assert.equal(rUnboundOther.reason, "unbound");
+});
+
+test("user auto-clicks persistent Always Allow on Gemini collapsible inline Mmmux permission cards and pauses Auto submit | Given Gemini inline collapsible cards (regular DOM and open shadowRoot), an unrelated Google Workspace card near mmmux chat text, and wake.js permission watcher / turn-progress helpers | When createPermissionClicker, isTurnInProgress, and syncAutomationPermissionWatch run | Then Mmmux cards click 始终允许 with full pointer/mouse sequence even before hydration, unrelated cards stay untouched, account mismatches still block, and pending cards keep isTurnInProgress true", async () => {
+  const { ctx, doc, root, perm } = loadGeminiRuntime();
+  const dispatched = [];
+  const attachEvents = (btn) => {
+    btn.dispatchEvent = (ev) => { dispatched.push(ev.type); return true; };
+    btn.ownerDocument = doc;
+    return btn;
+  };
+  const origPointer = globalThis.PointerEvent;
+  const origMouse = globalThis.MouseEvent;
+  class FakePointerEvent {
+    constructor(type, init = {}) { this.type = type; Object.assign(this, init); }
+  }
+  class FakeMouseEvent {
+    constructor(type, init = {}) { this.type = type; Object.assign(this, init); }
+  }
+  globalThis.PointerEvent = FakePointerEvent;
+  globalThis.MouseEvent = FakeMouseEvent;
+  ctx.PointerEvent = FakePointerEvent;
+  ctx.MouseEvent = FakeMouseEvent;
+  try {
+    // 1. Exact screenshot DOM: outer Mmmux header + collapsible question button + inner subtitle & 3 buttons.
+    const denyBtn = attachEvents(makeNode({ tag: "button", text: "不允许" }));
+    const onceBtn = attachEvents(makeNode({ tag: "button", text: "允许一次" }));
+    const alwaysBtn = attachEvents(makeNode({
+      tag: "button",
+      text: "始终允许",
+      attrs: { "aria-label": "选择始终允许" },
+    }));
+    const innerActionArea = makeNode({
+      tag: "div",
+      children: [
+        makeNode({ tag: "p", text: "选择允许 Gemini 在此应用上执行操作，无需再询问。" }),
+        makeNode({ tag: "div", children: [denyBtn, onceBtn, alwaysBtn] }),
+      ],
+    });
+    const collapsibleHeader = makeNode({
+      tag: "button",
+      attrs: { "aria-expanded": "false" },
+      text: "要允许 Gemini 使用“mmmux prompt”吗？",
+    });
+    const outerCard = makeNode({
+      tag: "div",
+      children: [
+        makeNode({ tag: "div", text: "Mmmux" }),
+        collapsibleHeader,
+        innerActionArea,
+      ],
+    });
+    const earlierMessage = makeNode({ tag: "p", text: "Previous chat discussed mmmux setup." });
+    const wsDeny = attachEvents(makeNode({ tag: "button", text: "不允许" }));
+    const wsAlways = attachEvents(makeNode({ tag: "button", text: "始终允许" }));
+    const wsCard = makeNode({
+      tag: "div",
+      children: [
+        makeNode({ tag: "div", text: "Google Workspace" }),
+        makeNode({ tag: "p", text: "选择允许 Gemini 在 Google Workspace 上执行操作。" }),
+        makeNode({ tag: "div", children: [wsDeny, wsAlways] }),
+      ],
+    });
+    const stream = makeNode({ tag: "div", children: [earlierMessage, wsCard, outerCard] });
+    root.appendChild(stream);
+    // Attach ownerDocument recursively for ancestor climbing.
+    const setOwner = (n) => {
+      n.ownerDocument = doc;
+      for (const c of n.childNodes || []) if (c.nodeType === 1) setOwner(c);
+    };
+    setOwner(root);
+
+    const clicker = perm.createPermissionClicker({ requireMmmuxCard: true });
+    const hit = clicker.tryClick(root);
+    assert.equal(hit.handled, true);
+    assert.equal(hit.button, alwaysBtn);
+    assert.equal(alwaysBtn.clickCount, 1);
+    assert.equal(onceBtn.clickCount, 0);
+    assert.equal(denyBtn.clickCount, 0);
+    assert.equal(wsAlways.clickCount, 0);
+    assert.deepEqual(dispatched, ["pointerdown", "mousedown", "pointerup", "mouseup"]);
+
+    // 2. Open shadowRoot variant.
+    const shadowHost = makeNode({ tag: "div" });
+    const sDeny = attachEvents(makeNode({ tag: "button", text: "不允许" }));
+    const sOnce = attachEvents(makeNode({ tag: "button", text: "允许一次" }));
+    const sAlways = attachEvents(makeNode({ tag: "button", text: "始终允许" }));
+    const sHeader = makeNode({ tag: "button", attrs: { "aria-expanded": "true" }, text: "要允许 Gemini 使用“mmmux prompt”吗？" });
+    const sCard = makeNode({
+      tag: "div",
+      children: [
+        sHeader,
+        makeNode({ tag: "div", children: [makeNode({ tag: "p", text: "允许在此应用上执行操作" }), sDeny, sOnce, sAlways] }),
+      ],
+    });
+    const shadowRoot = {
+      nodeType: 11,
+      host: shadowHost,
+      childNodes: [sCard],
+      querySelectorAll: (s) => sCard.querySelectorAll(s),
+    };
+    sCard.getRootNode = () => shadowRoot;
+    sCard.parentElement = null;
+    setOwner(sCard);
+    shadowHost.shadowRoot = shadowRoot;
+    const shadowOnlyRoot = makeNode({ tag: "body", children: [shadowHost] });
+    const shadowHit = perm.createPermissionClicker({ requireMmmuxCard: true }).tryClick(shadowOnlyRoot);
+    assert.equal(shadowHit.handled, true);
+    assert.equal(shadowHit.button, sAlways);
+    assert.equal(sAlways.clickCount, 1);
+    assert.equal(sOnce.clickCount, 0);
+
+    // 3. wake.js isTurnInProgress pauses Auto submit when a pending permission card exists.
+    const turnStart = wakeSource.indexOf("  function hasPendingPermissionCard()");
+    const turnEnd = wakeSource.indexOf("\n  // Keep aligned with binding-core.js", turnStart);
+    assert.ok(turnStart > 0 && turnEnd > turnStart);
+    let permTryCalls = 0;
+    const turnCtx = {
+      PERM: perm,
+      ADAPTER: { name: "gemini" },
+      document: {
+        ...doc,
+        childNodes: [shadowOnlyRoot],
+        querySelectorAll: (s) => shadowOnlyRoot.querySelectorAll(s),
+        body: shadowOnlyRoot,
+      },
+      permWatchOptions: { requireMmmuxCard: true },
+      permClicker: perm.createPermissionClicker({ requireMmmuxCard: true }),
+      permObs: {},
+      permissionTryClick: () => { permTryCalls += 1; },
+      isComposerGenerating: () => false,
+      assistantToolsInProgress: () => false,
+    };
+    sAlways.clickCount = 0;
+    vm.createContext(turnCtx);
+    vm.runInContext(wakeSource.slice(turnStart, turnEnd), turnCtx);
+    assert.equal(turnCtx.isTurnInProgress(), true);
+    assert.equal(permTryCalls, 1);
+
+    // 4. syncAutomationPermissionWatch & permissionTryClick work on unbound/unhydrated Gemini
+    // while still blocking clicks when an already-hydrated account mismatches.
+    const permBlockStart = wakeSource.indexOf("  const PERM = window.__H2W_PERMISSION__;");
+    const permBlockEnd = wakeSource.indexOf("\n  // ---- Perform one wake-up ----", permBlockStart);
+    assert.ok(permBlockStart > 0 && permBlockEnd > permBlockStart);
+    const makeWakePermHarness = ({ registeredAccount, liveAccount }) => {
+      const targetDeny = attachEvents(makeNode({ tag: "button", text: "不允许" }));
+      const targetAlways = attachEvents(makeNode({ tag: "button", text: "始终允许" }));
+      const targetCard = makeNode({
+        tag: "div",
+        children: [
+          makeNode({ tag: "div", text: "Mmmux" }),
+          makeNode({ tag: "p", text: "允许 Gemini 使用工具？" }),
+          makeNode({ tag: "div", children: [targetDeny, targetAlways] }),
+        ],
+      });
+      const body = makeNode({ tag: "body", children: [targetCard] });
+      const harnessDoc = { hidden: false, body, documentElement: body, querySelectorAll: (s) => body.querySelectorAll(s) };
+      const setHarnessOwner = (n) => { n.ownerDocument = harnessDoc; for (const c of n.childNodes || []) if (c.nodeType === 1) setHarnessOwner(c); };
+      setHarnessOwner(body);
+      const harness = {
+        window: { __H2W_PERMISSION__: perm },
+        document: harnessDoc,
+        MutationObserver: class { observe() {} disconnect() {} },
+        BROWSER_PERFORMANCE: null,
+        uiPressure: null,
+        runtimeAlive: () => true,
+        isExperimentalSiteActive: () => true,
+        registeredConversationBound: false,
+        registeredAccountNativeIdentity: registeredAccount,
+        registeredBrowserSessionRef: null,
+        registeredBrowserGeneration: null,
+        activeActuationGuard: () => null,
+        verifyActiveActuationGuard: async () => ({ ok: true }),
+        resetRegistrationOnAccountSwitch: () => {},
+        ADAPTER: {
+          name: "gemini",
+          getConversationKey: () => "https://gemini.google.com/app/1234567890abcdef",
+          getAccountObservation: async () => ({ nativeIdentity: liveAccount }),
+        },
+        console: { log() {} },
+        Date,
+        Number,
+        Boolean,
+        setTimeout,
+        clearTimeout,
+      };
+      vm.createContext(harness);
+      vm.runInContext(`${wakeSource.slice(permBlockStart, permBlockEnd)}\nglobalThis.__p = { syncAutomationPermissionWatch };`, harness);
+      return { harness, targetAlways };
+    };
+
+    const unhydrated = makeWakePermHarness({ registeredAccount: null, liveAccount: null });
+    unhydrated.harness.__p.syncAutomationPermissionWatch();
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    assert.equal(unhydrated.targetAlways.clickCount, 1);
+
+    const mismatched = makeWakePermHarness({ registeredAccount: "acct-A", liveAccount: "acct-B" });
+    mismatched.harness.__p.syncAutomationPermissionWatch();
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    assert.equal(mismatched.targetAlways.clickCount, 0);
+  } finally {
+    globalThis.PointerEvent = origPointer;
+    globalThis.MouseEvent = origMouse;
+  }
 });

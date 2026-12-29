@@ -207,9 +207,53 @@ function isDenyButtonText(text) {
 // same bounded action area. Click only a visible, enabled, explicitly labeled Allow.
 const BUTTON_SELECTOR = "button, [role=button], [class*=btn]";
 
-function qsa(root, sel) {
-  if (!root || typeof root.querySelectorAll !== "function") return [];
-  return [...root.querySelectorAll(sel)];
+const H2W_MAX_SHADOW_DEPTH = 6;
+
+function parentOrShadowHost(node) {
+  if (!node) return null;
+  if (node.parentElement) return node.parentElement;
+  if (typeof node.getRootNode === "function") {
+    try {
+      const root = node.getRootNode();
+      if (root && root !== node && root.host) return root.host;
+    } catch (_) {}
+  }
+  return null;
+}
+
+function qsa(root, sel, depth = 0, seen = null, visitedRoots = null) {
+  if (!root || depth > H2W_MAX_SHADOW_DEPTH) return [];
+  const results = seen ? [] : [];
+  const seenSet = seen || new Set();
+  const rootSet = visitedRoots || new Set();
+  if (rootSet.has(root)) return [];
+  rootSet.add(root);
+
+  if (typeof root.querySelectorAll === "function") {
+    for (const hit of root.querySelectorAll(sel)) {
+      if (!seenSet.has(hit)) {
+        seenSet.add(hit);
+        results.push(hit);
+      }
+    }
+  }
+
+  if (depth < H2W_MAX_SHADOW_DEPTH) {
+    const walkChildren = (node, curDepth) => {
+      const kids = node.children || node.childNodes;
+      if (!kids) return;
+      for (const child of kids) {
+        if (!child || child.nodeType !== 1) continue;
+        if (child.shadowRoot && curDepth < H2W_MAX_SHADOW_DEPTH) {
+          const nested = qsa(child.shadowRoot, sel, curDepth + 1, seenSet, rootSet);
+          for (const item of nested) results.push(item);
+        }
+        walkChildren(child, curDepth);
+      }
+    };
+    walkChildren(root, depth);
+  }
+  return results;
 }
 function buttonLabel(b) {
   return (b.innerText || b.textContent || (b.getAttribute && b.getAttribute("aria-label")) || "").trim();
@@ -221,6 +265,15 @@ function isButtonLikeEl(el) {
   if (typeof el.matches === "function") { try { return el.matches(BUTTON_SELECTOR); } catch (e) {} }
   return false;
 }
+function isPermissionActionButton(el) {
+  if (!isButtonLikeEl(el)) return false;
+  if (typeof el.hasAttribute === "function" && el.hasAttribute("aria-expanded")) return false;
+  const label = buttonLabel(el);
+  if (!label) return true;
+  return isPersistentAllowButtonText(label)
+    || isAllowButtonText(label)
+    || isDenyButtonText(label);
+}
 function textExcludingButtons(node) {
   if (!node) return "";
   if (node.nodeType === 3) return node.data || "";       // text
@@ -231,8 +284,51 @@ function textExcludingButtons(node) {
   return out;
 }
 function nonButtonText(node) { return textExcludingButtons(node); }
+function cardClassificationText(node, depth = 0) {
+  if (!node || depth > H2W_MAX_SHADOW_DEPTH) return "";
+  if (node.nodeType === 3) return node.data || "";
+  if (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) return "";
+  if (node.nodeType === 1 && isPermissionActionButton(node)) return "";
+  let out = "";
+  if (node.shadowRoot && depth < H2W_MAX_SHADOW_DEPTH) {
+    out += cardClassificationText(node.shadowRoot, depth + 1);
+  }
+  if (node.childNodes) {
+    for (const c of node.childNodes) out += cardClassificationText(c, depth);
+  }
+  return out;
+}
+function permissionActionButtonsIn(node) {
+  return qsa(node, BUTTON_SELECTOR).filter((b) => {
+    if (typeof b.hasAttribute === "function" && b.hasAttribute("aria-expanded")) return false;
+    const label = buttonLabel(b);
+    if (!label) return false;
+    return isPersistentAllowButtonText(label)
+      || isAllowButtonText(label)
+      || isDenyButtonText(label);
+  });
+}
+function isHerdrPermissionCardForButton(card, btn = null) {
+  if (!card) return false;
+  if (H2W_MMMUX_APP_RE.test(cardClassificationText(card))) return true;
+  const baseActions = permissionActionButtonsIn(card);
+  if (baseActions.length === 0) return false;
+  const baseSet = new Set(baseActions);
+  const doc = (btn && btn.ownerDocument) || card.ownerDocument || null;
+  const max = (doc && (doc.body || doc.documentElement)) || null;
+  let cur = card;
+  for (let step = 0; step < 3; step += 1) {
+    const anc = parentOrShadowHost(cur);
+    if (!anc || anc === max || /^(BODY|HTML|MAIN)$/i.test(String(anc.tagName || ""))) break;
+    const ancActions = permissionActionButtonsIn(anc);
+    if (ancActions.length !== baseActions.length || ancActions.some((b) => !baseSet.has(b))) break;
+    if (H2W_MMMUX_APP_RE.test(cardClassificationText(anc))) return true;
+    cur = anc;
+  }
+  return false;
+}
 function isHerdrPermissionCard(card) {
-  return H2W_MMMUX_APP_RE.test(nonButtonText(card));
+  return isHerdrPermissionCardForButton(card, null);
 }
 
 // Require an explicit deny or cancel action.
@@ -257,17 +353,17 @@ const TOOL_ACTION_BUTTONS_ID = "tool-action-buttons";
 function actionAreaFor(btn) {
   // Pass 1: exact data-testid action area.
   const max = (btn.ownerDocument && (btn.ownerDocument.body || btn.ownerDocument.documentElement)) || null;
-  for (let node = btn; node && node !== max; node = node.parentElement) {
+  for (let node = btn; node && node !== max; node = parentOrShadowHost(node)) {
     if (typeof node.getAttribute === "function" && node.getAttribute("data-testid") === TOOL_ACTION_BUTTONS_ID) {
       if (hasDenyButton(node)) return node;
       return null; // Do not expand an exact action area that lacks a deny action.
     }
   }
   // Pass 2: nearest ancestor containing a deny action.
-  let node = btn.parentElement;
+  let node = parentOrShadowHost(btn);
   while (node && node !== max) {
     if (hasDenyButton(node)) return node;
-    node = node.parentElement;
+    node = parentOrShadowHost(node);
   }
   return null;
 }
@@ -276,23 +372,23 @@ function actionAreaFor(btn) {
 function preciseCardForButton(btn) {
   const area = actionAreaFor(btn);
   if (!area) return null;
-  if (isPermissionDialogText(nonButtonText(area))) return area;
-  let node = area.parentElement;
+  if (isPermissionDialogText(cardClassificationText(area))) return area;
+  let node = parentOrShadowHost(area);
   const max = (btn.ownerDocument && (btn.ownerDocument.body || btn.ownerDocument.documentElement)) || null;
   while (node && node !== max) {
-    if (isPermissionDialogText(nonButtonText(node))) return node;
-    node = node.parentElement;
+    if (isPermissionDialogText(cardClassificationText(node))) return node;
+    node = parentOrShadowHost(node);
   }
   return null;
 }
 
 // Generic fallback accepts only classic dialogs with permission text and a deny action.
 function dialogCardForButton(btn) {
-  let node = btn.parentElement;
+  let node = parentOrShadowHost(btn);
   const max = (btn.ownerDocument && (btn.ownerDocument.body || btn.ownerDocument.documentElement)) || null;
   while (node && node !== max) {
-    if (isDialogContainer(node) && isPermissionDialogText(nonButtonText(node)) && hasDenyButton(node)) return node;
-    node = node.parentElement;
+    if (isDialogContainer(node) && isPermissionDialogText(cardClassificationText(node)) && hasDenyButton(node)) return node;
+    node = parentOrShadowHost(node);
   }
   return null;
 }
@@ -313,7 +409,7 @@ function isClickableAllowButton(btn, labelPredicate = isAllowButtonText) {
   if (hasAttr && btn.hasAttribute("aria-haspopup")) return false;
   // Exclude aria labels that clearly indicate menus or more-actions controls.
   const aria = getAttr ? (btn.getAttribute("aria-label") || "").trim() : "";
-  if (/menu|dropdown|option|more|选择|菜单|下拉|更多/i.test(aria)) return false;
+  if (/menu|dropdown|more actions|更多操作|下拉|菜单/i.test(aria)) return false;
   // Require explicit affirmative text.
   const label = buttonLabel(btn);
   if (!label) return false;
@@ -330,21 +426,48 @@ function findAllowAction(root, options = null) {
   for (const b of btns) {
     if (!isClickableAllowButton(b, isPersistentAllowButtonText)) continue;
     const card = preciseCardForButton(b) || dialogCardForButton(b);
-    if (card && isHerdrPermissionCard(card)) return { button: b, card };
+    if (card && isHerdrPermissionCardForButton(card, b)) return { button: b, card };
   }
   // Pass 1: exact tool-action path.
   for (const b of btns) {
     if (!isClickableAllowButton(b)) continue;
     const card = preciseCardForButton(b);
-    if (card && (!requireMmmuxCard || isHerdrPermissionCard(card))) return { button: b, card };
+    if (card && (!requireMmmuxCard || isHerdrPermissionCardForButton(card, b))) return { button: b, card };
   }
   // Pass 2: classic dialog fallback.
   for (const b of btns) {
     if (!isClickableAllowButton(b)) continue;
     const card = dialogCardForButton(b);
-    if (card && (!requireMmmuxCard || isHerdrPermissionCard(card))) return { button: b, card };
+    if (card && (!requireMmmuxCard || isHerdrPermissionCardForButton(card, b))) return { button: b, card };
   }
   return null;
+}
+
+function dispatchPermissionClick(btn) {
+  if (typeof btn?.dispatchEvent === "function") {
+    const eventInit = { bubbles: true, cancelable: true, view: typeof window !== "undefined" ? window : null };
+    try {
+      if (typeof PointerEvent === "function") {
+        btn.dispatchEvent(new PointerEvent("pointerdown", { ...eventInit, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+      }
+    } catch (_) {}
+    try {
+      if (typeof MouseEvent === "function") {
+        btn.dispatchEvent(new MouseEvent("mousedown", eventInit));
+      }
+    } catch (_) {}
+    try {
+      if (typeof PointerEvent === "function") {
+        btn.dispatchEvent(new PointerEvent("pointerup", { ...eventInit, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+      }
+    } catch (_) {}
+    try {
+      if (typeof MouseEvent === "function") {
+        btn.dispatchEvent(new MouseEvent("mouseup", eventInit));
+      }
+    } catch (_) {}
+  }
+  btn.click();
 }
 
 // Factory shared with wake.js; mark a button only after clicking it exactly once.
@@ -359,7 +482,7 @@ function createPermissionClicker(options = null) {
       if (!found) return { handled: false };
       const btn = found.button;
       if (clicked.has(btn)) return { handled: false, duplicate: true };
-      btn.click();
+      dispatchPermissionClick(btn);
       clicked.add(btn);
       return { handled: true, button: btn };
     },
@@ -373,9 +496,11 @@ window.__H2W_PERMISSION__ = {
   isAllowButtonText,
   isPersistentAllowButtonText,
   isHerdrPermissionCard,
+  isHerdrPermissionCardForButton,
   isDenyButtonText,
   buttonLabel,
   nonButtonText,
+  cardClassificationText,
   hasDenyButton,
   isDialogContainer,
   actionAreaFor,
