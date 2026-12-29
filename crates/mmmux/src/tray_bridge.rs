@@ -566,6 +566,48 @@ async fn pair() -> Result<(), String> {
     emit(&json!({"paired": true}))
 }
 
+async fn cloud_snapshot() -> Result<(), String> {
+    let credentials = CloudCredentials::path()
+        .and_then(|path| CloudCredentials::load(&path))
+        .ok()
+        .flatten()
+        .ok_or_else(|| "device_unpaired".to_owned())?;
+    let snapshot = tokio::task::spawn_blocking(move || {
+        credentials.signed_hub_json("GET", "/api/v2/device/console-snapshot")
+    })
+    .await
+    .map_err(|_| "cloud_snapshot_failed".to_owned())??;
+    emit(&json!({ "snapshot": snapshot }))
+}
+
+#[derive(Deserialize)]
+struct RevokeOAuthPayload {
+    client_id: String,
+}
+
+async fn cloud_revoke_oauth() -> Result<(), String> {
+    let payload: RevokeOAuthPayload =
+        serde_json::from_str(&input()?).map_err(|_| "invalid_revoke_payload".to_owned())?;
+    let cid = payload.client_id.trim().to_owned();
+    if cid.is_empty()
+        || !cid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err("invalid_client_id".into());
+    }
+    let credentials = CloudCredentials::path()
+        .and_then(|path| CloudCredentials::load(&path))
+        .ok()
+        .flatten()
+        .ok_or_else(|| "device_unpaired".to_owned())?;
+    let path = format!("/api/v2/device/oauth/clients/{cid}/revoke");
+    let res = tokio::task::spawn_blocking(move || credentials.signed_hub_json("POST", &path))
+        .await
+        .map_err(|_| "cloud_revoke_failed".to_owned())??;
+    emit(&res)
+}
+
 mod folder_panel;
 
 pub async fn run(args: &[String]) -> ExitCode {
@@ -578,6 +620,8 @@ pub async fn run(args: &[String]) -> ExitCode {
             watch(command == "watch-or-serve").await
         }
         [command] if command == "discover" => discover().await,
+        [command] if command == "cloud-snapshot" => cloud_snapshot().await,
+        [command] if command == "cloud-revoke-oauth" => cloud_revoke_oauth().await,
         [command] if command == "preferences-get" => {
             emit(&json!({"preferences": load_preferences()}))
         }

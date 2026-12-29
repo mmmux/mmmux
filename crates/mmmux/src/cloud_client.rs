@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer as _, SigningKey};
 use mmmux_core::brand::BRAND_CONSOLE_ORIGIN;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -45,6 +45,93 @@ impl CloudCredentials {
     #[cfg(target_os = "macos")]
     pub(crate) fn region(&self) -> &str {
         &self.region
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn signed_hub_json(
+        &self,
+        method: &str,
+        path: &str,
+    ) -> Result<serde_json::Value, String> {
+        let base = self.hub_url.trim_end_matches('/');
+        let endpoint = format!("{base}{path}");
+        validate_hub_url(&endpoint)?;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "system clock unavailable".to_owned())?
+            .as_secs();
+        let signing_key = self.signing_key()?;
+        let msg = format!("{method}\n{path}\n{}\n{ts}", self.device_id);
+        let sig = signing_key.sign(msg.as_bytes());
+        let sig_b64u = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        let mut child = Command::new("/usr/bin/curl")
+            .args([
+                "--disable",
+                "--silent",
+                "--max-time",
+                "12",
+                "--max-filesize",
+                "262144",
+                "--proto",
+                "=https,http",
+                "--globoff",
+                "--request",
+                method,
+                "--write-out",
+                "\n%{http_code}",
+                "--config",
+                "-",
+                "--url",
+                &endpoint,
+            ])
+            .env_clear()
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("start signed hub request: {e}"))?;
+        let cfg = format!(
+            "header = \"X-MMmux-Device-Id: {}\"\nheader = \"X-MMmux-Timestamp: {ts}\"\nheader = \"X-MMmux-Signature: {sig_b64u}\"\nheader = \"Accept: application/json\"\n",
+            self.device_id
+        );
+        let write_res = child
+            .stdin
+            .take()
+            .expect("curl stdin is piped")
+            .write_all(cfg.as_bytes());
+        let mut output = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .expect("curl stdout is piped")
+            .take(262_144 + 8)
+            .read_to_end(&mut output);
+        if read.is_err() || output.len() > 262_144 + 4 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("cloud snapshot response exceeded limit".into());
+        }
+        let exit_status = child
+            .wait()
+            .map_err(|e| format!("wait signed hub request: {e}"))?;
+        if !exit_status.success() {
+            return Err(format!("cloud request failed ({exit_status})"));
+        }
+        write_res.map_err(|e| format!("write curl headers: {e}"))?;
+        let split = output
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .ok_or("missing cloud HTTP status")?;
+        let (body, status) = output.split_at(split);
+        let status = std::str::from_utf8(&status[1..])
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or("invalid cloud HTTP status")?;
+        if !(200..300).contains(&status) {
+            return Err(format!("cloud rejected request with HTTP {status}"));
+        }
+        serde_json::from_slice(body).map_err(|_| "invalid cloud JSON response".into())
     }
 
     pub(crate) fn path() -> Result<PathBuf, String> {

@@ -12,6 +12,39 @@ export { porcelainTheme };
 
 type MainTab = "guard" | "permissions" | "agents" | "settings" | "setup";
 
+interface CloudDevice {
+  id: string;
+  name: string;
+  device_name?: string;
+  platform?: string;
+  client_version?: string | null;
+  latency_ms?: number | null;
+  status: string;
+  full_access_enabled?: boolean;
+}
+
+interface CloudOAuthClient {
+  client_id: string;
+  client_name: string;
+  scope?: string;
+  profile?: string;
+  active_tokens?: number;
+  calls_24h?: number;
+  last_tool?: string;
+}
+
+interface CloudSnapshot {
+  ok?: boolean;
+  user_email?: string;
+  tenant_id?: string;
+  device_id?: string;
+  plan_id?: string;
+  tier_label?: string;
+  max_devices?: number;
+  devices?: CloudDevice[];
+  authorized_clients?: CloudOAuthClient[];
+}
+
 const GITHUB_REPO_URL = "https://github.com/mmmux/mmmux";
 const WEB_DEVICES_URL = "https://app.mmmux.com/devices";
 const WEB_CONNECTIONS_URL = "https://app.mmmux.com/devices#/connections";
@@ -27,12 +60,44 @@ const connected = signal(false);
 const notificationHelp = signal<string | null>(null);
 const folderBusy = signal(false);
 const folderError = signal<string | null>(null);
+const cloudSnapshot = signal<CloudSnapshot | null>(null);
+const cloudBusy = signal(false);
+const revokingClientId = signal<string | null>(null);
 let daemonInstance: string | undefined;
 let stopStream: (() => void) | undefined;
 let streamGeneration = 0;
 
 const t = (key: MessageKey, vars?: Record<string, string | number>) => translate(prefs.language(), key, vars);
 const pal = (): Palette => porcelainTheme[prefs.theme()];
+
+async function refreshCloudSnapshot(): Promise<void> {
+  if (cloudBusy()) return;
+  cloudBusy.set(true);
+  try {
+    const res = await callBridge("cloud-snapshot");
+    const snap = (res.snapshot ?? null) as CloudSnapshot | null;
+    if (snap && snap.ok !== false) {
+      cloudSnapshot.set(snap);
+    }
+  } catch {
+    // Non-fatal when offline or cloud hub has not rolled out device snapshot yet.
+  } finally {
+    cloudBusy.set(false);
+  }
+}
+
+async function revokeCloudClient(clientId: string): Promise<void> {
+  if (revokingClientId()) return;
+  revokingClientId.set(clientId);
+  try {
+    await callBridge("cloud-revoke-oauth", JSON.stringify({ client_id: clientId }));
+    await refreshCloudSnapshot();
+  } catch {
+    // Keep existing list on transient failure.
+  } finally {
+    revokingClientId.set(null);
+  }
+}
 
 function shortId(id?: string | null): string {
   const s = String(id ?? "").trim();
@@ -187,17 +252,20 @@ function SwitchRow(props: { title: string; desc: string; value: boolean; onToggl
 function AccountCard() {
   const c = pal();
   const acct = () => flow.result()?.account ?? null;
+  const snap = () => cloudSnapshot();
+  const email = () => snap()?.user_email?.trim() || "";
+  const tier = () => snap()?.tier_label?.trim() || "";
   return (
     <View class="p-4 rounded-xl gap-3" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
       <View class="flex-row justify-between items-center gap-2">
         <View class="gap-0.5 flex-1">
           <Text class="text-xs font-semibold" style={{ color: c.secondary }}>{t("accountHeading")}</Text>
           <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>
-            {acct()?.device_name ?? machine()}
+            {email() || acct()?.device_name || machine()}
           </Text>
-          {acct()?.hub_url ? (
-            <Text class="text-xs" style={{ color: c.muted }}>{acct()!.hub_url}</Text>
-          ) : null}
+          <Text class="text-xs" style={{ color: c.muted }}>
+            {[acct()?.device_name ?? machine(), tier()].filter(Boolean).join(" · ")}
+          </Text>
         </View>
         <View
           class="rounded-full px-2.5 py-1"
@@ -487,9 +555,14 @@ function GuardView() {
   const c = pal();
   const kill = () => store.killSwitchState();
   const acct = () => flow.result()?.account ?? null;
+  const snap = () => cloudSnapshot();
+  const email = () => snap()?.user_email?.trim() || "";
+  const cloudDevices = () => (snap()?.devices ?? []).filter((d) => d.status !== "revoked");
+  const currentDeviceId = () => snap()?.device_id ?? acct()?.device_id ?? "";
   const installedAgents = () => (flow.result()?.detected_agents ?? []).filter((a) => a.available).length;
   const folderCount = () => store.authorizedFolders().length;
   const subtitleParts = () => [
+    email(),
     "macOS",
     store.relayRttMs() !== null ? `${store.relayRttMs()} ms` : "",
   ].filter(Boolean).join(" · ");
@@ -586,6 +659,53 @@ function GuardView() {
           </Text>
         </Button>
       </View>
+
+      {cloudDevices().length ? (
+        <View class="gap-2">
+          <Text class="text-xs font-semibold" style={{ color: c.secondary }}>
+            {t("accountDevicesHeading")} ({cloudDevices().length})
+          </Text>
+          <View class="gap-1.5">
+            {cloudDevices().map((dev) => {
+              const isCurrent = dev.id === currentDeviceId();
+              const isOnline = dev.status === "online";
+              const meta = [
+                dev.platform || "macOS",
+                dev.client_version ? `v${dev.client_version}` : "",
+                isOnline && typeof dev.latency_ms === "number" ? `${dev.latency_ms} ms` : "",
+              ].filter(Boolean).join(" · ");
+              return (
+                <View
+                  class="flex-row justify-between items-center gap-3 px-3 py-2.5 rounded-lg"
+                  style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
+                >
+                  <View class="flex-1 gap-0.5">
+                    <View class="flex-row items-center gap-2">
+                      <Text class="text-sm font-medium" style={{ color: c.onSurface }}>
+                        {dev.device_name || dev.name}
+                      </Text>
+                      {isCurrent ? (
+                        <View class="rounded-full px-2 py-0.5" style={{ backgroundColor: c.raised, borderColor: c.border, borderWidth: 1 }}>
+                          <Text class="text-xs font-medium" style={{ color: c.primary }}>{t("currentDeviceBadge")}</Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    <Text class="text-xs" style={{ color: c.muted }}>{meta}</Text>
+                  </View>
+                  <View
+                    class="rounded-full px-2.5 py-1"
+                    style={{ backgroundColor: isOnline ? c.raised : c.surface, borderColor: c.border, borderWidth: 1 }}
+                  >
+                    <Text class="text-xs font-medium" style={{ color: isOnline ? c.done : c.muted }}>
+                      ● {isOnline ? t("deviceOnline") : t("deviceOffline")}
+                    </Text>
+                  </View>
+                </View>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
 
       <View class="flex-row gap-2">
         <ActionButton
@@ -704,6 +824,7 @@ function AgentsView() {
   const allAgents = () => flow.result()?.detected_agents ?? [];
   const cliAgents = () => allAgents().filter((a) => a.kind === "cli");
   const desktopAgents = () => allAgents().filter((a) => a.kind !== "cli");
+  const oauthClients = () => cloudSnapshot()?.authorized_clients ?? [];
 
   return (
     <View class="gap-4">
@@ -712,7 +833,60 @@ function AgentsView() {
           <Text class="text-lg font-semibold" style={{ color: c.onSurface }}>{t("agentsTitle")}</Text>
           <Text class="text-xs" style={{ color: c.muted }}>{t("agentsSub")}</Text>
         </View>
-        <ActionButton label={t("rescanAgentsBtn")} compact inactive={flow.busy()} press={() => { void flow.discover(); }} />
+        <ActionButton
+          label={t("rescanAgentsBtn")}
+          compact
+          inactive={flow.busy() || cloudBusy()}
+          press={() => {
+            void flow.discover();
+            void refreshCloudSnapshot();
+          }}
+        />
+      </View>
+
+      <View class="gap-2">
+        <View class="gap-0.5">
+          <Text class="text-xs font-semibold" style={{ color: c.secondary }}>
+            {t("cloudClientsHeading")} ({oauthClients().length})
+          </Text>
+          <Text class="text-xs" style={{ color: c.muted }}>{t("cloudClientsSub")}</Text>
+        </View>
+        {oauthClients().length ? (
+          <View class="gap-1.5">
+            {oauthClients().map((client) => {
+              const revoking = revokingClientId() === client.client_id;
+              const meta = [
+                client.profile || "",
+                typeof client.calls_24h === "number" ? t("calls24h", { n: client.calls_24h }) : "",
+                client.last_tool || "",
+              ].filter(Boolean).join(" · ");
+              return (
+                <View
+                  class="flex-row justify-between items-center gap-3 px-3 py-2.5 rounded-lg"
+                  style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
+                >
+                  <View class="flex-1 gap-0.5">
+                    <Text class="text-sm font-medium" style={{ color: c.onSurface }}>
+                      {client.client_name || client.client_id}
+                    </Text>
+                    {meta ? <Text class="text-xs" style={{ color: c.muted }}>{meta}</Text> : null}
+                  </View>
+                  <ActionButton
+                    label={revoking ? t("revokingBtn") : t("revokeBtn")}
+                    compact
+                    danger
+                    inactive={Boolean(revokingClientId())}
+                    press={() => { void revokeCloudClient(client.client_id); }}
+                  />
+                </View>
+              );
+            })}
+          </View>
+        ) : (
+          <View class="p-3 rounded-lg" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
+            <Text class="text-xs" style={{ color: c.muted }}>{t("noCloudClientsYet")}</Text>
+          </View>
+        )}
       </View>
 
       <View class="gap-2">
@@ -793,7 +967,7 @@ function SettingsView() {
         />
       </View>
 
-      <Text class="text-xs" style={{ color: c.muted }}>{t("versionLabel")} v26.1228.10</Text>
+      <Text class="text-xs" style={{ color: c.muted }}>{t("versionLabel")} v26.1228.13</Text>
     </View>
   );
 }
@@ -834,6 +1008,9 @@ export function TrayApp() {
       void connect().catch(() => {});
       await flow.discover();
       const disc = flow.result();
+      if (disc?.paired) {
+        void refreshCloudSnapshot();
+      }
       if (!prefs.onboardingCompleted() && !disc?.paired) {
         showWelcomeStep.set(true);
         activeTab.set("setup");
@@ -907,7 +1084,9 @@ export function TrayApp() {
           <View class="gap-2">
             {flow.result()?.account ? (
               <View class="px-2.5 py-2 rounded-lg gap-0.5" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
-                <Text class="text-xs font-semibold" style={{ color: c.onSurface }}>{flow.result()!.account!.device_name}</Text>
+                <Text class="text-xs font-semibold" style={{ color: c.onSurface }}>
+                  {cloudSnapshot()?.user_email?.trim() || flow.result()!.account!.device_name}
+                </Text>
                 <Text class="text-xs" style={{ color: flow.result()!.account!.paired ? c.done : c.warn }}>
                   {flow.result()!.account!.paired ? t("accountPaired") : t("accountUnpaired")}
                 </Text>
