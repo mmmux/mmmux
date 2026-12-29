@@ -73,7 +73,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.13";
+const H2W_SCRIPT_VERSION = "26.1228.14";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -1944,7 +1944,10 @@ async function removeBindingsForWorkspace(bindings, workspaceId, options = {}) {
   if (typeof isCurrent === "function" && !isCurrent()) {
     return out.bindings;
   }
-  for (const key of removed) clearProgressTimer(key);
+  for (const key of removed) {
+    clearProgressTimer(key);
+    if (typeof cancelSettledWakeRetry === "function") cancelSettledWakeRetry(key);
+  }
   callLog(`pruned ${removed.length} bindings for removed workspace ${id}`);
   broadcastControlMessage({ type: "mmmux_control_binding_changed" });
   return out.bindings;
@@ -8104,7 +8107,17 @@ async function handlePushBlock(block, streamCtrl = null) {
   } else if (event === "agent_working") {
     for (const [storeKey] of scoped) await onPushWorking(storeKey, data);
   } else if (event === "agent_settled") {
-    for (const [storeKey] of scoped) await onPushSettled(storeKey, data);
+    const rankBinding = (b) => {
+      if (b?.execution_state?.active === true || b?.execution_state?.state === "foreground") return 0;
+      if (b?.execution_state?.reachable === true && b?.execution_state?.discarded !== true) return 1;
+      return 2;
+    };
+    const orderedScoped = [...scoped].sort(([, a], [, b]) => {
+      const dr = rankBinding(a) - rankBinding(b);
+      if (dr !== 0) return dr;
+      return Number(b?.last_seen_at || 0) - Number(a?.last_seen_at || 0);
+    });
+    await Promise.allSettled(orderedScoped.map(([storeKey]) => onPushSettled(storeKey, data)));
   } else if (event === "agent_output" && data.pane) {
     for (const [storeKey] of scoped) {
       pendingOutputByPane.set(pendingKey(storeKey, data.pane), data.output || "");
@@ -8155,7 +8168,24 @@ async function onPushHello(storeKey, data) {
   }
   if (d.wake) {
     callLog(`hello recovery wake: ws=${ws} → ${d.status} (settle missed while offline)`);
-    await routeWake(b, { status: d.status, output: "", working_count: d.working_count }, CFG.wakeTemplate || defaultWakeTemplate());
+    const fields = { status: d.status, output: "", working_count: d.working_count };
+    const effectiveTemplate = CFG.wakeTemplate || defaultWakeTemplate();
+    const routed = await routeWake(b, fields, effectiveTemplate);
+    if (routed?.ok === true) {
+      if (typeof cancelSettledWakeRetry === "function") cancelSettledWakeRetry(storeKey);
+    } else {
+      const failReason = String(routed?.reason || routed?.error || routed?.blocked || "wake_failed");
+      if (failReason !== "disabled") setActionBadge("!", "#d97706", 6000);
+      if (typeof noteSettledWakeFailure === "function") {
+        noteSettledWakeFailure(b, routed, {
+          fields,
+          effectiveTemplate,
+          wakeKind: "round",
+          settleSeq: d.lastSettle?.seq ?? null,
+          storeKey,
+        });
+      }
+    }
   }
 }
 
@@ -8174,6 +8204,7 @@ async function onPushWorking(storeKey, data) {
     return { changed: true, nextBindings: bindings, result: { b } };
   }, { endpointKey: "__push_working__" });
   if (!out.committed || !out.result) return;
+  if (typeof cancelSettledWakeRetry === "function") cancelSettledWakeRetry(storeKey);
   const { b } = out.result;
   setActionBadge("…", "#d97706");
   if (automationEnabledForBinding(b)) armProgressTimer(storeKey, b);
@@ -8288,20 +8319,36 @@ async function onPushSettled(storeKey, data) {
     agent: data.agent || b.agent,
     pane: data.pane || b.pane,
   };
+  const effectiveTemplate = d.kind === "partial" ? defaultPartialTemplate() : (CFG.wakeTemplate || defaultWakeTemplate());
   const routed = await routeWake(
     b,
     fields,
-    d.kind === "partial" ? defaultPartialTemplate() : (CFG.wakeTemplate || defaultWakeTemplate()),
+    effectiveTemplate,
     d.kind,
   );
   const finalKind = routed?.h2w_wake_kind || d.kind;
   const finalWorkingCount = routed?.working_count ?? d.working_count;
-  if (finalKind === "partial") {
-    callLog(`partial settled: ${data.pane} @ ${ws}, still working=${finalWorkingCount}`);
-    setActionBadge("…", "#d97706");
+  if (routed?.ok === true) {
+    if (typeof cancelSettledWakeRetry === "function") cancelSettledWakeRetry(storeKey);
+    if (finalKind === "partial") {
+      callLog(`partial settled: ${data.pane} @ ${ws}, still working=${finalWorkingCount}`);
+      setActionBadge("…", "#d97706");
+    } else {
+      callLog(`round settled: ws=${ws} last=${data.pane} → ${data.status}`);
+      setActionBadge("✓", "#16a34a", 4000);
+    }
   } else {
-    callLog(`round settled: ws=${ws} last=${data.pane} → ${data.status}`);
-    setActionBadge("✓", "#16a34a", 4000);
+    const failReason = String(routed?.reason || routed?.error || routed?.blocked || "wake_failed");
+    if (failReason !== "disabled") setActionBadge("!", "#d97706", 6000);
+    if (typeof noteSettledWakeFailure === "function") {
+      noteSettledWakeFailure(b, routed, {
+        fields,
+        effectiveTemplate,
+        wakeKind: finalKind,
+        settleSeq: d.lastSettle?.seq ?? null,
+        storeKey,
+      });
+    }
   }
 }
 
@@ -8316,6 +8363,119 @@ const idleNudgeInFlight = new Set(); // convKey -> one judge/send attempt at a t
 const lastIdleNudgeResult = new Map(); // convKey -> { at, reason, raw?, nudged }
 const idleNudgeRetryTimers = new Map(); // convKey -> timeout id
 const lastTurnEndedPayload = new Map(); // convKey -> last h2w_turn_ended payload (for cooldown retry)
+const SETTLED_WAKE_RETRY_DELAYS_MS = [3000, 8000, 15000];
+const settledWakeRetryTimers = new Map(); // storeKey -> { timerId, settleSeq, attempt }
+const NON_RETRYABLE_SETTLED_WAKE_REASONS = new Set([
+  "submit-uncertain",
+  "submit-unconfirmed",
+  "disabled",
+  "experimental-site-disabled",
+  "account_mismatch",
+  "identity_missing",
+  "no_target",
+  "empty-template",
+]);
+const RETRYABLE_SETTLED_WAKE_REASONS = new Set([
+  "user-typing",
+  "wake-in-flight",
+  "composer-busy",
+  "generating",
+  "identity_unobserved",
+  "tab_timeout",
+  "route_recovery_timeout",
+  "no_tab",
+  "local_runtime_unavailable",
+  "handoff_active",
+  "submit-failed",
+  "insert-failed",
+  "composer-draft-changed",
+  "tab-unavailable",
+  "wake_failed",
+]);
+
+function cancelSettledWakeRetry(storeKey) {
+  const prev = settledWakeRetryTimers.get(storeKey);
+  if (prev?.timerId != null) clearTimeout(prev.timerId);
+  settledWakeRetryTimers.delete(storeKey);
+}
+
+function isRetryableSettledWakeFailure(routed) {
+  if (!routed || routed.ok === true) return false;
+  if (routed.attempted === true || routed.uncertain === true) return false;
+  const blockedOrErr = String(routed.blocked || routed.error || "").trim();
+  const reason = String(routed.reason || "").trim();
+  if (NON_RETRYABLE_SETTLED_WAKE_REASONS.has(blockedOrErr) || NON_RETRYABLE_SETTLED_WAKE_REASONS.has(reason)) {
+    return false;
+  }
+  return RETRYABLE_SETTLED_WAKE_REASONS.has(blockedOrErr) || RETRYABLE_SETTLED_WAKE_REASONS.has(reason);
+}
+
+function scheduleSettledWakeRetry(storeKey, ctx) {
+  cancelSettledWakeRetry(storeKey);
+  const attempt = Number(ctx?.attempt) || 0;
+  if (attempt >= SETTLED_WAKE_RETRY_DELAYS_MS.length) return;
+  const delayMs = SETTLED_WAKE_RETRY_DELAYS_MS[attempt];
+  const entry = { timerId: null, settleSeq: ctx?.settleSeq ?? null, attempt };
+  entry.timerId = setTimeout(() => {
+    void (async () => {
+      const cur = settledWakeRetryTimers.get(storeKey);
+      if (!cur || cur !== entry) return;
+      settledWakeRetryTimers.delete(storeKey);
+      const bindings = await loadBindings();
+      const liveB = bindings?.[storeKey];
+      if (!liveB) return;
+      if (!automationEnabledForBinding(liveB)) return;
+      if (liveB.status === "working") return;
+      if (entry.settleSeq != null && liveB.lastSettle?.seq !== entry.settleSeq) return;
+      const retryRouted = await routeWake(
+        liveB,
+        ctx.fields,
+        ctx.effectiveTemplate,
+        ctx.wakeKind,
+      );
+      const convKey = (typeof bindingDeliveryConvKey === "function" ? bindingDeliveryConvKey(liveB) : null)
+        || liveB?.convKey
+        || "";
+      if (retryRouted?.ok === true) {
+        if (convKey && lastIdleNudgeResult.get(convKey)?.reason === "wake_failed") {
+          lastIdleNudgeResult.delete(convKey);
+        }
+        const finalKind = retryRouted?.h2w_wake_kind || ctx.wakeKind;
+        if (finalKind === "partial") setActionBadge("…", "#d97706");
+        else setActionBadge("✓", "#16a34a", 4000);
+        return;
+      }
+      const failReason = String(retryRouted?.reason || retryRouted?.error || retryRouted?.blocked || "wake_failed");
+      if (convKey && failReason !== "disabled" && typeof rememberIdleNudge === "function") {
+        rememberIdleNudge(convKey, { nudged: false, reason: "wake_failed", error: failReason });
+      }
+      if (failReason !== "disabled") setActionBadge("!", "#d97706", 6000);
+      if (attempt + 1 < SETTLED_WAKE_RETRY_DELAYS_MS.length && isRetryableSettledWakeFailure(retryRouted)) {
+        scheduleSettledWakeRetry(storeKey, { ...ctx, attempt: attempt + 1 });
+      }
+    })();
+  }, delayMs);
+  settledWakeRetryTimers.set(storeKey, entry);
+}
+
+function noteSettledWakeFailure(b, routed, { fields, effectiveTemplate, wakeKind, settleSeq, storeKey }) {
+  const convKey = (typeof bindingDeliveryConvKey === "function" ? bindingDeliveryConvKey(b) : null)
+    || b?.convKey
+    || "";
+  const failReason = String(routed?.reason || routed?.error || routed?.blocked || "wake_failed");
+  if (convKey && failReason !== "disabled" && typeof rememberIdleNudge === "function") {
+    rememberIdleNudge(convKey, { nudged: false, reason: "wake_failed", error: failReason });
+  }
+  if (isRetryableSettledWakeFailure(routed)) {
+    scheduleSettledWakeRetry(storeKey, {
+      fields,
+      effectiveTemplate,
+      wakeKind,
+      settleSeq: settleSeq ?? null,
+      attempt: 0,
+    });
+  }
+}
 // #1037: conversation keys arrive from every visited page, bound or not; keep
 // the per-conversation nudge memory bounded (least recently written evicted).
 const CONVERSATION_NUDGE_STATE_MAX = 256;
@@ -10302,6 +10462,7 @@ function armProgressTimer(storeKey, bindingSeed = null) {
 function clearProgressTimer(storeKey) {
   const t = progressTimers.get(storeKey);
   if (t) { clearInterval(t.id); progressTimers.delete(storeKey); }
+  if (typeof cancelSettledWakeRetry === "function") cancelSettledWakeRetry(storeKey);
 }
 
 async function tickProgress(storeKey, ts) {
