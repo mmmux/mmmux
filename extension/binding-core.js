@@ -307,6 +307,63 @@ export function reconcileWorkspaceWakeKind(kind, workingCount) {
   return kind;
 }
 
+export function normalizePinnedPaneId(value) {
+  if (value === null || value === undefined) return null;
+  const s = String(value).trim();
+  if (!s || s.length > 128 || /[\u0000-\u001f\u007f]/.test(s)) return null;
+  return s;
+}
+
+export function collectBindingOwnedPaneIds(binding, workspaceAgents = []) {
+  const pinned = normalizePinnedPaneId(binding?.pinned_pane_id);
+  const explicitOwned = Array.isArray(binding?.owned_panes)
+    ? binding.owned_panes.map(normalizePinnedPaneId).filter(Boolean)
+    : [];
+  if (!pinned && explicitOwned.length === 0) return null;
+  const owned = new Set();
+  if (pinned) owned.add(pinned);
+  for (const id of explicitOwned) owned.add(id);
+  const agents = Array.isArray(workspaceAgents) ? workspaceAgents : [];
+  for (let hop = 0; hop < 6; hop += 1) {
+    let added = false;
+    for (const a of agents) {
+      const paneId = normalizePinnedPaneId(a?.pane || a?.pane_id || a?.id);
+      const parentId = normalizePinnedPaneId(a?.parent || a?.parent_pane_id);
+      if (paneId && parentId && owned.has(parentId) && !owned.has(paneId)) {
+        owned.add(paneId);
+        added = true;
+      }
+    }
+    if (!added) break;
+  }
+  return owned;
+}
+
+export function filterScopeAgentsForBinding(binding, workspaceAgents = []) {
+  const list = Array.isArray(workspaceAgents) ? workspaceAgents : [];
+  const owned = collectBindingOwnedPaneIds(binding, list);
+  if (owned === null) return list;
+  return list.filter((a) => owned.has(normalizePinnedPaneId(a?.pane || a?.pane_id || a?.id)));
+}
+
+export function selectBindingsForPaneEvent(workspaceBindingEntries, paneId, workspaceAgents = []) {
+  const entries = Array.isArray(workspaceBindingEntries) ? workspaceBindingEntries : [];
+  const cleanPane = normalizePinnedPaneId(paneId);
+  if (!cleanPane) return entries;
+  const exactMatches = [];
+  const unpinnedWildcards = [];
+  for (const entry of entries) {
+    const binding = Array.isArray(entry) ? entry[1] : null;
+    const owned = collectBindingOwnedPaneIds(binding, workspaceAgents);
+    if (owned === null) {
+      unpinnedWildcards.push(entry);
+    } else if (owned.has(cleanPane)) {
+      exactMatches.push(entry);
+    }
+  }
+  return exactMatches.length > 0 ? exactMatches : unpinnedWildcards;
+}
+
 export function decideWorkspaceWake(prev, kind, data, scopeAgents) {
   const status = prev?.status ?? null;
   const lastSettle = prev?.lastSettle ?? null;

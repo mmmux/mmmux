@@ -23,6 +23,8 @@ import {
 } from "./mmmux-dual-engine.js";
 
 const TARGET_KEY = "herdrControlPinnedTarget";
+const CONV_TARGETS_KEY = "herdrControlPinnedTargetsByConv";
+const CONV_TARGETS_MAX = 64;
 const EXPANDED_WORKSPACES_KEY = "herdrControlExpandedWorkspaces";
 const DEVICE_PANEL_COLLAPSED_KEY = "herdrControlDevicePanelCollapsed";
 const THEME_KEY = "mmmuxThemePreference";
@@ -33,6 +35,7 @@ const store = createBrowserStateStore();
 const expandedWorkspaces = new Set();
 let expansionSeeded = false;
 let pinnedTarget = null;
+let convPinnedTargets = {};
 let runtimeHealthy = false;
 let lastRuntimeFailure = null;
 let themePreference = "system";
@@ -529,6 +532,50 @@ function renderPageContext(state) {
   syncProjectInstructionsButton.title = projectContext ? t("cc_project_instructions_sync_help") : "";
 }
 
+function boundPinnedPaneIdForWorkspace(workspaceId) {
+  const ws = String(workspaceId || "");
+  if (!ws) return null;
+  const row = pageContextBindings().find((binding) => String(binding?.workspace_id || "") === ws);
+  return row?.pinned_pane_id ? String(row.pinned_pane_id) : null;
+}
+
+function syncPinnedTargetForCurrentConversation(panes = store.get().panes || []) {
+  const bindingKey = pageContextBindingKey();
+  if (!bindingKey) return;
+  const paneList = Array.isArray(panes) ? panes : [];
+  const boundWithPin = pageContextBindings().find((binding) => Boolean(binding?.pinned_pane_id)) || null;
+  if (boundWithPin?.pinned_pane_id) {
+    const matched = paneList.find((pane) => pane.pane_id === boundWithPin.pinned_pane_id);
+    if (matched) {
+      pinnedTarget = createPinnedTarget(matched);
+      return;
+    }
+    pinnedTarget = {
+      pane_id: String(boundWithPin.pinned_pane_id),
+      workspace_id: String(boundWithPin.workspace_id || ""),
+      agent: null,
+      stale: false,
+    };
+    return;
+  }
+  pinnedTarget = convPinnedTargets[bindingKey] || null;
+}
+
+async function persistConvPinnedTarget(bindingKey, target) {
+  if (!bindingKey) return;
+  const next = { ...convPinnedTargets };
+  delete next[bindingKey];
+  if (target?.pane_id) {
+    next[bindingKey] = target;
+  }
+  const keys = Object.keys(next);
+  while (keys.length > CONV_TARGETS_MAX) {
+    delete next[keys.shift()];
+  }
+  convPinnedTargets = next;
+  await chrome.storage.local.set({ [CONV_TARGETS_KEY]: convPinnedTargets });
+}
+
 async function refreshPageContext() {
   const seq = ++pageContextRefreshSeq;
   let tabs = [];
@@ -564,6 +611,7 @@ async function refreshPageContext() {
     response,
     error: response?.error || null,
   };
+  syncPinnedTargetForCurrentConversation(store.get().panes || []);
   renderAll();
 }
 
@@ -766,7 +814,7 @@ function renderWorkspaceTree(state) {
           pinnedTarget?.pane_id === pane.pane_id ? "pinned" : "",
         ].filter(Boolean).join(" ");
         row.dataset.paneId = pane.pane_id;
-        row.title = t("cc_pin_hint");
+        row.title = contextBound ? t("cc_pin_for_conversation_hint") : t("cc_pin_hint");
 
         const first = document.createElement("div");
         first.className = "pane-line";
@@ -781,10 +829,17 @@ function renderWorkspaceTree(state) {
         const focus = document.createElement("span");
         focus.className = "focus-badge";
         focus.textContent = pane.focused ? t("cc_focused") : "";
+        const isBoundPinned = boundPinnedPaneIdForWorkspace(workspace.workspace_id) === pane.pane_id;
+        const pinBadge = isBoundPinned ? document.createElement("span") : null;
+        if (pinBadge) {
+          pinBadge.className = "pane-pin-badge";
+          pinBadge.textContent = t("cc_pane_pinned_badge");
+        }
         const status = document.createElement("span");
         status.className = "status";
         status.textContent = statusLabel(pane.status);
-        first.append(dot, paneId, agent, focus, status);
+        if (pinBadge) first.append(dot, paneId, agent, focus, pinBadge, status);
+        else first.append(dot, paneId, agent, focus, status);
 
         const meta = document.createElement("div");
         meta.className = "pane-meta";
@@ -999,6 +1054,9 @@ async function mutateWorkspaceBinding(workspaceId) {
       binding_key: bindingKey,
       workspace_id: workspaceId,
       workspace_label: workspace.label || workspaceId,
+      pinned_pane_id: (pinnedTarget?.workspace_id === String(workspaceId) && pinnedTarget?.pane_id)
+        ? pinnedTarget.pane_id
+        : null,
       local_project_key: workspace.local_project_key || null,
       roots: Array.isArray(workspace.roots) ? workspace.roots : [],
       device_id: workspace.device_id || null,
@@ -1290,10 +1348,24 @@ workspaceList.addEventListener("click", async (event) => {
   const pane = (store.get().panes || []).find((item) => item.pane_id === paneNode.dataset.paneId);
   if (!pane) return;
   const previousPaneId = pinnedTarget?.pane_id || null;
+  const bindingKey = pageContextBindingKey();
+  const paneIsBoundWorkspace = Boolean(bindingKey && pageContextBindingIds().has(String(pane.workspace_id)));
   if (previousPaneId === pane.pane_id && pinnedTarget?.stale !== true) {
     pinnedTarget = null;
     composer.value = "";
-    await chrome.storage.local.remove(TARGET_KEY);
+    if (bindingKey) await persistConvPinnedTarget(bindingKey, null);
+    else await chrome.storage.local.remove(TARGET_KEY);
+    if (paneIsBoundWorkspace && pageContext.tabId) {
+      await bg({
+        type: "h2w_set_binding_pane",
+        tabId: pageContext.tabId,
+        binding_key: bindingKey,
+        workspace_id: pane.workspace_id,
+        pinned_pane_id: null,
+      });
+      await refreshPageContext();
+      return;
+    }
     renderAll();
     return;
   }
@@ -1302,8 +1374,20 @@ workspaceList.addEventListener("click", async (event) => {
   const nextKind = nextTarget.agent ? "agent" : "terminal";
   if (previousPaneId !== nextTarget.pane_id || previousKind !== nextKind) composer.value = "";
   pinnedTarget = nextTarget;
-  await chrome.storage.local.set({ [TARGET_KEY]: pinnedTarget });
+  if (bindingKey) await persistConvPinnedTarget(bindingKey, pinnedTarget);
+  else await chrome.storage.local.set({ [TARGET_KEY]: pinnedTarget });
   result.textContent = "";
+  if (paneIsBoundWorkspace && pageContext.tabId) {
+    await bg({
+      type: "h2w_set_binding_pane",
+      tabId: pageContext.tabId,
+      binding_key: bindingKey,
+      workspace_id: pane.workspace_id,
+      pinned_pane_id: pinnedTarget.pane_id,
+    });
+    await refreshPageContext();
+    return;
+  }
   renderAll();
 });
 
@@ -1586,6 +1670,7 @@ async function start() {
   document.documentElement.classList.remove("i18n-pending");
   const stored = await chrome.storage.local.get([
     TARGET_KEY,
+    CONV_TARGETS_KEY,
     EXPANDED_WORKSPACES_KEY,
     DEVICE_PANEL_COLLAPSED_KEY,
     THEME_KEY,
@@ -1596,6 +1681,9 @@ async function start() {
   if (modeEl && stored[DEFAULT_WAKE_MODE_KEY]) {
     modeEl.value = String(stored[DEFAULT_WAKE_MODE_KEY]);
   }
+  convPinnedTargets = stored[CONV_TARGETS_KEY] && typeof stored[CONV_TARGETS_KEY] === "object"
+    ? { ...stored[CONV_TARGETS_KEY] }
+    : {};
   pinnedTarget = stored[TARGET_KEY] || null;
   restoreExpansionPreference(stored[EXPANDED_WORKSPACES_KEY]);
   devicePanelCollapsed = stored[DEVICE_PANEL_COLLAPSED_KEY] === true;

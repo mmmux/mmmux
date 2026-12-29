@@ -420,6 +420,8 @@
   "cc_upgrade_default_message": "This managed session is in read-only mode. Enable write and execution capabilities in your account console to unlock file edits, command execution, and local Agent dispatch.",
   "cc_upgrade_retry_same_session_hint": "Same-session hot unlock is supported — after upgrading, reply 'continue' in the same chat without reconnecting.",
   "cc_upgrade_dismiss": "Dismiss upgrade notice",
+  "cc_pane_pinned_badge": "PINNED",
+  "cc_pin_for_conversation_hint": "Click to pin or unpin this pane ID for the current conversation",
   "cc_outcome_upgrade_required_for_write_and_exec": "Read-Only Shield active — upgrade required for write/exec",
   "options_dual_engine_section": "Dual-Engine MCP Endpoint",
   "options_dual_engine_hint": "Choose between the managed mmmux Cloud MCP preset (Engine 1 + Engine 2) or your own single-tenant Cloudflare Worker.",

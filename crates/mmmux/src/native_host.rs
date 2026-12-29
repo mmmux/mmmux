@@ -348,6 +348,8 @@ async fn build_push_state(ctx: &NativeHostContext) -> Value {
                 "workspace_id": ws_id,
                 "name": agent_name,
                 "agent": agent_name,
+                "terminal_name": t.name,
+                "parent": t.parent,
                 "title": title,
                 "where": title,
                 "cwd": cwd,
@@ -1004,6 +1006,7 @@ pub async fn poll_and_emit_sse_transitions(
     };
     let ts_ms = now_ms();
     let mut next_panes: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut pane_meta: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     let mut next_workspaces: HashSet<String> = HashSet::new();
 
     for t in &snap.terminals {
@@ -1014,6 +1017,7 @@ pub async fn poll_and_emit_sse_transitions(
         let status =
             normalize_hc_terminal_status(t.status.as_deref(), t.agent.as_deref()).to_owned();
         next_panes.insert(t.address.clone(), (ws, agent, status));
+        pane_meta.insert(t.address.clone(), (t.parent.clone(), t.name.clone()));
     }
 
     for ws in &next_workspaces {
@@ -1029,6 +1033,10 @@ pub async fn poll_and_emit_sse_transitions(
     }
 
     for (pane, (ws, agent, status)) in &next_panes {
+        let (parent, terminal_name) = pane_meta
+            .get(pane)
+            .map(|(p, n)| (p.as_deref(), n.as_deref()))
+            .unwrap_or((None, None));
         let prev_status = prev_panes.get(pane).map(|(_, _, s)| s.as_str());
         if status == "working" && prev_status != Some("working") {
             let sse = format!(
@@ -1037,6 +1045,8 @@ pub async fn poll_and_emit_sse_transitions(
                     "workspace": ws,
                     "pane": pane,
                     "agent": agent,
+                    "parent": parent,
+                    "terminal_name": terminal_name,
                     "status": "working",
                     "at": ts_ms,
                 })
@@ -1072,6 +1082,8 @@ pub async fn poll_and_emit_sse_transitions(
                     "workspace": ws,
                     "pane": pane,
                     "agent": agent,
+                    "parent": parent,
+                    "terminal_name": terminal_name,
                     "status": status,
                     "seq": *seq_counter,
                     "at": ts_ms,

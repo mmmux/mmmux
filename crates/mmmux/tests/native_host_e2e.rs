@@ -944,3 +944,109 @@ exit 0
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn push_state_and_sse_preserve_parent_and_terminal_name() {
+    let dir = temp_dir("mm_nh_parent_meta");
+    let config_dir = dir.join("cfg");
+    fs::create_dir_all(&config_dir).unwrap();
+    let sock_path = dir.join("mmmuxd.sock");
+    let state_flag = dir.join("child_status");
+    fs::write(&state_flag, "working").unwrap();
+
+    let fake_hc = dir.join("hc");
+    fs::write(
+        &fake_hc,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "ls" ]; then
+  ST=$(cat "{}")
+  printf '{{"machines":[],"terminals":[{{"address":"t2m2","agent":"codex","name":"lead","cwd":"/work/repo","status":"idle","where":"tab1"}},{{"address":"t2m9","agent":"codex","name":"worker-sub","parent":"t2m2","cwd":"/work/repo","status":"%s","where":"tab2"}}]}}\n' "$ST"
+  exit 0
+fi
+if [ "$1" = "read" ]; then
+  echo "sub output"
+  exit 0
+fi
+exit 0
+"#,
+            state_flag.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&fake_hc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let origin = "chrome-extension://knpdclpdbbikgedpcclpmegmhgkifpgo/".to_owned();
+    let ctx = Arc::new(NativeHostContext {
+        config_dir,
+        socket_path: sock_path,
+        caller_origin: Some(origin.clone()),
+        allowed_origins: vec![origin],
+        hc_binary: Some(fake_hc.display().to_string()),
+    });
+    let streams = Arc::new(Mutex::new(HashMap::new()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    dispatch_native_message(
+        &ctx,
+        &streams,
+        &tx,
+        json!({ "type": "request", "request_id": "pm_1", "method": "GET", "path": "/push/state" }),
+    )
+    .await;
+    let body: Value =
+        serde_json::from_str(rx.recv().await.unwrap()["body"].as_str().unwrap()).unwrap();
+    let agents = body["agents"].as_array().unwrap();
+    let lead = agents.iter().find(|a| a["pane"] == "t2m2").unwrap();
+    let child = agents.iter().find(|a| a["pane"] == "t2m9").unwrap();
+    assert!(lead["parent"].is_null());
+    assert_eq!(lead["terminal_name"], "lead");
+    assert_eq!(child["parent"], "t2m2");
+    assert_eq!(child["terminal_name"], "worker-sub");
+
+    let ws_panes = body["workspaces"][0]["panes"].as_array().unwrap();
+    let ws_child = ws_panes.iter().find(|p| p["pane"] == "t2m9").unwrap();
+    assert_eq!(ws_child["parent"], "t2m2");
+    assert_eq!(ws_child["terminal_name"], "worker-sub");
+
+    let mut prev_panes = HashMap::new();
+    let mut prev_ws = std::collections::HashSet::new();
+    let mut seq = 0u64;
+    assert!(
+        poll_and_emit_sse_transitions(&ctx, "s_pm", &tx, &mut prev_panes, &mut prev_ws, &mut seq)
+            .await
+    );
+    let mut working_sse = String::new();
+    while let Ok(frame) = rx.try_recv() {
+        if frame["type"] == "stream_chunk" {
+            let decoded = BASE64_STANDARD
+                .decode(frame["chunk_b64"].as_str().unwrap())
+                .unwrap();
+            working_sse.push_str(&String::from_utf8(decoded).unwrap());
+        }
+    }
+    assert!(working_sse.contains("event: agent_working"));
+    assert!(working_sse.contains("\"parent\":\"t2m2\""));
+    assert!(working_sse.contains("\"terminal_name\":\"worker-sub\""));
+
+    fs::write(&state_flag, "done").unwrap();
+    assert!(
+        poll_and_emit_sse_transitions(&ctx, "s_pm", &tx, &mut prev_panes, &mut prev_ws, &mut seq)
+            .await
+    );
+    let mut settled_sse = String::new();
+    while let Ok(frame) = rx.try_recv() {
+        if frame["type"] == "stream_chunk" {
+            let decoded = BASE64_STANDARD
+                .decode(frame["chunk_b64"].as_str().unwrap())
+                .unwrap();
+            settled_sse.push_str(&String::from_utf8(decoded).unwrap());
+        }
+    }
+    assert!(settled_sse.contains("event: agent_settled"));
+    assert!(settled_sse.contains("\"parent\":\"t2m2\""));
+    assert!(settled_sse.contains("\"terminal_name\":\"worker-sub\""));
+
+    let _ = fs::remove_dir_all(&dir);
+}
