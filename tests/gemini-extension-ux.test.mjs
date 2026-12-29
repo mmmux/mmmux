@@ -1487,3 +1487,154 @@ test("user resends clean stripped prompts with Mmmux directly on zero-activity c
   assert.equal(rEmptyMut.retry_mode, "reconcile_first");
   assert.equal(rEmptyMut.send, "RECONCILE_PROMPT");
 });
+
+test("user settles quiescent partial-signal Gemini turns with an auto-mounted Mmmux pill while protecting real drafts | Given startProviderTurnEndWatch and h2w_snapshot_turn | When hasActionBar is true with hasCompleteFooter false and composer contains only an Mmmux chip versus user draft text | Then pill-only turns emit h2w_turn_ended after 3 ticks and user drafts suppress emission", async () => {
+  const startFn = wakeSource.indexOf("function startProviderTurnEndWatch()");
+  const endFn = wakeSource.indexOf("\n  // ---- Idle nudge:", startFn);
+  assert.ok(startFn > 0 && endFn > startFn);
+
+  let intervalCb = null;
+  const sent = [];
+  let turnId = "turn-deadzone-0";
+  let assistantText = "Initial complete reply.";
+  let composerTextWithoutPills = "";
+  let selectedApps = ["mmmux"];
+
+  const ctx = {
+    providerTurnEndWatchStarted: false,
+    providerTurnEndArmHook: null,
+    registeredBrowserSessionRef: "bs_dz",
+    document: { hidden: false, addEventListener() {} },
+    Date,
+    Promise,
+    setInterval(fn) { intervalCb = fn; return 1; },
+    clearInterval() {},
+    runtimeAlive: () => true,
+    isExperimentalSiteActive: () => true,
+    isTurnInProgress: () => false,
+    isComposerGenerating: () => false,
+    hasPendingPermissionCard: () => false,
+    lastMessageByRole: (role) => (role === "assistant" ? assistantText : "Check status @Mmmux"),
+    assistantSignature: (t) => `${String(t || "").length}:${String(t || "")}`,
+    normText: (t) => String(t || "").replace(/\s+/g, " ").trim(),
+    isSendButton: () => false,
+    findSendButton: () => null,
+    sendBg: async (msg) => {
+      sent.push(msg);
+      if (msg.type === "h2w_mcp_activity") {
+        return { ok: true, boot_id: "boot_v20", mcp_call_seq: 9, mcp_mutation_seq: 0 };
+      }
+      return { ok: true };
+    },
+    refreshPageHud: async () => {},
+    ADAPTER: {
+      name: "gemini",
+      getConversationKey: () => "https://gemini.google.com/app/deadzone12345678",
+      getSessionIdentity: () => "deadzone12345678",
+      getInputEl: () => null,
+      observeGenerationStopState: () => "in_progress",
+      inspectLatestTurnStructure: () => ({
+        turnId,
+        hasResponseContainer: true,
+        hasModelResponse: true,
+        hasCompleteFooter: false,
+        hasActionBar: true,
+        hasCopyAction: true,
+        composerGenerating: false,
+        shellIncomplete: false,
+        responseCharCount: assistantText.length,
+        assistantBlockCount: 1,
+      }),
+      // Auto-mounted @Mmmux chip makes inputHasContent() true while stripped text is empty.
+      inputHasContent: () => true,
+      getSelectedComposerApps: () => selectedApps,
+      getComposerTextWithoutAppPills: () => composerTextWithoutPills,
+    },
+    automationEnabled: true,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${wakeSource.slice(startFn, endFn)}\nstartProviderTurnEndWatch();`, ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // 1. Partial-signal turn (hasActionBar=true, hasCompleteFooter=false, stopState=in_progress)
+  //    with a real user draft beside the chip must stay suppressed.
+  turnId = "turn-deadzone-1";
+  assistantText = "XYZ-111";
+  composerTextWithoutPills = "draft";
+  for (let i = 0; i < 4; i += 1) intervalCb();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.filter((m) => m.type === "h2w_turn_ended").length, 0);
+
+  // 2. Clearing user draft while leaving only the @Mmmux pill settles after 3 stable ticks.
+  composerTextWithoutPills = "";
+  intervalCb(); // tick 1
+  intervalCb(); // tick 2
+  assert.equal(sent.filter((m) => m.type === "h2w_turn_ended").length, 0);
+  intervalCb(); // tick 3 -> emits once
+  await new Promise((resolve) => setImmediate(resolve));
+  const emitted = sent.filter((m) => m.type === "h2w_turn_ended");
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].assistantText, "XYZ-111");
+  assert.equal(emitted[0].turnStructure.turnId, "turn-deadzone-1");
+
+  // 3. h2w_snapshot_turn uses composerHasUserDraftText() for inputHasContent.
+  const snapStart = wakeSource.indexOf('if (msg?.type === "h2w_snapshot_turn")');
+  const snapEnd = wakeSource.indexOf('if (msg?.type === "h2w_handoff_prompt")', snapStart);
+  assert.ok(snapStart > 0 && snapEnd > snapStart);
+  const snapSlice = wakeSource.slice(snapStart, snapEnd);
+  assert.match(snapSlice, /inputHasContent:\s*typeof composerHasUserDraftText === "function"\s*\?\s*composerHasUserDraftText\(\)/);
+  assert.match(wakeSource, /function composerHasUserDraftText\(\)/);
+});
+
+test("user keeps manual turn visibility after performWake clears submitBaseline | Given performWake finally block and GeminiAdapter | When submitBaseline is captured during a wake and cleared on exit before 2 more manual turns are appended | Then getLastMessageText reads the latest manual user and assistant messages", () => {
+  const wakeStart = wakeSource.indexOf("async function performWake(data)");
+  const wakeEnd = wakeSource.indexOf("\n  // ---- Delivery confirmation", wakeStart);
+  assert.ok(wakeStart > 0 && wakeEnd > wakeStart);
+  const wakeFn = wakeSource.slice(wakeStart, wakeEnd);
+  const finallyIdx = wakeFn.lastIndexOf("} finally {");
+  assert.ok(finallyIdx > 0);
+  const finallyBlock = wakeFn.slice(finallyIdx);
+  assert.match(
+    finallyBlock,
+    /if\s*\(!boundedBrowserActuation\s*&&\s*typeof ADAPTER\.clearSubmitBaseline === "function"\)\s*\{\s*ADAPTER\.clearSubmitBaseline\(\);\s*\}/,
+  );
+
+  const { root, adapter } = loadGeminiRuntime();
+  const addTurn = (id, userTxt, assistantTxt) => {
+    const turn = makeNode({
+      tag: "div",
+      attrs: { class: "conversation-container", id },
+      children: [
+        makeNode({
+          tag: "user-query",
+          children: [makeNode({ tag: "div", attrs: { class: "query-text" }, text: userTxt })],
+        }),
+        makeNode({
+          tag: "model-response",
+          children: [
+            makeNode({
+              tag: "message-content",
+              children: [makeNode({ tag: "p", text: assistantTxt })],
+            }),
+            makeNode({ tag: "div", attrs: { class: "response-footer complete" } }),
+          ],
+        }),
+      ],
+    });
+    root.appendChild(turn);
+  };
+
+  addTurn("turn-1", "Wake prompt one", "Wake reply one");
+  adapter.captureSubmitBaseline();
+
+  // Without clearing baseline, appending 2 manual turns blinds getLastMessageText.
+  addTurn("turn-2", "Manual prompt two", "Manual reply two");
+  addTurn("turn-3", "Manual prompt three", "Manual reply three");
+  assert.equal(adapter.getLastMessageText("user"), "");
+  assert.equal(adapter.getLastMessageText("assistant"), "");
+
+  // Clearing baseline as performWake's finally block now does restores live visibility.
+  adapter.clearSubmitBaseline();
+  assert.equal(adapter.getLastMessageText("user"), "Manual prompt three");
+  assert.equal(adapter.getLastMessageText("assistant"), "Manual reply three");
+});

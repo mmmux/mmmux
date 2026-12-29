@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.19";
+const H2W_CONTENT_VERSION = "26.1228.20";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -3292,6 +3292,9 @@ function normalizeHerdrMentionAlias(value) {
       setTimeout(() => { if (el) el.style.opacity = oldOpacity ?? ""; }, 600);
       return { ...submission, inserted: true, insertReceipt };
     } finally {
+      if (!boundedBrowserActuation && typeof ADAPTER.clearSubmitBaseline === "function") {
+        ADAPTER.clearSubmitBaseline();
+      }
       if (hadGlobalGuard) globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ = previousGlobalGuard;
       if (typeof activeWakeSiteEpoch !== "undefined") activeWakeSiteEpoch = null;
       wakeInFlight = false;
@@ -3608,6 +3611,16 @@ function normalizeHerdrMentionAlias(value) {
     if (/^herdr_[a-z_]+\b/i.test(t) && t.length < 140) return false;
     const stripped = t.replace(/\{"tool"[^}]*\}/gi, "").trim();
     if (stripped.length < 50) return false;
+    return true;
+  }
+
+  function composerHasUserDraftText() {
+    if (typeof ADAPTER?.inputHasContent !== "function" || !ADAPTER.inputHasContent()) return false;
+    const hasSelectedPills = typeof ADAPTER.getSelectedComposerApps === "function"
+      && ADAPTER.getSelectedComposerApps().length > 0;
+    if (hasSelectedPills && typeof ADAPTER.getComposerTextWithoutAppPills === "function") {
+      return normText(ADAPTER.getComposerTextWithoutAppPills()).length > 0;
+    }
     return true;
   }
 
@@ -7181,6 +7194,7 @@ function normalizeHerdrMentionAlias(value) {
             assistantText: "",
             generating: false,
             turnInProgress: false,
+            inputHasContent: false,
             substantive: false,
             endedAt: Date.now(),
             serverOk: false,
@@ -7274,6 +7288,9 @@ function normalizeHerdrMentionAlias(value) {
             assistantText,
             generating: serverSettled ? false : (serverOpen ? true : domGenerating),
             turnInProgress: serverSettled ? false : (serverOpen ? true : domTurnInProgress),
+            inputHasContent: typeof composerHasUserDraftText === "function"
+              ? composerHasUserDraftText()
+              : (typeof ADAPTER?.inputHasContent === "function" && Boolean(ADAPTER.inputHasContent())),
             substantive: looksLikeSubstantiveReply(assistantText),
             endedAt: Date.now(),
             serverOk: server?.ok === true,
@@ -10917,7 +10934,17 @@ function normalizeHerdrMentionAlias(value) {
           return;
         }
       }
-      if (ADAPTER.inputHasContent()) {
+      const hasUserDraft = () => {
+        if (typeof composerHasUserDraftText === "function") return composerHasUserDraftText();
+        if (typeof ADAPTER?.inputHasContent !== "function" || !ADAPTER.inputHasContent()) return false;
+        const hasSelectedPills = typeof ADAPTER.getSelectedComposerApps === "function"
+          && ADAPTER.getSelectedComposerApps().length > 0;
+        if (hasSelectedPills && typeof ADAPTER.getComposerTextWithoutAppPills === "function") {
+          return normText(ADAPTER.getComposerTextWithoutAppPills()).length > 0;
+        }
+        return true;
+      };
+      if (hasUserDraft()) {
         resetStability();
         return;
       }
@@ -11003,18 +11030,26 @@ function normalizeHerdrMentionAlias(value) {
         ? ADAPTER.observeGenerationStopState()
         : "completed";
       const isNormalCompleted = stopState === "completed";
+      const isQuiescentGeminiTurn = ADAPTER.name === "gemini"
+        && !pendingPermission
+        && turnStructure?.composerGenerating !== true
+        && stopState !== "stopped"
+        && (turnStructure?.hasCompleteFooter === true
+          || turnStructure?.hasActionBar === true
+          || turnStructure?.hasCopyAction === true);
+      const isSettledCompleted = isNormalCompleted || isQuiescentGeminiTurn;
       const isAbortedShell = ADAPTER.name === "gemini"
         && turnStructure?.shellIncomplete === true
         && !pendingPermission
-        && !isNormalCompleted;
+        && !isSettledCompleted;
 
-      if (!isNormalCompleted && !isAbortedShell) {
+      if (!isSettledCompleted && !isAbortedShell) {
         resetStability();
         return;
       }
 
       const candidateKey = turnKey || `${turnStartedAt || 0}:${sig}`;
-      if (isNormalCompleted) {
+      if (isSettledCompleted) {
         abortedStableTicks = 0;
         if (assistantText.length === lastCandidateLen && candidateKey === lastCandidateKey) {
           stableTicks += 1;
