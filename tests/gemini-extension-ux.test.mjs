@@ -817,3 +817,14 @@ test("user auto-clicks persistent Always Allow on Gemini collapsible inline Mmmu
     globalThis.MouseEvent = origMouse;
   }
 });
+
+test("user sees crisp 1px Porcelain card borders without flickering left inset stripes on hover | Given extension/control-center.css | When checking bound, needs-input, blocked, and pinned selectors | Then none use inset 3px 0 0 shadows while retaining clean 1px borders and soft state fills", () => {
+  const ccCss = readFileSync(new URL("../extension/control-center.css", import.meta.url), "utf8");
+  assert.doesNotMatch(ccCss, /box-shadow:\s*inset\s+3px\s+0\s+0/);
+  assert.match(ccCss, /\.workspace\.context-bound\s*\{\s*border-color:\s*var\(--primary\);\s*\}/);
+  assert.match(ccCss, /\.workspace\.needs-input\s*\{\s*border-color:\s*var\(--blocked\);\s*\}/);
+  assert.match(ccCss, /\.pane\.pane-blocked\s*\{\s*background:\s*var\(--blocked-soft\);\s*\}/);
+  assert.match(ccCss, /\.pane\.pane-blocked:hover\s*\{\s*background:\s*var\(--blocked-soft\);\s*\}/);
+  assert.match(ccCss, /\.pane\.pinned\s*\{\s*background:\s*var\(--working-soft\);\s*\}/);
+  assert.match(ccCss, /\.pane\.pinned:hover\s*\{\s*background:\s*var\(--working-soft\);\s*\}/);
+});
