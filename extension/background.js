@@ -14,7 +14,7 @@ import {
   pruneExpired, bindingRevision, buildWakeTemplate, shouldProgressTick, shouldSendProgress,
   isIdleNudgeText, looksLikeSubstantiveReply, buildLlmJudgeUserMessage, interpretLlmJudgeReply,
   assistantNudgeFingerprint, assistantDeclaresPendingWork, shouldAutoContinueWithoutLlm,
-  conversationInfoFromSupportedUrl,
+  classifyTurnActivityAnomaly, conversationInfoFromSupportedUrl,
 } from "./binding-core.js";
 import {
   buildHandoffFallbackPrompt, buildHandoffRequest, buildHandoffSeed, chatGptConversationInfo,
@@ -73,7 +73,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.11";
+const H2W_SCRIPT_VERSION = "26.1228.12";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -425,7 +425,7 @@ function hudLabels() {
     "reason_same_assistant", "reason_cooldown", "reason_llm_done", "reason_llm_ambiguous",
     "reason_llm_continue", "reason_llm_timeout", "reason_llm_http", "reason_llm_network", "reason_llm_permission",
     "reason_wake_failed", "reason_llm_bad_response", "reason_queued_insert_pending",
-    "reason_workspace_working",
+    "reason_workspace_working", "reason_anomaly_retry_exhausted",
   ];
   const out = {};
   for (const suffix of keys) out[suffix] = localizedText(`hud_${suffix}`);
@@ -9851,6 +9851,59 @@ async function maybeIdleNudge(msg) {
   }
 }
 
+const MAX_ANOMALY_RETRIES_PER_GOAL = 2;
+const ANOMALY_RETRY_DELAYS_MS = [4000, 10000];
+const anomalyRetryStateByConv = new Map();
+
+function clearAnomalyRetryTimer(convKey) {
+  const prev = anomalyRetryStateByConv.get(convKey);
+  if (prev?.timerId) {
+    clearTimeout(prev.timerId);
+    prev.timerId = null;
+  }
+}
+
+function resetAnomalyRetryState(convKey) {
+  if (!convKey) return;
+  clearAnomalyRetryTimer(convKey);
+  anomalyRetryStateByConv.delete(convKey);
+}
+
+function anomalyRetryPrompt(retryMode) {
+  return retryMode === "reconcile_first"
+    ? localizedText(
+      "anomaly_reconcile_retry_message",
+      null,
+      "The previous turn ended unexpectedly after local tool changes were recorded. First inspect the current workspace/command state via read-only tools to confirm what already took effect, then continue without repeating applied changes.",
+    )
+    : localizedText(
+      "anomaly_safe_retry_message",
+      null,
+      "The previous turn ended unexpectedly before completing the step. Please retry the last requested step directly and continue the task.",
+    );
+}
+
+async function fetchLocalMcpActivity() {
+  try {
+    const res = await localHerdrFetch(semanticRuntimeUrl("/push/mcp-activity"), {
+      method: "GET",
+      nativeTimeoutMs: 1800,
+    });
+    if (!res?.ok) return { ok: false, error: `HTTP ${res?.status || 0}` };
+    const data = await res.json();
+    return {
+      ok: data?.ok === true,
+      boot_id: typeof data?.boot_id === "string" && data.boot_id ? data.boot_id : null,
+      mcp_call_seq: Number.isFinite(Number(data?.mcp_call_seq)) ? Number(data.mcp_call_seq) : 0,
+      mcp_mutation_seq: Number.isFinite(Number(data?.mcp_mutation_seq)) ? Number(data.mcp_mutation_seq) : 0,
+      last_mcp_call_at_ms: typeof data?.last_mcp_call_at_ms === "number" ? data.last_mcp_call_at_ms : null,
+      last_mcp_mutation_at_ms: typeof data?.last_mcp_mutation_at_ms === "number" ? data.last_mcp_mutation_at_ms : null,
+    };
+  } catch (error) {
+    return { ok: false, error: error?.message || "mcp_activity_unavailable" };
+  }
+}
+
 async function maybeIdleNudgeInner(msg) {
   const convKey = msg.convKey;
   if (!convKey) return rememberIdleNudge("", { nudged: false, reason: "no_conv" });
@@ -9886,12 +9939,18 @@ async function maybeIdleNudgeInner(msg) {
     userText: msg.userText || "",
     assistantText: msg.assistantText || "",
     endedAt: msg.endedAt || Date.now(),
+    ...(msg.turnStructure ? { turnStructure: msg.turnStructure } : {}),
+    ...(msg.wakeTriggered ? { wakeTriggered: true } : {}),
+    ...(typeof msg.turnStartMcpSeq === "number" ? { turnStartMcpSeq: msg.turnStartMcpSeq } : {}),
+    ...(typeof msg.turnStartMutationSeq === "number" ? { turnStartMutationSeq: msg.turnStartMutationSeq } : {}),
+    ...(msg.turnStartBootId ? { turnStartBootId: msg.turnStartBootId } : {}),
   });
   const convSite = browserConversationInfoFromSupportedUrl(convKey)?.site || null;
   const unboundGeminiContinue = !primary
     && Boolean(senderTabId)
     && convSite === "gemini"
-    && assistantDeclaresPendingWork(msg.assistantText || "") === true;
+    && (assistantDeclaresPendingWork(msg.assistantText || "") === true
+      || msg?.turnStructure?.shellIncomplete === true);
   if (!primary && !unboundGeminiContinue) {
     return rememberIdleNudge(convKey, { nudged: false, reason: "unbound" });
   }
@@ -9910,6 +9969,7 @@ async function maybeIdleNudgeInner(msg) {
   const semanticCapabilities = await runtimeSemanticCapabilities();
   const semanticJudgeConfigured = semanticCapabilities.chat_available;
 
+  let liveGenerating = false;
   if (b.tabId) {
     try {
       const snap = await requestOwnedTabSnapshot({
@@ -9921,21 +9981,14 @@ async function maybeIdleNudgeInner(msg) {
         sendMessage: (m) => chrome.tabs.sendMessage(b.tabId, m),
       });
       if (snap?.generating || snap?.turnInProgress) {
+        liveGenerating = true;
         scheduleIdleNudgeRetry(convKey, 5000);
         return rememberIdleNudge(convKey, { nudged: false, reason: "still_generating" });
       }
       if (snap?.assistantText) assistantText = snap.assistantText;
-      if (!semanticJudgeConfigured && !looksLikeSubstantiveReply(assistantText)) {
-        return rememberIdleNudge(convKey, { nudged: false, reason: "not_substantive" });
-      }
     } catch (e) {
       callLog(`semantic judge live snapshot failed ${convKey}:`, e.message);
-      if (!semanticJudgeConfigured && !looksLikeSubstantiveReply(assistantText)) {
-        return rememberIdleNudge(convKey, { nudged: false, reason: "not_substantive" });
-      }
     }
-  } else if (!semanticJudgeConfigured && !looksLikeSubstantiveReply(assistantText)) {
-    return rememberIdleNudge(convKey, { nudged: false, reason: "not_substantive" });
   }
 
   // Only skip when the *assistant* bubble is our injected continue text (should not happen).
@@ -9944,6 +9997,135 @@ async function maybeIdleNudgeInner(msg) {
     return rememberIdleNudge(convKey, { nudged: false, reason: "nudge_loop" });
   }
   const fp = assistantNudgeFingerprint(assistantText);
+
+  let deltaMcpCalls = null;
+  let deltaMutationCalls = null;
+  let bootIdChanged = false;
+  if (typeof fetchLocalMcpActivity === "function" && typeof msg?.turnStartMcpSeq === "number") {
+    const liveActivity = await fetchLocalMcpActivity();
+    if (liveActivity?.ok === true) {
+      bootIdChanged = Boolean(
+        msg.turnStartBootId && liveActivity.boot_id && msg.turnStartBootId !== liveActivity.boot_id,
+      );
+      if (!bootIdChanged) {
+        deltaMcpCalls = Math.max(0, Number(liveActivity.mcp_call_seq) - msg.turnStartMcpSeq);
+        if (typeof msg.turnStartMutationSeq === "number") {
+          deltaMutationCalls = Math.max(0, Number(liveActivity.mcp_mutation_seq) - msg.turnStartMutationSeq);
+        }
+      }
+    }
+  }
+  const anomaly = !liveGenerating && typeof classifyTurnActivityAnomaly === "function"
+    ? classifyTurnActivityAnomaly({
+      site: b.site || convSite || "chatgpt",
+      userText,
+      assistantText,
+      turnStructure: msg.turnStructure || null,
+      deltaMcpCalls,
+      deltaMutationCalls,
+      bootIdChanged,
+      hasPendingPermission: false,
+      wakeTriggered: msg.wakeTriggered === true,
+    })
+    : { anomalous: false, kind: null, retryMode: null };
+
+  if (anomaly?.anomalous === true && typeof anomalyRetryStateByConv !== "undefined") {
+    const hasWorkingWorkspaceForAnomaly = Boolean(primary) && actorBindings.some((row) => (
+      row?.status === "working" || Object.keys(workingPaneMap(row)).length > 0
+    ));
+    if (!hasWorkingWorkspaceForAnomaly) {
+      if (lastJudgedAssistantFp.get(convKey) === fp && anomaly.kind !== "aborted_shell") {
+        return rememberIdleNudge(convKey, { nudged: false, reason: "same_assistant" });
+      }
+      const prevRetry = anomalyRetryStateByConv.get(convKey) || { count: 0, timerId: null };
+      const maxRetries = typeof MAX_ANOMALY_RETRIES_PER_GOAL === "number" ? MAX_ANOMALY_RETRIES_PER_GOAL : 2;
+      if (prevRetry.count >= maxRetries) {
+        if (typeof clearAnomalyRetryTimer === "function") clearAnomalyRetryTimer(convKey);
+        rememberConversationNudgeState(lastJudgedAssistantFp, convKey, fp);
+        if (typeof setActionBadge === "function") setActionBadge("!", "#dc2626", 8000);
+        return rememberIdleNudge(convKey, {
+          nudged: false,
+          reason: "anomaly_retry_exhausted",
+          cause: anomaly.kind,
+          retry_mode: anomaly.retryMode,
+          assistant_fp: fp,
+        });
+      }
+      const attempt = prevRetry.count + 1;
+      const delays = typeof ANOMALY_RETRY_DELAYS_MS !== "undefined" ? ANOMALY_RETRY_DELAYS_MS : [4000, 10000];
+      const delayMs = delays[prevRetry.count] ?? 10000;
+      if (typeof clearAnomalyRetryTimer === "function") clearAnomalyRetryTimer(convKey);
+      const retryMsgText = typeof anomalyRetryPrompt === "function"
+        ? anomalyRetryPrompt(anomaly.retryMode)
+        : "The previous turn ended unexpectedly before completing the step. Please retry the last requested step directly and continue the task.";
+      const retryState = {
+        count: attempt,
+        timerId: null,
+        lastKind: anomaly.kind,
+        updatedAt: Date.now(),
+      };
+      const timerFn = typeof setTimeout === "function" ? setTimeout : null;
+      if (timerFn && typeof routeWake === "function") {
+        retryState.timerId = timerFn(() => {
+          void (async () => {
+            const cur = anomalyRetryStateByConv.get(convKey);
+            if (!cur || cur.timerId !== retryState.timerId) return;
+            cur.timerId = null;
+            if (!automationScopeForConversation(convKey).enabled) return;
+            if (typeof automationRuntimeGate === "function") {
+              const gate = await automationRuntimeGate();
+              if (!gate?.ok) return;
+            }
+            const curQueued = await queuedInsertStateForConversation(convKey, { accountRef: queueAccountRef });
+            if (curQueued.count > 0) return;
+            if (b.tabId) {
+              try {
+                const liveSnap = await requestOwnedTabSnapshot({
+                  tabId: b.tabId,
+                  site: b.site || convSite || "chatgpt",
+                  convKey,
+                  expectedAccountRef: queueAccountRef || null,
+                  expectedSessionRef: b.browser_session_ref || null,
+                  sendMessage: (m) => chrome.tabs.sendMessage(b.tabId, m),
+                });
+                if (liveSnap?.generating || liveSnap?.turnInProgress || liveSnap?.inputHasContent) return;
+              } catch (_) {
+                return;
+              }
+            }
+            rememberConversationNudgeState(lastIdleNudgeAt, convKey, Date.now());
+            const res = await routeWake(b, {
+              status: "anomaly_retry_nudge",
+              output: `bounded activity anomaly retry (${anomaly.kind}, ${anomaly.retryMode})`,
+              working_count: 0,
+              pane: b.pane,
+              agent: b.agent,
+            }, retryMsgText);
+            if (res?.ok) {
+              rememberConversationNudgeState(lastJudgedAssistantFp, convKey, fp);
+            }
+          })();
+        }, delayMs);
+      }
+      anomalyRetryStateByConv.set(convKey, retryState);
+      clearIdleNudgeRetry(convKey);
+      return rememberIdleNudge(convKey, {
+        nudged: true,
+        scheduled: true,
+        reason: "anomaly_retry_scheduled",
+        cause: anomaly.kind,
+        retry_mode: anomaly.retryMode,
+        attempt,
+        delay_ms: delayMs,
+        assistant_fp: fp,
+        send: retryMsgText,
+      });
+    }
+  }
+
+  if (!semanticJudgeConfigured && !looksLikeSubstantiveReply(assistantText)) {
+    return rememberIdleNudge(convKey, { nudged: false, reason: "not_substantive" });
+  }
   const hasWorkingWorkspace = Boolean(primary) && actorBindings.some((row) => (
     row?.status === "working" || Object.keys(workingPaneMap(row)).length > 0
   ));
@@ -9966,6 +10148,7 @@ async function maybeIdleNudgeInner(msg) {
     return rememberIdleNudge(convKey, { nudged: false, reason: "cooldown" });
   }
 
+  if (typeof resetAnomalyRetryState === "function") resetAnomalyRetryState(convKey);
   clearIdleNudgeRetry(convKey);
 
   // Goal-aware supervisor: when a derived goal (or goal section in the Work
@@ -17993,6 +18176,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: error?.message || "browser_result_post_failed" });
       }
     })();
+    return true;
+  }
+  if (msg?.type === "h2w_mcp_activity") {
+    void fetchLocalMcpActivity().then(sendResponse);
     return true;
   }
   if (msg?.type === "h2w_turn_ended") {

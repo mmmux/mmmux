@@ -467,7 +467,94 @@ export function isIdleNudgeText(text) {
   // Short continue lines we just injected from the judge model.
   // No \b after 继续: CJK is not a JS word char, so bare "继续" would miss.
   if (t.length <= 120 && (/^继续/u.test(t) || /^continue\b/i.test(t))) return true;
+  // Extension-authored bounded anomaly retry prompts (EN/ZH/JA).
+  if (t.length <= 400 && /^(?:上一轮执行意外中断|上一轮在本地工具写入后意外中断|The previous turn ended unexpectedly|直前のターンが途中で中断|直前のターンはローカルツールの変更後に中断)/u.test(t)) {
+    return true;
+  }
   return false;
+}
+
+function promptImpliesActionableWork(userText, wakeTriggered = false) {
+  if (wakeTriggered === true) return true;
+  const raw = String(userText || "").trim();
+  if (!raw) return false;
+  if (/@(?:mmmux|herdr)\b/i.test(raw) || /\bmmmux_[a-z_]+\b/i.test(raw)) return true;
+  if (/\b(?:git|cargo|npm|node|pytest|ssh|rsync|curl|docker)\b/i.test(raw)) return true;
+  if (isIdleNudgeText(raw)) return true;
+  const stripped = stripLeadingConnectorMention(raw);
+  return /(?:执行|运行|检查|修复|继续|提交|合并|部署|创建|修改|写入|读取|测试|编译|\b(?:run|execute|check|fix|continue|commit|merge|deploy|create|edit|write|read|test|build)\b)/iu.test(stripped);
+}
+
+/**
+ * Pure structural and activity-based anomaly classifier.
+ * Deliberately never matches provider error wording; relies exclusively on DOM
+ * lifecycle completeness, local mmmuxd MCP activity deltas, and output collapse.
+ */
+export function classifyTurnActivityAnomaly(evidence = {}) {
+  if (evidence?.hasPendingPermission === true) {
+    return { anomalous: false, kind: null, retryMode: null, reason: "pending_permission" };
+  }
+  const assistantText = String(evidence?.assistantText || "").trim();
+  if (assistantDeclaresPendingWork(assistantText)) {
+    return { anomalous: false, kind: null, retryMode: null, reason: "declared_pending_work" };
+  }
+  const turnStructure = evidence?.turnStructure && typeof evidence.turnStructure === "object"
+    ? evidence.turnStructure
+    : null;
+  const bootIdChanged = evidence?.bootIdChanged === true;
+  const deltaMcpCalls = typeof evidence?.deltaMcpCalls === "number" && Number.isFinite(evidence.deltaMcpCalls)
+    ? evidence.deltaMcpCalls
+    : null;
+  const deltaMutationCalls = typeof evidence?.deltaMutationCalls === "number" && Number.isFinite(evidence.deltaMutationCalls)
+    ? evidence.deltaMutationCalls
+    : null;
+  const hasCodeBlock = turnStructure?.hasCodeBlock === true || /```/.test(assistantText);
+  const hasStructuredList = turnStructure?.hasStructuredList === true
+    || /(?:^|\n)\s*(?:[-*•]|\d+\.)\s+/m.test(assistantText);
+
+  if (
+    turnStructure?.shellIncomplete === true
+    && assistantText.length > 0
+    && !hasCodeBlock
+    && !hasStructuredList
+  ) {
+    const retryMode = !bootIdChanged && deltaMutationCalls !== null && deltaMutationCalls > 0
+      ? "reconcile_first"
+      : "safe_retry";
+    return {
+      anomalous: true,
+      kind: "aborted_shell",
+      retryMode,
+      reason: "shell_incomplete_without_action_bar",
+    };
+  }
+
+  const actionable = typeof evidence?.userRequestedToolWork === "boolean"
+    ? evidence.userRequestedToolWork
+    : promptImpliesActionableWork(evidence?.userText, evidence?.wakeTriggered === true);
+  const lines = assistantText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const hasConcreteArtifact = /(?:\/[\w.-]+\/|\b[a-z0-9_-]+\.(?:rs|js|mjs|ts|tsx|json|md|py|sh|toml|css|html)\b|\bmmmux_[a-z_]+\b)/i.test(assistantText);
+  if (
+    !bootIdChanged
+    && deltaMcpCalls === 0
+    && actionable
+    && turnStructure?.hasToolCard !== true
+    && !hasCodeBlock
+    && !hasStructuredList
+    && !hasConcreteArtifact
+    && assistantText.length > 0
+    && assistantText.length <= 220
+    && lines.length <= 2
+  ) {
+    return {
+      anomalous: true,
+      kind: "zero_activity_collapse",
+      retryMode: "safe_retry",
+      reason: "zero_mcp_activity_collapsed_reply",
+    };
+  }
+
+  return { anomalous: false, kind: null, retryMode: null, reason: "normal" };
 }
 
 /** True when composer text looks like an extension-injected herdr wake template. */
