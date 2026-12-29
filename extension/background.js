@@ -76,7 +76,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.19";
+const H2W_SCRIPT_VERSION = "26.1228.20";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -4168,7 +4168,7 @@ async function requestOwnedTabSnapshot({
       snap = await chrome.tabs.sendMessage(numericTabId, payload);
     }
   } catch (error) {
-    return { ok: false, blocked: false, error: error?.message || "snapshot_failed", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+    return { ok: false, blocked: false, error: error?.message || "snapshot_failed", generating: false, turnInProgress: false, inputHasContent: false, assistantText: "", userText: "", transcript: "" };
   }
   const scopeAfter = typeof browserTabScopes !== "undefined"
     ? (browserTabScopes.get(numericTabId) || null)
@@ -4178,20 +4178,20 @@ async function requestOwnedTabSnapshot({
     : null;
   const liveAccountAfter = String(scopeAfter?.accountRef || "").trim() || null;
   if (expectedAcct && (!liveAccountAfter || liveAccountAfter !== expectedAcct || regAfter?.identityStatus === "missing")) {
-    return { ok: false, blocked: true, error: "continuity_account_mismatch", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+    return { ok: false, blocked: true, error: "continuity_account_mismatch", generating: false, turnInProgress: false, inputHasContent: false, assistantText: "", userText: "", transcript: "" };
   }
   if (liveAccountBefore && liveAccountAfter !== liveAccountBefore) {
-    return { ok: false, blocked: true, error: "continuity_account_mismatch", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+    return { ok: false, blocked: true, error: "continuity_account_mismatch", generating: false, turnInProgress: false, inputHasContent: false, assistantText: "", userText: "", transcript: "" };
   }
   if (baselineGeneration !== null
       && Number.isInteger(scopeAfter?.observationGeneration)
       && scopeAfter.observationGeneration !== baselineGeneration) {
-    return { ok: false, blocked: true, error: "continuity_generation_changed", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+    return { ok: false, blocked: true, error: "continuity_generation_changed", generating: false, turnInProgress: false, inputHasContent: false, assistantText: "", userText: "", transcript: "" };
   }
   if (expectedSess && typeof browserSessionTargets !== "undefined") {
     const mappedAfter = browserSessionTargets.get(expectedSess) || null;
     if (!mappedAfter || mappedAfter.tabId !== numericTabId) {
-      return { ok: false, blocked: true, error: "continuity_session_mismatch", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+      return { ok: false, blocked: true, error: "continuity_session_mismatch", generating: false, turnInProgress: false, inputHasContent: false, assistantText: "", userText: "", transcript: "" };
     }
   }
   if (!snap || snap.blocked === true || snap.ok === false) {
@@ -4201,6 +4201,7 @@ async function requestOwnedTabSnapshot({
       error: snap?.error || "snapshot_blocked",
       generating: false,
       turnInProgress: false,
+      inputHasContent: false,
       assistantText: "",
       userText: "",
       transcript: "",
