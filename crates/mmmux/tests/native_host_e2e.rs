@@ -449,3 +449,154 @@ async fn extension_host_native_messaging_round_trip_and_sse_stream() {
     ipc_handle.shutdown().await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn extension_host_stream_wire_message_matches_local_auth_handshake() {
+    let dir = temp_dir("mm_nh_stream_wire");
+    let config_dir = dir.join("cfg");
+    fs::create_dir_all(&config_dir).unwrap();
+    let sock_path = dir.join("mmmuxd.sock");
+
+    let fake_hc = dir.join("hc");
+    let state_flag = dir.join("hc_state");
+    fs::write(&state_flag, "idle").unwrap();
+    fs::write(
+        &fake_hc,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"ls\" ]; then\n  ST=$(cat \"{}\" 2>/dev/null || echo idle)\n  echo '{{\"machines\":[],\"terminals\":[{{\"address\":\"t2m2\",\"agent\":\"codex\",\"status\":\"'\"$ST\"'\",\"where\":\"running\",\"cwd\":\"/tmp/ws_wire\"}}]}}'\n  exit 0\nfi\nif [ \"$1\" = \"read\" ]; then\n  echo 'wire tail output'\n  exit 0\nfi\nexit 0\n",
+            state_flag.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&fake_hc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let daemon_rt = Arc::new(HostV2Runtime::new(
+        CrossDevicePoolSlot::default(),
+        Some("dev_wire".to_owned()),
+    ));
+    let ipc_handle = IpcServer::bind_unix(&sock_path, Arc::clone(&daemon_rt.ipc_state))
+        .await
+        .unwrap()
+        .spawn();
+
+    let origin = "chrome-extension://knpdclpdbbikgedpcclpmegmhgkifpgo/".to_owned();
+    let ctx = Arc::new(NativeHostContext {
+        config_dir,
+        socket_path: sock_path,
+        caller_origin: Some(origin.clone()),
+        allowed_origins: vec![origin],
+        hc_binary: Some(fake_hc.display().to_string()),
+    });
+    let streams = Arc::new(Mutex::new(HashMap::new()));
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+
+    // Exact wire shape emitted by extension/local-auth.js openLocalHerdrStream (no stream_id).
+    dispatch_native_message(
+        &ctx,
+        &streams,
+        &out_tx,
+        json!({
+            "type": "stream",
+            "base_url": "http://127.0.0.1:8772",
+            "path": "/push/events?browser_endpoint_ref=be_test",
+            "timeout_ms": 10000
+        }),
+    )
+    .await;
+
+    let open_msg = out_rx.recv().await.unwrap();
+    assert_eq!(open_msg["type"], "stream_open");
+    assert_eq!(open_msg["status"], 200);
+    assert_eq!(open_msg["transport"], "native");
+    assert_eq!(open_msg["stream_id"], "stream_1");
+
+    let hello_msg = out_rx.recv().await.unwrap();
+    assert_eq!(hello_msg["type"], "stream_chunk");
+    assert_eq!(hello_msg["stream_id"], "stream_1");
+    let hello_bytes = BASE64_STANDARD
+        .decode(hello_msg["chunk_b64"].as_str().unwrap())
+        .unwrap();
+    let hello_text = String::from_utf8(hello_bytes).unwrap();
+    assert!(hello_text.contains("event: hello"));
+
+    let mut prev_panes = HashMap::new();
+    let mut prev_ws = std::collections::HashSet::new();
+    let mut seq = 0u64;
+
+    // Seed baseline from idle state, then transition idle -> working -> done.
+    assert!(
+        poll_and_emit_sse_transitions(
+            &ctx,
+            "stream_1",
+            &out_tx,
+            &mut prev_panes,
+            &mut prev_ws,
+            &mut seq
+        )
+        .await
+    );
+    while out_rx.try_recv().is_ok() {}
+
+    fs::write(&state_flag, "working").unwrap();
+    assert!(
+        poll_and_emit_sse_transitions(
+            &ctx,
+            "stream_1",
+            &out_tx,
+            &mut prev_panes,
+            &mut prev_ws,
+            &mut seq
+        )
+        .await
+    );
+    let mut working_sse = String::new();
+    while let Ok(frame) = out_rx.try_recv() {
+        if frame["type"] == "stream_chunk" {
+            let decoded = BASE64_STANDARD
+                .decode(frame["chunk_b64"].as_str().unwrap())
+                .unwrap();
+            working_sse.push_str(&String::from_utf8(decoded).unwrap());
+        }
+    }
+    assert!(working_sse.contains("event: agent_working"));
+
+    fs::write(&state_flag, "done").unwrap();
+    assert!(
+        poll_and_emit_sse_transitions(
+            &ctx,
+            "stream_1",
+            &out_tx,
+            &mut prev_panes,
+            &mut prev_ws,
+            &mut seq
+        )
+        .await
+    );
+    let mut settled_sse = String::new();
+    while let Ok(frame) = out_rx.try_recv() {
+        if frame["type"] == "stream_chunk" {
+            let decoded = BASE64_STANDARD
+                .decode(frame["chunk_b64"].as_str().unwrap())
+                .unwrap();
+            settled_sse.push_str(&String::from_utf8(decoded).unwrap());
+        }
+    }
+    assert!(settled_sse.contains("event: agent_output"));
+    assert!(settled_sse.contains("wire tail output"));
+    assert!(settled_sse.contains("event: agent_settled"));
+    assert_eq!(seq, 1);
+
+    dispatch_native_message(
+        &ctx,
+        &streams,
+        &out_tx,
+        json!({ "type": "stream_close", "stream_id": "stream_1" }),
+    )
+    .await;
+    let end_msg = out_rx.recv().await.unwrap();
+    assert_eq!(end_msg["type"], "stream_end");
+
+    ipc_handle.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+}

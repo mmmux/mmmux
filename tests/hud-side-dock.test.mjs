@@ -410,3 +410,67 @@ test("user sees no composer padding mutation across repeated HUD paints | Given 
   assert.match(ui.bar.className, /working/);
   assert.equal(ui.handle.getAttribute("aria-label"), "mmmux ● Working");
 });
+
+test("user toggles Auto with a Porcelain pill switch in the floating HUD | Given a mounted side floating HUD | When paintPageHud switches between enabled and disabled states | Then the quick control exposes role=switch with synchronized aria-checked and aria-pressed attributes", () => {
+  const { paintPageHud, ensurePageHud } = createHudHarness();
+  const ui = ensurePageHud();
+  assert.match(ui.host.shadowRoot.innerHTML, /<button[^>]*class="quick"[^>]*role="switch"[^>]*aria-checked="false"/);
+  assert.match(ui.host.shadowRoot.innerHTML, /\.quick::before\s*\{/);
+  assert.match(ui.host.shadowRoot.innerHTML, /\.quick::after\s*\{/);
+
+  paintPageHud({
+    hud: {
+      ok: true,
+      labels: SAMPLE_LABELS,
+      state: "idle",
+      enabled: true,
+      effective_enabled: true,
+      project_id: "g-p-0123456789abcdef0123456789abcdef",
+      bound: true,
+      bound_workspace_count: 1,
+      runtime_available: true,
+    },
+  });
+  assert.equal(ui.quick.getAttribute("aria-checked"), "true");
+  assert.equal(ui.quick.getAttribute("aria-pressed"), "true");
+
+  paintPageHud({
+    hud: {
+      ok: true,
+      labels: SAMPLE_LABELS,
+      state: "idle",
+      enabled: false,
+      effective_enabled: false,
+      project_id: "g-p-0123456789abcdef0123456789abcdef",
+      bound: true,
+      bound_workspace_count: 1,
+      runtime_available: true,
+    },
+  });
+  assert.equal(ui.quick.getAttribute("aria-checked"), "false");
+  assert.equal(ui.quick.getAttribute("aria-pressed"), "false");
+});
+
+test("user sees consistent Porcelain switch semantics in Control Center and Options | Given extension Control Center and Options sources | When inspecting binary toggle controls | Then Wake Router, Page Auto, Workspace binding, and Options automationMode use pill switch styling and switch semantics", () => {
+  const ccHtml = readFileSync(new URL("../extension/control-center.html", import.meta.url), "utf8");
+  const ccCss = readFileSync(new URL("../extension/control-center.css", import.meta.url), "utf8");
+  const ccJs = readFileSync(new URL("../extension/control-center.js", import.meta.url), "utf8");
+  const optHtml = readFileSync(new URL("../extension/options.html", import.meta.url), "utf8");
+
+  assert.match(ccHtml, /id="wakeTabBindSwitch"[^>]*role="switch"[^>]*aria-checked="false"/);
+  assert.match(ccHtml, /id="pageAutoSwitch"[^>]*role="switch"[^>]*aria-checked="false"/);
+  assert.doesNotMatch(ccHtml, /id="bindCurrentTabWakeButton"|id="unbindWakeButton"/);
+  assert.match(ccCss, /\.mm-switch-track\s*\{/);
+  assert.match(ccCss, /\.mm-switch-thumb\s*\{/);
+  assert.match(ccCss, /\.workspace-binding-toggle\s*\{[^}]*min-width:\s*44px/);
+  assert.match(ccJs, /bindingToggle\.setAttribute\("role", "switch"\)/);
+  assert.match(ccJs, /bindingToggle\.setAttribute\("aria-checked", String\(contextBound\)\)/);
+  assert.match(ccJs, /bindingToggle\.setAttribute\("aria-pressed", String\(contextBound\)\)/);
+  assert.match(ccJs, /wakeTabBindSwitch\?\.addEventListener\("click"/);
+  assert.match(ccJs, /pageAutoSwitch\?\.addEventListener\("click"/);
+
+  assert.match(optHtml, /<input type="checkbox" id="automationMode">/);
+  assert.match(optHtml, /<input type="checkbox" id="hubSseEnabled">/);
+  assert.match(optHtml, /\.switch-row input\[type="checkbox"\]\s*\{[^}]*appearance:\s*none/);
+  assert.match(optHtml, /\.switch-row input\[type="checkbox"\]:checked::after\s*\{/);
+});

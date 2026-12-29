@@ -45,6 +45,7 @@ let fleetContext = { loading: true, response: null, error: null, updatedAt: 0 };
 let devicePanelCollapsed = false;
 let bindingMutationWorkspaceId = null;
 let actionInFlight = false;
+let pageAutoMutationInFlight = false;
 let projectInstructionsSyncInFlight = false;
 let projectInstructionsSyncStatus = null;
 let hotUnlockState = createInitialHotUnlockState();
@@ -65,6 +66,9 @@ const pageContextCard = $("pageContextCard");
 const pageContextTitle = $("pageContextTitle");
 const pageContextMeta = $("pageContextMeta");
 const pageContextHelp = $("pageContextHelp");
+const pageAutoSwitchWrap = $("pageAutoSwitchWrap");
+const pageAutoSwitch = $("pageAutoSwitch");
+const wakeTabBindSwitch = $("wakeTabBindSwitch");
 const syncProjectInstructionsButton = $("syncProjectInstructionsButton");
 const targetCard = $("targetCard");
 const targetTitle = $("targetTitle");
@@ -504,6 +508,16 @@ function renderPageContext(state) {
   pageContextMeta.title = identity.join(" · ");
   pageContextHelp.hidden = !pageContext.error;
   pageContextHelp.textContent = pageContext.error || "";
+  const pageAutoAvailable = Boolean(
+    info?.project_id
+      || pageContext.response?.config?.conversationAutomationAvailable === true
+  );
+  if (pageAutoSwitchWrap) pageAutoSwitchWrap.hidden = !pageAutoAvailable;
+  if (pageAutoSwitch) {
+    const pageAutoEnabled = pageContext.response?.config?.enabled === true;
+    pageAutoSwitch.setAttribute("aria-checked", String(pageAutoEnabled));
+    pageAutoSwitch.disabled = pageAutoMutationInFlight;
+  }
   const projectContext = projectInstructionContext(state);
   syncProjectInstructionsButton.hidden = !projectContext;
   syncProjectInstructionsButton.disabled = projectInstructionsSyncInFlight || !projectContext;
@@ -704,13 +718,21 @@ function renderWorkspaceTree(state) {
         contextAutoBound ? "context-auto-bound" : "",
       ].filter(Boolean).join(" ");
       bindingToggle.dataset.workspaceBindingAction = workspaceId;
+      bindingToggle.setAttribute("role", "switch");
+      bindingToggle.setAttribute("aria-checked", String(contextBound));
       bindingToggle.setAttribute("aria-pressed", String(contextBound));
       bindingToggle.disabled = bindingBusy;
-      bindingToggle.textContent = bindingMutationWorkspaceId === workspaceId
+      const bindingLabel = document.createElement("span");
+      bindingLabel.className = "sr-only";
+      bindingLabel.textContent = bindingMutationWorkspaceId === workspaceId
         ? t("cc_workspace_binding_updating")
         : contextBound
           ? (contextAutoBound ? t("cc_workspace_bound_auto") : t("cc_workspace_bound"))
           : t("cc_workspace_bind");
+      const bindingThumb = document.createElement("span");
+      bindingThumb.className = "mm-switch-thumb";
+      bindingThumb.setAttribute("aria-hidden", "true");
+      bindingToggle.append(bindingLabel, bindingThumb);
       bindingToggle.title = bindingBusy
         ? t("cc_workspace_binding_busy_reason")
         : contextAutoBound
@@ -1427,9 +1449,13 @@ async function refreshHubWakePanel() {
       badgeEl.textContent = "";
       badgeEl.className = "status-pill wake-status-pill";
     }
+    if (wakeTabBindSwitch) wakeTabBindSwitch.setAttribute("aria-checked", "false");
     return;
   }
   const st = resp.status;
+  if (wakeTabBindSwitch) {
+    wakeTabBindSwitch.setAttribute("aria-checked", String((st.boundRunsCount || 0) > 0));
+  }
   if (badgeEl) {
     badgeEl.textContent = `${st.state || "idle"} · ${st.boundRunsCount || 0}`;
     const pillTone = st.lastError || st.state === "auth_error" || st.state === "paused_kill_switch"
@@ -1497,9 +1523,36 @@ try {
   });
 } catch (_) {}
 
-document.getElementById("bindCurrentTabWakeButton")?.addEventListener("click", async () => {
+pageAutoSwitch?.addEventListener("click", async () => {
+  const info = pageContextInfo();
+  if (!info?.site || pageAutoMutationInFlight) return;
+  const currentEnabled = pageContext.response?.config?.enabled === true;
+  pageAutoMutationInFlight = true;
+  pageAutoSwitch.disabled = true;
+  try {
+    await bg({
+      type: "h2w_set_project_automation",
+      project_id: info.project_id || null,
+      site: info.site,
+      convKey: info.convKey || null,
+      enabled: !currentEnabled,
+      enable_project_gate: Boolean(info.project_id && !currentEnabled),
+    });
+  } finally {
+    pageAutoMutationInFlight = false;
+    await refreshPageContext();
+  }
+});
+
+wakeTabBindSwitch?.addEventListener("click", async () => {
   const statusEl = document.getElementById("hubWakeStatusText");
   const modeEl = document.getElementById("hubWakeModeSelect");
+  const isBound = wakeTabBindSwitch.getAttribute("aria-checked") === "true";
+  if (isBound) {
+    await bg({ type: "mmmux_hub_wake_unbind_tab", runId: "*" });
+    await refreshHubWakePanel();
+    return;
+  }
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id || !tab.url) {
@@ -1521,11 +1574,6 @@ document.getElementById("bindCurrentTabWakeButton")?.addEventListener("click", a
   } catch (err) {
     if (statusEl) statusEl.textContent = `Bind error: ${err?.message || String(err)}`;
   }
-});
-
-document.getElementById("unbindWakeButton")?.addEventListener("click", async () => {
-  await bg({ type: "mmmux_hub_wake_unbind_tab", runId: "*" });
-  await refreshHubWakePanel();
 });
 
 refreshButton.addEventListener("click", () => {

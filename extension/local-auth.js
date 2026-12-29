@@ -519,6 +519,9 @@ export function openLocalHerdrStream({ baseUrl, path = "/push/events", timeoutMs
 
   const fail = (error) => {
     const err = error instanceof Error ? error : new Error(String(error || "native-stream-failed"));
+    const p = port;
+    port = null;
+    try { p?.disconnect(); } catch (_) {}
     if (!openedSettled) {
       openedSettled = true;
       rejectOpened(err);
@@ -598,7 +601,9 @@ export function openLocalHerdrStream({ baseUrl, path = "/push/events", timeoutMs
     close() {
       if (finished) return;
       finished = true;
-      try { port?.disconnect(); } catch (_) {}
+      const p = port;
+      port = null;
+      try { p?.disconnect(); } catch (_) {}
       if (!openedSettled) {
         openedSettled = true;
         rejectOpened(new Error("native-stream-closed"));

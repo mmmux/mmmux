@@ -453,8 +453,12 @@ export function shouldSendProgress(prev, now, output, cfg) {
  * Use this on assistantText (should never match) or to recognize our own user bubble —
  * never as a reason to skip judging the *next* assistant reply after we nudged.
  */
+function stripLeadingConnectorMention(text) {
+  return String(text || "").trim().replace(/^(?:@(?:mmmux|herdr)\s+)+/iu, "").trim();
+}
+
 export function isIdleNudgeText(text) {
-  const t = String(text || "").trim();
+  const t = stripLeadingConnectorMention(text);
   if (!t) return false;
   // Legacy heuristic templates (short injected lines).
   if (t.length <= 400 && /tools\/call\s*=\s*0|MCP 本轮|talk-without-tools|禁止口头\s*PASS|停在半途|剩余项.*PASS\/FAIL/i.test(t)) {
@@ -562,7 +566,11 @@ export function assistantDeclaresPendingWork(text) {
     || /(?:^|[。！？\n])\s*(?:仍需|还需要|尚需|尚未完成|仍未完成|待(?:验证|确认|检查|处理|完成))(?:[：:，,。.!！\s]|$)/u.test(tail)
     || /(?:^|\n)\s*(?:next|remaining work)\s*[:\-]?\s*(?:i will|i'll|continue|need to)/im.test(tail)
     || /\bI\s+(?:will|need to)\s+continue\b/i.test(tail)
-    || /\b(?:still need to|not yet complete|pending (?:verification|validation|work|check))\b/i.test(tail);
+    || /\b(?:still need to|not yet complete|pending (?:verification|validation|work|check))\b/i.test(tail)
+    || /(?:请|再|请再)\s*回(?:复|一句)(?:一句)?[：:\s]*[“"'「『`*]*(?:继续|continue)/iu.test(tail)
+    || /(?:please\s+)?(?:reply|respond)(?:\s+with)?[：:\s]+["'“`]*(?:continue|继续)/i.test(tail)
+    || /(?:单轮|本轮|工具调用)(?:配额|步数|预算|次数)[^\n。！？]{0,24}(?:用尽|耗尽|已满|上限)/u.test(tail)
+    || /下一轮\s*(?:我(?:将|会|即刻|立即)|第\s*1\s*(?:步|次)|首步)/u.test(tail);
 }
 
 
@@ -574,10 +582,10 @@ export function assistantDeclaresPendingWork(text) {
  */
 export function shouldAutoContinueWithoutLlm(userText, assistantText, configuredContinueText = "") {
   const pending = assistantDeclaresPendingWork(assistantText);
-  const normalizedUser = String(userText || "").replace(/\s+/g, " ").trim();
-  const normalizedConfigured = String(configuredContinueText || "").replace(/\s+/g, " ").trim();
+  const normalizedUser = stripLeadingConnectorMention(userText).replace(/\s+/g, " ").trim();
+  const normalizedConfigured = stripLeadingConnectorMention(configuredContinueText).replace(/\s+/g, " ").trim();
   const isConfiguredContinue = Boolean(normalizedConfigured && normalizedUser === normalizedConfigured);
-  if ((isConfiguredContinue || isIdleNudgeText(userText)) && !pending) return false;
+  if ((isConfiguredContinue || isIdleNudgeText(normalizedUser)) && !pending) return false;
   return true;
 }
 

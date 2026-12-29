@@ -70,9 +70,11 @@
           <option value="auto_send_when_idle" data-i18n="wake_mode_auto_send_when_idle">Auto-send when idle</option>
           <option value="notify_only" data-i18n="wake_mode_notify_only">Notify only</option>
         </select>
-        <div class="wake-actions">
-          <button id="bindCurrentTabWakeButton" type="button" class="primary" data-i18n="cc_wake_bind_tab">Bind current tab</button>
-          <button id="unbindWakeButton" type="button" class="ghost" data-i18n="cc_wake_unbind">Unbind</button>
+        <div class="wake-switch-row">
+          <span class="wake-switch-label" data-i18n="cc_wake_tab_switch_label">Route wake events to this tab</span>
+          <button id="wakeTabBindSwitch" type="button" role="switch" aria-checked="false" class="mm-switch" data-i18n-aria="cc_wake_tab_switch_label">
+            <span class="mm-switch-track" aria-hidden="true"><span class="mm-switch-thumb"></span></span>
+          </button>
         </div>
       </div>
     </section>
@@ -99,6 +101,12 @@
       <span id="pageContextMeta"></span>
       <span id="pageContextHelp" class="context-error" hidden></span>
       <span class="page-context-spacer"></span>
+      <span id="pageAutoSwitchWrap" class="page-auto-switch-wrap" hidden>
+        <span class="page-auto-label" data-i18n="cc_page_auto_label">Auto</span>
+        <button id="pageAutoSwitch" type="button" role="switch" aria-checked="false" class="mm-switch" data-i18n-aria="cc_page_auto_aria">
+          <span class="mm-switch-track" aria-hidden="true"><span class="mm-switch-thumb"></span></span>
+        </button>
+      </span>
       <button id="syncProjectInstructionsButton" type="button" class="ghost compact-action" hidden></button>
     </section>
 

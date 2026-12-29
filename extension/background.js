@@ -73,7 +73,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.8";
+const H2W_SCRIPT_VERSION = "26.1228.9";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -425,6 +425,7 @@ function hudLabels() {
     "reason_same_assistant", "reason_cooldown", "reason_llm_done", "reason_llm_ambiguous",
     "reason_llm_continue", "reason_llm_timeout", "reason_llm_http", "reason_llm_network", "reason_llm_permission",
     "reason_wake_failed", "reason_llm_bad_response", "reason_queued_insert_pending",
+    "reason_workspace_working",
   ];
   const out = {};
   for (const suffix of keys) out[suffix] = localizedText(`hud_${suffix}`);
@@ -725,6 +726,13 @@ async function authorizeConversationAutomation(msg, sender) {
   if (!expectedSite || site !== expectedSite) {
     return { ok: false, error: "conversation-automation-site-mismatch" };
   }
+  const isTrustedControlCenter = typeof chrome !== "undefined"
+    && typeof chrome?.runtime?.getURL === "function"
+    && !sender?.tab
+    && sender?.url === chrome.runtime.getURL("control-center.html");
+  if (isTrustedControlCenter) {
+    return { ok: true, convKey, site };
+  }
   try {
     const senderUrl = String(sender?.tab?.url || sender?.url || "");
     if (expectedSite === "chatgpt") {
@@ -847,6 +855,9 @@ async function notifyAutomationChanged(options = null) {
     await Promise.allSettled(tabs.map((tab) => (
       chrome.tabs.sendMessage(tab.id, payload)
     )));
+    if (typeof broadcastControlMessage === "function") {
+      broadcastControlMessage({ type: "mmmux_control_binding_changed" });
+    }
   } catch (_) {}
 }
 let resolveConfigReady;
@@ -9876,8 +9887,20 @@ async function maybeIdleNudgeInner(msg) {
     assistantText: msg.assistantText || "",
     endedAt: msg.endedAt || Date.now(),
   });
-  if (!primary) return rememberIdleNudge(convKey, { nudged: false, reason: "unbound" });
-  const b = primary;
+  const convSite = browserConversationInfoFromSupportedUrl(convKey)?.site || null;
+  const unboundGeminiContinue = !primary
+    && Boolean(senderTabId)
+    && convSite === "gemini"
+    && assistantDeclaresPendingWork(msg.assistantText || "") === true;
+  if (!primary && !unboundGeminiContinue) {
+    return rememberIdleNudge(convKey, { nudged: false, reason: "unbound" });
+  }
+  const b = primary || {
+    tabId: senderTabId,
+    convKey,
+    site: "gemini",
+    browser_account_ref: senderActor.accountRef || null,
+  };
 
   const userText = msg.userText || "";
   let assistantText = msg.assistantText || "";
@@ -9921,6 +9944,17 @@ async function maybeIdleNudgeInner(msg) {
     return rememberIdleNudge(convKey, { nudged: false, reason: "nudge_loop" });
   }
   const fp = assistantNudgeFingerprint(assistantText);
+  const hasWorkingWorkspace = Boolean(primary) && actorBindings.some((row) => (
+    row?.status === "working" || Object.keys(workingPaneMap(row)).length > 0
+  ));
+  if (hasWorkingWorkspace && !assistantDeclaresPendingWork(assistantText)) {
+    rememberConversationNudgeState(lastJudgedAssistantFp, convKey, fp);
+    return rememberIdleNudge(convKey, {
+      nudged: false,
+      reason: "workspace_working",
+      assistant_fp: fp,
+    });
+  }
   if (lastJudgedAssistantFp.get(convKey) === fp) {
     return rememberIdleNudge(convKey, { nudged: false, reason: "same_assistant" });
   }
@@ -10286,8 +10320,10 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
   const rawText = String(template || "").trim();
 
   if (isLlmNudge) {
-    const reqApps = bindingRequiredApps(b);
-    const optApps = (!reqApps.length && b?.site === "gemini") ? ["mmmux"] : [];
+    const bindingApps = bindingRequiredApps(b);
+    const isGemini = b?.site === "gemini";
+    const reqApps = isGemini ? [] : bindingApps;
+    const optApps = isGemini ? (bindingApps.length ? bindingApps : ["mmmux"]) : [];
     const payload = {
       type: "h2w_wake",
       data: {
@@ -10364,8 +10400,10 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
   if (idle_hint && !String(effectiveTemplate || "").includes("{idle_hint}") && !rendered.includes(idle_hint)) {
     rendered = `${rendered}\n\n${idle_hint}`.trim();
   }
-  const reqApps = bindingRequiredApps(b);
-  const optApps = (!reqApps.length && b?.site === "gemini") ? ["mmmux"] : [];
+  const bindingApps = bindingRequiredApps(b);
+  const isGemini = b?.site === "gemini";
+  const reqApps = isGemini ? [] : bindingApps;
+  const optApps = isGemini ? (bindingApps.length ? bindingApps : ["mmmux"]) : [];
   const payload = {
     type: "h2w_wake",
     data: {
@@ -10586,7 +10624,9 @@ async function deliverWakeToTab(b, payload, options = null) {
       return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
     }
     const url = new URL(deliveryConvKey);
-    const glob = `${url.origin}${url.pathname}*`;
+    const glob = url.origin === "https://gemini.google.com" && url.pathname.startsWith("/app/")
+      ? [`${url.origin}${url.pathname}*`, `${url.origin}/u/*${url.pathname}*`]
+      : `${url.origin}${url.pathname}*`;
     const tabs = await chrome.tabs.query({ url: glob });
     if (!isTokenCurrent()) {
       return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
@@ -10705,8 +10745,10 @@ async function manualDirectContinue(tabId, convKey, expToken = null) {
     : convBindings;
   const binding = actorBindings[0] || null;
   const target = binding || { tabId, convKey, site: expToken?.site || "chatgpt" };
-  const reqApps = bindingRequiredApps(binding);
-  const optApps = (!reqApps.length && target?.site === "gemini") ? ["mmmux"] : [];
+  const bindingApps = bindingRequiredApps(binding);
+  const isGemini = target?.site === "gemini";
+  const reqApps = isGemini ? [] : bindingApps;
+  const optApps = isGemini ? (bindingApps.length ? bindingApps : ["mmmux"]) : [];
   return deliverWakeToTab({ ...target, tabId, convKey }, {
     type: "h2w_wake",
     data: {
@@ -10813,7 +10855,9 @@ async function manualLlmJudgeContinue(tabId, convKey, userText, assistantText, e
   }
   const binding = primaryBindingForConv(bindings, convKey);
   const target = binding || { tabId, convKey, site: expToken?.site || "chatgpt" };
-  const optApps = (!bindingRequiredApps(binding).length && target?.site === "gemini") ? ["mmmux"] : [];
+  const bindingApps = bindingRequiredApps(binding);
+  const isGemini = target?.site === "gemini";
+  const optApps = isGemini ? (bindingApps.length ? bindingApps : ["mmmux"]) : [];
   const result = await deliverWakeToTab({ ...target, tabId, convKey }, {
     type: "h2w_wake",
     data: {
@@ -10822,7 +10866,7 @@ async function manualLlmJudgeContinue(tabId, convKey, userText, assistantText, e
       manual: true,
       autoAllow: false,
       requiredApps: bindingRequiredApps(binding),
-      ...(optApps.length ? { optionalApps: optApps } : {}),
+      ...(isGemini ? { requiredApps: [], optionalApps: optApps } : {}),
     },
   }, { experimentalToken: expToken, allowUrlRecovery: false });
   if (!result?.ok) {
@@ -17009,8 +17053,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: "project_required" });
         return;
       }
+      const isTrustedControlCenter = typeof chrome !== "undefined"
+        && typeof chrome?.runtime?.getURL === "function"
+        && !sender?.tab
+        && sender?.url === chrome.runtime.getURL("control-center.html");
       const senderUrl = String(sender?.tab?.url || sender?.url || "");
-      if (senderUrl) {
+      if (!isTrustedControlCenter && senderUrl) {
         const senderInfo = chatGptConversationInfo(senderUrl);
         if (!senderInfo || senderInfo.project_id !== projectId || (convKey && senderInfo.convKey !== convKey)) {
           sendResponse({ ok: false, error: "project_automation_sender_mismatch" });
@@ -17155,6 +17203,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           enabled: automation.enabled,
           projectAutomationAvailable: automation.project_automation_available,
           projectAutomationEnabled: automation.project_automation_enabled,
+          conversationAutomationAvailable: automation.conversation_automation_available,
+          conversationAutomationEnabled: automation.conversation_automation_enabled,
           progressTickSec: CFG.progressTickSec,
           progressFallbackSec: CFG.progressFallbackSec,
           idleNudgeEnabled: automation.enabled,
