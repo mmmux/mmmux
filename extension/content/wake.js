@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.15";
+const H2W_CONTENT_VERSION = "26.1228.16";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -10677,6 +10677,7 @@ function normalizeHerdrMentionAlias(value) {
         if (readPendingSelfArchives().length > 0) schedulePendingSelfArchiveDrain();
       } else if (ADAPTER.name === "gemini") {
         startProviderTurnEndWatch();
+        if (typeof startAutoMountMmmuxWatch === "function") startAutoMountMmmuxWatch();
       }
     } finally {
       if (typeof wakeStartupInFlightEpoch !== "undefined" && wakeStartupInFlightEpoch === startupEpoch) {

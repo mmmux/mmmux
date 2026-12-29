@@ -478,7 +478,7 @@ class GeminiAdapter extends BaseAdapter {
     const active = document.activeElement;
     const inputFocused = active === input || (typeof input.contains === "function" && input.contains(active));
     if (!inputFocused) return null;
-    if (typeof document.hasFocus === "function" && !document.hasFocus()) return null;
+    if (document.hidden === true) return null;
     if (!/^@[a-z0-9_-]{0,64}$/i.test(this.getComposerTextWithoutAppPills())) return null;
 
     const optionSelector = '[role="option"], mat-option, [role="menuitem"], button, [role="button"]';
