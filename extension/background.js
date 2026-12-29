@@ -16,6 +16,7 @@ import {
   assistantNudgeFingerprint, assistantDeclaresPendingWork, shouldAutoContinueWithoutLlm,
   classifyTurnActivityAnomaly, conversationInfoFromSupportedUrl,
   normalizePinnedPaneId, collectBindingOwnedPaneIds, filterScopeAgentsForBinding, selectBindingsForPaneEvent,
+  transferExclusivePanePinInWorkspace, pickPreferredActiveTab,
 } from "./binding-core.js";
 import {
   buildHandoffFallbackPrompt, buildHandoffRequest, buildHandoffSeed, chatGptConversationInfo,
@@ -74,7 +75,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.16";
+const H2W_SCRIPT_VERSION = "26.1228.17";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -985,8 +986,67 @@ if (chrome.permissions?.onRemoved?.addListener) {
 
 // #1037: the keepalive worker outlives tabs, so per-tab memory must be
 // released when Chrome closes the tab. Persisted archive/contract state stays.
+const LAST_INTERACTED_WINDOWS_MAX = 32;
+const lastInteractedTabByWindow = new Map(); // windowId -> { tabId, at }
+let lastInteractedTabGlobal = null; // { tabId, windowId, at }
+
+function noteTabInteracted(tabId, windowId = null, at = Date.now()) {
+  if (!Number.isInteger(tabId) || tabId <= 0) return;
+  const hasWin = Number.isInteger(windowId) && windowId >= 0;
+  const prevWinTabId = hasWin ? (lastInteractedTabByWindow.get(windowId)?.tabId ?? null) : null;
+  const prevGlobalTabId = lastInteractedTabGlobal?.tabId ?? null;
+  const changed = (hasWin && prevWinTabId !== tabId) || prevGlobalTabId !== tabId;
+  if (hasWin) {
+    lastInteractedTabByWindow.delete(windowId);
+    lastInteractedTabByWindow.set(windowId, { tabId, at });
+    while (lastInteractedTabByWindow.size > LAST_INTERACTED_WINDOWS_MAX) {
+      const oldest = lastInteractedTabByWindow.keys().next().value;
+      lastInteractedTabByWindow.delete(oldest);
+    }
+  }
+  lastInteractedTabGlobal = { tabId, windowId: hasWin ? windowId : null, at };
+  if (changed && typeof controlCenterPorts !== "undefined" && controlCenterPorts.size > 0 && typeof broadcastControlMessage === "function") {
+    broadcastControlMessage({
+      type: "mmmux_control_active_tab_changed",
+      tabId,
+      windowId: hasWin ? windowId : null,
+      at,
+    });
+  }
+}
+
+function recomputeBindingScopedStatus(b, wsAgents = []) {
+  const scope = typeof filterScopeAgentsForBinding === "function"
+    ? filterScopeAgentsForBinding(b, wsAgents)
+    : (Array.isArray(wsAgents) ? wsAgents : []);
+  const normPin = typeof normalizePinnedPaneId === "function"
+    ? normalizePinnedPaneId
+    : (v) => (v == null ? null : (String(v).trim() || null));
+  const nextWp = {};
+  for (const a of scope) {
+    const pid = normPin(a?.pane || a?.pane_id || a?.id);
+    if (a?.status === "working" && pid) nextWp[pid] = true;
+  }
+  b.workingPanes = nextWp;
+  if (Object.keys(nextWp).length > 0) b.status = "working";
+  else if (scope.some((a) => a?.status === "blocked")) b.status = "blocked";
+  else if (scope.some((a) => a?.status === "done")) b.status = "done";
+  else if (scope.length > 0) b.status = "idle";
+  else b.status = "unknown";
+  if (typeof bindingRevision === "function") b.revision = bindingRevision(b);
+  return b;
+}
+
 function reclaimClosedTabState(tabId, now = Date.now()) {
   if (!Number.isInteger(tabId)) return;
+  if (typeof lastInteractedTabByWindow !== "undefined") {
+    for (const [winId, entry] of lastInteractedTabByWindow) {
+      if (entry?.tabId === tabId) lastInteractedTabByWindow.delete(winId);
+    }
+  }
+  if (typeof lastInteractedTabGlobal !== "undefined" && lastInteractedTabGlobal?.tabId === tabId) {
+    lastInteractedTabGlobal = null;
+  }
   tabVersions.delete(tabId);
   reloadedTabs.delete(tabId);
   tabRecoveryAttemptAt.delete(tabId);
@@ -2447,7 +2507,8 @@ async function adoptProjectConversationTarget(
 
 let latestActivatedProjectSeq = 0;
 try {
-  chrome.tabs.onActivated?.addListener(({ tabId }) => {
+  chrome.tabs.onActivated?.addListener(({ tabId, windowId }) => {
+    if (typeof noteTabInteracted === "function") noteTabInteracted(tabId, windowId);
     const activationSeq = ++latestActivatedProjectSeq;
     void (async () => {
       const info = await conversationInfoForTab(tabId, { refreshObservation: !browserTabScopes.has(tabId) });
@@ -17176,8 +17237,44 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .catch((e) => sendResponse({ ok: false, error: String(e) }));
     return true;
   }
+  if (msg?.type === "h2w_tab_interacted") {
+    if (Number.isInteger(sender?.tab?.id)) {
+      noteTabInteracted(sender.tab.id, sender?.tab?.windowId ?? null, Number(msg.at) || Date.now());
+    }
+    sendResponse({ ok: true });
+    return true;
+  }
+  if (msg?.type === "h2w_resolve_active_tab") {
+    void (async () => {
+      const requestedWinId = Number.isInteger(msg.windowId) && msg.windowId >= 0 ? msg.windowId : null;
+      let tabs = [];
+      try {
+        tabs = await chrome.tabs.query(
+          requestedWinId !== null
+            ? { active: true, windowId: requestedWinId }
+            : { active: true, lastFocusedWindow: true },
+        );
+      } catch (_) {}
+      if (!tabs?.length) {
+        try { tabs = await chrome.tabs.query({ active: true, currentWindow: true }); } catch (_) {}
+      }
+      const winId = requestedWinId ?? (Number.isInteger(tabs?.[0]?.windowId) ? tabs[0].windowId : null);
+      const winEntry = winId !== null ? lastInteractedTabByWindow.get(winId) : null;
+      const picked = pickPreferredActiveTab(tabs, {
+        windowInteractedTabId: winEntry?.tabId ?? null,
+        globalInteractedTabId: lastInteractedTabGlobal?.tabId ?? null,
+        isSupportedUrl: (u) => Boolean(browserPageContextInfoFromSupportedUrl(u)?.site),
+      });
+      sendResponse({
+        ok: true,
+        tab: picked ? { id: picked.id, windowId: picked.windowId ?? null, url: picked.url || null } : null,
+      });
+    })();
+    return true;
+  }
   if (msg?.type === "h2w_open_control_center") {
     const windowId = Number(sender?.tab?.windowId);
+    if (Number.isInteger(sender?.tab?.id)) noteTabInteracted(sender.tab.id, windowId);
     void openControlCenter(windowId)
       .then(sendResponse)
       .catch((e) => sendResponse({ ok: false, error: String(e?.message || e) }));
@@ -17185,6 +17282,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg?.type === "h2w_toggle_control_center") {
     const windowId = Number(sender?.tab?.windowId);
+    if (Number.isInteger(sender?.tab?.id)) noteTabInteracted(sender.tab.id, windowId);
     void toggleControlCenter(windowId)
       .then(sendResponse)
       .catch((e) => sendResponse({ ok: false, error: String(e?.message || e) }));
@@ -17800,11 +17898,49 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       const epochBefore = currentTabRegistrationEpoch(tabId);
       if (bindings[storeKey]) {
-        if (Number(bindings[storeKey].tabId || 0) === Number(tabId)
-            && evaluateBindingAccountOwnership(bindings[storeKey], actorAccountRef, { confirmedMissing }).confirmedConflict) {
+        const ownership = evaluateBindingAccountOwnership(bindings[storeKey], actorAccountRef, { confirmedMissing });
+        if (Number(bindings[storeKey].tabId || 0) === Number(tabId) && ownership.confirmedConflict) {
           if (revokeBindingDeliveryEligibilityForTab(bindings, tabId, actorAccountRef, { confirmedMissing })) {
             await saveBindings(bindings);
           }
+        } else if (msg.pinned_pane_id !== undefined && ownership.allowed) {
+          const normPin = typeof normalizePinnedPaneId === "function"
+            ? normalizePinnedPaneId(msg.pinned_pane_id)
+            : (msg.pinned_pane_id == null ? null : (String(msg.pinned_pane_id).trim() || null));
+          let wsAgents = typeof cachedWorkspaceAgents === "function" ? cachedWorkspaceAgents(workspace_id) : [];
+          if (!wsAgents.length && typeof fetchState === "function") {
+            try {
+              const st = await fetchState();
+              wsAgents = agentsInWorkspace(st.agents || [], workspace_id);
+            } catch (_) {}
+          }
+          const updated = { ...bindings[storeKey], pinned_pane_id: normPin };
+          if (normPin) updated.pane = normPin;
+          if (typeof recomputeBindingScopedStatus === "function") recomputeBindingScopedStatus(updated, wsAgents);
+          bindings[storeKey] = updated;
+          const displacedKeys = (normPin && typeof transferExclusivePanePinInWorkspace === "function")
+            ? transferExclusivePanePinInWorkspace(bindings, storeKey, workspace_id, normPin, wsAgents, recomputeBindingScopedStatus)
+            : [];
+          await saveBindings(bindings);
+          reconcileProgressTimers(bindings);
+          broadcastControlMessage({ type: "mmmux_control_binding_changed" });
+          for (const dKey of displacedKeys) {
+            const dTab = bindings[dKey]?.tabId;
+            if (Number.isInteger(dTab)) {
+              try { void chrome.tabs.sendMessage(dTab, { type: "h2w_bound", workspace_id, pinned_pane_id: null }).catch(() => {}); } catch (_) {}
+            }
+          }
+          sendResponse({
+            ok: true,
+            convKey: effectiveBindingKey,
+            binding_key: effectiveBindingKey,
+            binding_scope: updated.binding_scope,
+            project_id: updated.project_id,
+            workspace_id,
+            workspace_label: updated.workspace_label || workspace_id,
+            pinned_pane_id: normPin,
+          });
+          return;
         }
         sendResponse({
           ok: false,
@@ -17866,8 +18002,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       revokeBindingDeliveryEligibilityForTab(bindings, tabId, actorAccountRef, { confirmedMissing });
+      let bindDisplacedKeys = [];
+      if (b.pinned_pane_id && typeof transferExclusivePanePinInWorkspace === "function") {
+        let wsAgents = typeof cachedWorkspaceAgents === "function" ? cachedWorkspaceAgents(workspace_id) : [];
+        if (!wsAgents.length && typeof fetchState === "function") {
+          try {
+            const st = await fetchState();
+            wsAgents = agentsInWorkspace(st.agents || [], workspace_id);
+          } catch (_) {}
+        }
+        if (typeof recomputeBindingScopedStatus === "function") recomputeBindingScopedStatus(b, wsAgents);
+        bindDisplacedKeys = transferExclusivePanePinInWorkspace(
+          bindings,
+          storeKey,
+          workspace_id,
+          b.pinned_pane_id,
+          wsAgents,
+          recomputeBindingScopedStatus,
+        );
+      }
       bindings[storeKey] = b;
       await saveBindings(bindings);
+      for (const dKey of bindDisplacedKeys) {
+        const dTab = bindings[dKey]?.tabId;
+        if (Number.isInteger(dTab)) {
+          try { void chrome.tabs.sendMessage(dTab, { type: "h2w_bound", workspace_id, pinned_pane_id: null }).catch(() => {}); } catch (_) {}
+        }
+      }
       invalidateHandoffDurabilityCache();
       // A binding created after Auto was already enabled must start watching
       // immediately instead of waiting for the next keepalive reconcile.
@@ -17930,21 +18091,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const b = { ...cur };
         b.pinned_pane_id = nextPin;
         if (nextPin) b.pane = nextPin;
-        const scope = filterScopeAgentsForBinding(b, wsAgents);
-        const nextWp = {};
-        for (const a of scope) {
-          const pid = normalizePinnedPaneId(a?.pane || a?.pane_id || a?.id);
-          if (a?.status === "working" && pid) nextWp[pid] = true;
+        if (typeof recomputeBindingScopedStatus === "function") {
+          recomputeBindingScopedStatus(b, wsAgents);
+        } else {
+          const scope = filterScopeAgentsForBinding(b, wsAgents);
+          const nextWp = {};
+          for (const a of scope) {
+            const pid = normalizePinnedPaneId(a?.pane || a?.pane_id || a?.id);
+            if (a?.status === "working" && pid) nextWp[pid] = true;
+          }
+          b.workingPanes = nextWp;
+          if (Object.keys(nextWp).length > 0) b.status = "working";
+          else if (scope.some((a) => a?.status === "blocked")) b.status = "blocked";
+          else if (scope.some((a) => a?.status === "done")) b.status = "done";
+          else if (scope.length > 0) b.status = "idle";
+          else b.status = "unknown";
+          b.revision = bindingRevision(b);
         }
-        b.workingPanes = nextWp;
-        if (Object.keys(nextWp).length > 0) b.status = "working";
-        else if (scope.some((a) => a?.status === "blocked")) b.status = "blocked";
-        else if (scope.some((a) => a?.status === "done")) b.status = "done";
-        else if (scope.length > 0) b.status = "idle";
-        else b.status = "unknown";
-        b.revision = bindingRevision(b);
         currentBindings[storeKey] = b;
-        return { changed: true, nextBindings: currentBindings, result: { binding: b } };
+        const displacedKeys = (nextPin && typeof transferExclusivePanePinInWorkspace === "function")
+          ? transferExclusivePanePinInWorkspace(currentBindings, storeKey, workspace_id, nextPin, wsAgents, recomputeBindingScopedStatus)
+          : [];
+        return { changed: true, nextBindings: currentBindings, result: { binding: b, displacedKeys } };
       }, { endpointKey: "__set_binding_pane__" });
 
       if (!out.result?.binding) {
@@ -17953,6 +18121,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       reconcileProgressTimers(out.bindings);
       broadcastControlMessage({ type: "mmmux_control_binding_changed" });
+      for (const dKey of out.result.displacedKeys || []) {
+        const dTab = out.bindings?.[dKey]?.tabId;
+        if (Number.isInteger(dTab) && dTab !== tabId) {
+          try {
+            void chrome.tabs.sendMessage(dTab, {
+              type: "h2w_bound",
+              workspace_id,
+              pinned_pane_id: null,
+            }).catch(() => {});
+          } catch (_) {}
+        }
+      }
       if (tabId) {
         try {
           void chrome.tabs.sendMessage(tabId, {

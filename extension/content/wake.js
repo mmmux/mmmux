@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.16";
+const H2W_CONTENT_VERSION = "26.1228.17";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -10571,9 +10571,41 @@ function normalizeHerdrMentionAlias(value) {
     schedule();
   }
 
+  let activeTabInteractionInstalled = false;
+  function installActiveTabInteractionTracker() {
+    if (activeTabInteractionInstalled) return;
+    activeTabInteractionInstalled = true;
+    let lastInteractionReportAt = 0;
+    const reportTabInteraction = (force = false) => {
+      if (!runtimeAlive() || document.hidden === true) return;
+      const now = Date.now();
+      if (!force && now - lastInteractionReportAt < 500) return;
+      lastInteractionReportAt = now;
+      try {
+        chrome.runtime.sendMessage({
+          type: "h2w_tab_interacted",
+          convKey: typeof ADAPTER.getConversationKey === "function" ? (ADAPTER.getConversationKey() || null) : null,
+          at: now,
+        }, () => { void chrome.runtime?.lastError; });
+      } catch (_) {}
+    };
+    try {
+      const opts = { capture: true, passive: true };
+      document.addEventListener("pointerdown", () => reportTabInteraction(false), opts);
+      document.addEventListener("keydown", () => reportTabInteraction(false), opts);
+      document.addEventListener("focusin", () => reportTabInteraction(false), opts);
+    } catch (_) {}
+    try {
+      if (document.hidden !== true && typeof document.hasFocus === "function" && document.hasFocus()) {
+        reportTabInteraction(true);
+      }
+    } catch (_) {}
+  }
+
   function ensureWakeWatchersMounted() {
     if (wakeWatchersMounted) return;
     wakeWatchersMounted = true;
+    installActiveTabInteractionTracker();
     startConversationRouteWatch();
     // ChatGPT Connector permission cards can appear outside wake-up, so watch continuously.
     syncAutomationPermissionWatch();
@@ -10652,6 +10684,7 @@ function normalizeHerdrMentionAlias(value) {
       if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(startupEpoch)) return;
       if (typeof wakeStartupCompleted !== "undefined") wakeStartupCompleted = true;
       if (typeof wakeWatchersMounted !== "undefined") wakeWatchersMounted = true;
+      if (typeof installActiveTabInteractionTracker === "function") installActiveTabInteractionTracker();
       startConversationRouteWatch();
       // ChatGPT Connector permission cards can appear outside wake-up, so watch continuously.
       syncAutomationPermissionWatch();
