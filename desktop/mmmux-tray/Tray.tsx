@@ -195,6 +195,9 @@ function AccountCard() {
           <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>
             {acct()?.device_name ?? machine()}
           </Text>
+          {acct()?.hub_url ? (
+            <Text class="text-xs" style={{ color: c.muted }}>{acct()!.hub_url}</Text>
+          ) : null}
         </View>
         <View
           class="rounded-full px-2.5 py-1"
@@ -205,17 +208,6 @@ function AccountCard() {
           </Text>
         </View>
       </View>
-
-      {acct() ? (
-        <View class="gap-1">
-          <Text class="text-xs" style={{ color: c.muted }}>
-            {t("accountDeviceId")}: {shortId(acct()!.device_id)} · {t("accountTenantId")}: {shortId(acct()!.tenant_id)}
-          </Text>
-          <Text class="text-xs" style={{ color: c.muted }}>
-            {t("accountHub")}: {acct()!.hub_url}
-          </Text>
-        </View>
-      ) : null}
 
       <View class="flex-row gap-2">
         {acct()?.paired ? (
@@ -494,6 +486,16 @@ function SetupView() {
 function GuardView() {
   const c = pal();
   const kill = () => store.killSwitchState();
+  const acct = () => flow.result()?.account ?? null;
+  const installedAgents = () => (flow.result()?.detected_agents ?? []).filter((a) => a.available).length;
+  const folderCount = () => store.authorizedFolders().length;
+  const versionText = () => store.daemonVersion() ? `v${store.daemonVersion()}` : "";
+  const subtitleParts = () => [
+    "macOS",
+    versionText(),
+    store.relayRttMs() !== null ? `${store.relayRttMs()} ms` : "",
+  ].filter(Boolean).join(" · ");
+
   return (
     <View class="gap-4">
       <View class="gap-1">
@@ -507,23 +509,22 @@ function GuardView() {
         </View>
       ) : null}
 
-      <AccountCard />
-
       <View class="p-4 rounded-xl gap-3" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
         <View class="flex-row justify-between items-center gap-3">
           <View class="gap-1 flex-1">
-            <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>{machine()}</Text>
+            <View class="flex-row items-center gap-2">
+              <Text class="text-base font-semibold" style={{ color: c.onSurface }}>{machine()}</Text>
+              <View
+                class="rounded-full px-2 py-0.5"
+                style={{ backgroundColor: c.raised, borderColor: c.border, borderWidth: 1 }}
+              >
+                <Text class="text-xs font-medium" style={{ color: acct()?.paired ? c.done : c.warn }}>
+                  {acct()?.paired ? t("accountPaired") : t("accountUnpaired")}
+                </Text>
+              </View>
+            </View>
             <Text class="text-xs" style={{ color: c.muted }}>
-              {!connected()
-                ? t("statusDisconnected")
-                : !prefs.publishDevice()
-                  ? t("statusUnpublished")
-                  : kill() === "engaged"
-                    ? t("statusPaused")
-                    : kill() === "unknown"
-                      ? t("statusUnconfirmed")
-                      : t("statusOnline")}
-              {store.relayRttMs() !== null ? ` · ${t("relayRtt")} ${store.relayRttMs()} ms` : ""}
+              {connected() ? subtitleParts() : t("statusDisconnected")}
             </Text>
           </View>
           <ActionButton
@@ -539,12 +540,49 @@ function GuardView() {
             }}
           />
         </View>
-        {store.fullAccessEnabled() ? (
-          <Text class="text-xs font-medium" style={{ color: c.alert }}>{t("fullAccessActive")}</Text>
-        ) : (
-          <Text class="text-xs font-medium" style={{ color: c.done }}>{t("sandboxActive")}</Text>
-        )}
+        <View class="flex-row justify-between items-center gap-2">
+          {store.fullAccessEnabled() ? (
+            <Text class="text-xs font-medium" style={{ color: c.alert }}>{t("fullAccessActive")}</Text>
+          ) : (
+            <Text class="text-xs font-medium" style={{ color: c.done }}>{t("sandboxActive")}</Text>
+          )}
+          {!acct()?.paired ? (
+            <ActionButton
+              label={t("accountPairNow")}
+              compact
+              primary
+              press={() => {
+                showWelcomeStep.set(false);
+                activeTab.set("setup");
+                void flow.discover();
+              }}
+            />
+          ) : null}
+        </View>
         {store.killSwitchMutationError() ? <Text class="text-xs" style={{ color: c.alert }}>{store.killSwitchMutationError()}</Text> : null}
+      </View>
+
+      <View class="flex-row gap-3">
+        <Button
+          onPress={() => activeTab.set("permissions")}
+          class="flex-1 p-3.5 rounded-xl gap-1 items-start"
+          style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
+        >
+          <Text class="text-xs font-medium" style={{ color: c.muted }}>{t("navPermissions")}</Text>
+          <Text class="text-base font-semibold" style={{ color: c.onSurface }}>
+            {prefs.language() === "zh-CN" ? `${folderCount()} 个已授权文件夹` : `${folderCount()} folders`}
+          </Text>
+        </Button>
+        <Button
+          onPress={() => activeTab.set("agents")}
+          class="flex-1 p-3.5 rounded-xl gap-1 items-start"
+          style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
+        >
+          <Text class="text-xs font-medium" style={{ color: c.muted }}>{t("navAgents")}</Text>
+          <Text class="text-base font-semibold" style={{ color: c.onSurface }}>
+            {prefs.language() === "zh-CN" ? `${installedAgents()} 个已安装 Agent` : `${installedAgents()} installed`}
+          </Text>
+        </Button>
       </View>
 
       <View class="flex-row gap-2">
@@ -794,9 +832,6 @@ export function TrayApp() {
       void connect().catch(() => {});
       await flow.discover();
       const disc = flow.result();
-      if (disc?.preferences) {
-        prefs.apply(disc.preferences as Partial<TrayPreferencesData>);
-      }
       if (!prefs.onboardingCompleted() && !disc?.paired) {
         showWelcomeStep.set(true);
         activeTab.set("setup");
@@ -871,7 +906,9 @@ export function TrayApp() {
             {flow.result()?.account ? (
               <View class="px-2.5 py-2 rounded-lg gap-0.5" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
                 <Text class="text-xs font-semibold" style={{ color: c.onSurface }}>{flow.result()!.account!.device_name}</Text>
-                <Text class="text-xs" style={{ color: c.muted }}>{shortId(flow.result()!.account!.device_id)}</Text>
+                <Text class="text-xs" style={{ color: flow.result()!.account!.paired ? c.done : c.warn }}>
+                  {flow.result()!.account!.paired ? t("accountPaired") : t("accountUnpaired")}
+                </Text>
               </View>
             ) : null}
             {!connected() ? (
