@@ -425,3 +425,118 @@ test("user sees short 6-char conversation ID in Control Center and live split-vi
   assert.match(trackerBody, /h2w_tab_interacted/);
   assert.doesNotMatch(trackerBody, /setInterval/);
 });
+
+test("user commits Gemini wake messages with in-editor or toolbar @Mmmux pills without tripping exactComposerMatch | Given wake.js mainWorldCommitted and GeminiAdapter.getSelectedComposerApps | When an @Mmmux pill lives inside ql-editor or as a toolbar button inside input-area-v2 while plain text stays inside ql-editor | Then selected pills resolve mmmux only for real pills and mainWorldCommitted accepts body text excluding the pill", () => {
+  const wakeSource = readFileSync(new URL("../extension/content/wake.js", import.meta.url), "utf8");
+  const commitStart = wakeSource.indexOf("function mainWorldCommitted(");
+  const commitEnd = wakeSource.indexOf("\n  async function ensureCommitted(", commitStart);
+  assert.ok(commitStart > 0 && commitEnd > commitStart);
+
+  // 1. In-editor pill strips pill text during exactComposerMatch check.
+  const editorWithPill = makeNode({ tag: "div", attrs: { contenteditable: "true" }, text: "@Mmmux Hello world" });
+  const commitCtx = {
+    ADAPTER: {
+      policy: { exactComposerMatch: true },
+      getInputEl: () => editorWithPill,
+      getSelectedComposerApps: () => ["mmmux"],
+      getComposerTextWithoutAppPills: () => "Hello world",
+    },
+    canonicalAcceptanceText: (t) => String(t || "").replace(/\s+/g, " ").trim(),
+    normText: (t) => String(t || "").replace(/\s+/g, " ").trim(),
+    extractDomNodeTextWithHttpLinks: (el) => el.innerText || "",
+  };
+  vm.createContext(commitCtx);
+  vm.runInContext(wakeSource.slice(commitStart, commitEnd), commitCtx);
+  assert.equal(commitCtx.mainWorldCommitted("Hello world"), true);
+  assert.equal(commitCtx.mainWorldCommitted("Different text"), false);
+
+  // 2. Toolbar [mm Mmmux] button outside ql-editor is recognized; plain "@mmmux" inside ql-editor is not.
+  const toolbarBtn = makeNode({ tag: "button", attrs: { "aria-label": "Remove Mmmux" }, text: "mm Mmmux" });
+  const emptyEditor = makeNode({ tag: "div", attrs: { contenteditable: "true" }, text: "" });
+  const scopeWithToolbar = makeNode({ tag: "input-area-v2", children: [emptyEditor, toolbarBtn] });
+  const gemCtx = {
+    BaseAdapter: class {},
+    registerH2WAdapter: () => {},
+    console, Date, RegExp, String, Array, Set, Map, Object, Boolean, Number, Math, URL,
+    document: { querySelector: () => null, querySelectorAll: () => [] },
+    window: { location: { href: "https://gemini.google.com/app/demo", origin: "https://gemini.google.com" } },
+    location: { href: "https://gemini.google.com/app/demo", origin: "https://gemini.google.com" },
+  };
+  vm.createContext(gemCtx);
+  vm.runInContext(`${geminiSource}\nglobalThis.__GeminiAdapter = GeminiAdapter;`, gemCtx);
+  const adapter = new gemCtx.__GeminiAdapter();
+  adapter.elementVisible = () => true;
+  adapter.isSendButton = () => false;
+  adapter.getVerifiedAppChipNodes = () => [];
+  adapter.getInputEl = () => emptyEditor;
+  adapter.getComposerScope = () => scopeWithToolbar;
+  adapter.getComposerTextWithoutAppPills = () => "";
+  assert.equal(adapter.getSelectedComposerApps().includes("mmmux"), true);
+  assert.equal(adapter.composerHasOnlyAppPills(["mmmux"]), true);
+
+  const plainEditor = makeNode({ tag: "div", attrs: { contenteditable: "true" }, text: "@mmmux" });
+  const plainScope = makeNode({ tag: "input-area-v2", children: [plainEditor] });
+  adapter.getInputEl = () => plainEditor;
+  adapter.getComposerScope = () => plainScope;
+  assert.equal(adapter.getSelectedComposerApps().length, 0);
+});
+
+test("user resumes only leased automation drafts on Gemini retries and sees wake_failed cause in HUD feedback | Given performWake guard branch and autoDecisionFeedback from wake.js | When checking leased vs unleased matching drafts and wake_failed with cause insert-failed | Then leased drafts resumeOnly, unleased or boundedBrowserActuation drafts return user-typing, and HUD message surfaces submit failed (insert-failed)", () => {
+  const wakeSource = readFileSync(new URL("../extension/content/wake.js", import.meta.url), "utf8");
+  const branchStart = wakeSource.indexOf("if (ADAPTER.inputHasContent() && !data.llmNudge && !requiredAppsOnly) {");
+  const branchEnd = wakeSource.indexOf("\n    wakeInFlight = true;", branchStart);
+  assert.ok(branchStart > 0 && branchEnd > branchStart);
+  const branchCode = wakeSource.slice(branchStart, branchEnd);
+  assert.match(branchCode, /automationDraftOpByEl\.get\(curInputEl\)/);
+  assert.match(branchCode, /ownedOp\.editRevision === composerEditRevision/);
+  assert.match(branchCode, /if \(hasValidAutomationLease && composerHasSameWake\(text\)\)\s*\{\s*resumeOnly = true;\s*\}/);
+
+  const evalBranch = ({ leased, boundedBrowserActuation, sameWake }) => {
+    const editorEl = {};
+    const draftMap = new WeakMap();
+    if (leased) draftMap.set(editorEl, { editRevision: 4 });
+    const ctx = {
+      ADAPTER: { policy: { exactComposerMatch: true }, inputHasContent: () => true, getInputEl: () => editorEl },
+      data: { llmNudge: false },
+      requiredAppsOnly: false,
+      boundedBrowserActuation,
+      automationDraftOpByEl: draftMap,
+      composerEditRevision: 4,
+      composerIsComposing: false,
+      composerHasSameWake: () => sameWake,
+      isExtensionStaleComposer: () => false,
+      composerNorm: () => "",
+      captureComposerDraftSnapshot: () => null,
+      text: "wake",
+      siteEpoch: 1,
+      resumeOnly: false,
+      clearBeforeInsert: false,
+      clearBeforeInsertSnapshot: null,
+    };
+    vm.createContext(ctx);
+    const out = vm.runInContext(`(() => { ${branchCode}\n return { resumeOnly }; })()`, ctx);
+    return out;
+  };
+  assert.equal(evalBranch({ leased: true, boundedBrowserActuation: false, sameWake: true }).resumeOnly, true);
+  assert.equal(evalBranch({ leased: false, boundedBrowserActuation: false, sameWake: true }).blocked, "user-typing");
+  assert.equal(evalBranch({ leased: true, boundedBrowserActuation: true, sameWake: true }).blocked, "user-typing");
+
+  const fbStart = wakeSource.indexOf("function autoDecisionFeedback(last)");
+  const fbEnd = wakeSource.indexOf("\n  function hudLabelsReady(", fbStart);
+  assert.ok(fbStart > 0 && fbEnd > fbStart);
+  const fbCtx = {
+    hudText: (k, vars, fallback) => {
+      if (k === "reason_wake_failed") return "submit failed";
+      if (k === "reason_insert-failed") return "insert-failed";
+      if (k === "auto_result_retry") return `Auto: ${vars.result}; no message sent, will retry.`;
+      return fallback || k;
+    },
+    String,
+    Number,
+  };
+  vm.createContext(fbCtx);
+  vm.runInContext(wakeSource.slice(fbStart, fbEnd), fbCtx);
+  const fb = fbCtx.autoDecisionFeedback({ reason: "wake_failed", cause: "insert-failed", at: 123 });
+  assert.equal(fb.message, "Auto: submit failed (insert-failed); no message sent, will retry.");
+  assert.equal(fb.key, "123:wake_failed:insert-failed");
+});
