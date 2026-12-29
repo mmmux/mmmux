@@ -334,9 +334,7 @@ fn detected_agents(home: &Path) -> Vec<Value> {
             "path": found,
         }));
     }
-    let ext_installed = discovered_clients(home)
-        .iter()
-        .any(|c| *c == "mmmux browser extension");
+    let ext_installed = discovered_clients(home).contains(&"mmmux browser extension");
     out.push(json!({
         "id": "mmmux-extension",
         "name": "MMmux Browser Extension",
@@ -569,12 +567,16 @@ pub async fn run(args: &[String]) -> ExitCode {
             watch(command == "watch-or-serve").await
         }
         [command] if command == "discover" => discover().await,
-        [command] if command == "preferences-get" => emit(&json!({"preferences": load_preferences()})),
+        [command] if command == "preferences-get" => {
+            emit(&json!({"preferences": load_preferences()}))
+        }
         [command] if command == "preferences-set" => match input().and_then(|raw| {
             serde_json::from_str::<TrayPreferences>(&raw)
                 .map_err(|_| "invalid preferences payload".into())
         }) {
-            Ok(prefs) => save_preferences(&prefs).and_then(|()| emit(&json!({"preferences": prefs}))),
+            Ok(prefs) => {
+                save_preferences(&prefs).and_then(|()| emit(&json!({"preferences": prefs})))
+            }
             Err(error) => Err(error),
         },
         [command] if command == "pair" => pair().await,

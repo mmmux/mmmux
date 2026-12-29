@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -165,18 +165,42 @@ fn sha256_hex64(input: &str) -> String {
     out
 }
 
-fn process_boot_id() -> &'static str {
-    static BOOT_ID: OnceLock<String> = OnceLock::new();
-    BOOT_ID.get_or_init(|| {
-        let mut bytes = [0u8; 8];
-        let _ = getrandom::fill(&mut bytes);
-        let mut hex = String::with_capacity(21);
-        hex.push_str("boot_");
-        for b in bytes {
-            hex.push_str(&format!("{b:02x}"));
+fn daemon_boot_id(ctx: &NativeHostContext, daemon_val: &Value) -> String {
+    for key in ["daemon_instance_id", "boot_id"] {
+        if let Some(id) = daemon_val
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let h = sha256_hex64(id);
+            return format!("boot_{}", &h[..16]);
         }
-        hex
-    })
+    }
+    if let Ok(meta) = fs::metadata(&ctx.socket_path) {
+        #[cfg(unix)]
+        let seed = {
+            use std::os::unix::fs::MetadataExt as _;
+            format!("{}:{}:{BRAND_VERSION}", meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let seed = {
+            let (secs, nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            format!(
+                "{}:{secs}:{nanos}:{BRAND_VERSION}",
+                ctx.socket_path.display()
+            )
+        };
+        let h = sha256_hex64(&seed);
+        return format!("boot_{}", &h[..16]);
+    }
+    let h = sha256_hex64(&format!("{}:{BRAND_VERSION}", ctx.socket_path.display()));
+    format!("boot_{}", &h[..16])
 }
 
 fn stable_workspace_id(cwd: &str) -> String {
@@ -305,7 +329,7 @@ async fn build_push_state(ctx: &NativeHostContext) -> Value {
         "ok": true,
         "version": BRAND_VERSION,
         "runtime_version": BRAND_VERSION,
-        "boot_id": process_boot_id(),
+        "boot_id": daemon_boot_id(ctx, &daemon_val),
         "endpoint_registered": true,
         "daemon_online": daemon_online,
         "entitlement": {

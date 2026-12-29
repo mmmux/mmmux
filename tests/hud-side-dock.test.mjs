@@ -474,3 +474,42 @@ test("user sees consistent Porcelain switch semantics in Control Center and Opti
   assert.match(optHtml, /\.switch-row input\[type="checkbox"\]\s*\{[^}]*appearance:\s*none/);
   assert.match(optHtml, /\.switch-row input\[type="checkbox"\]:checked::after\s*\{/);
 });
+
+test("user distinguishes Auto ON from Auto OFF on the collapsed floating HUD handle | Given a mounted side floating HUD with done versus idle workspace states | When paintPageHud toggles enabled false versus true | Then Auto OFF keeps plain handle with data-auto=off even when state is done, Auto ON adds auto-on class with data-auto=on, and shadow CSS renders the AUTO pill badge separately from the top-right runtime dot", () => {
+  const { paintPageHud, ensurePageHud } = createHudHarness();
+  const ui = ensurePageHud();
+  const html = ui.host.shadowRoot.innerHTML;
+  assert.match(html, /\.handle\.auto-on::before\s*\{[^}]*content:\s*"AUTO"/);
+  assert.match(html, /\.handle::after\s*\{[^}]*top:\s*-2px;/);
+  assert.doesNotMatch(html, /\.dock:has\(\.automation-on,\s*\.done\)/);
+
+  paintPageHud({
+    hud: {
+      ok: true,
+      labels: SAMPLE_LABELS,
+      state: "done",
+      enabled: false,
+      effective_enabled: false,
+      bound: true,
+      bound_workspace_count: 1,
+      runtime_available: true,
+    },
+  });
+  assert.equal(ui.handle.className, "handle");
+  assert.equal(ui.handle.getAttribute("data-auto"), "off");
+
+  paintPageHud({
+    hud: {
+      ok: true,
+      labels: SAMPLE_LABELS,
+      state: "idle",
+      enabled: true,
+      effective_enabled: true,
+      bound: true,
+      bound_workspace_count: 1,
+      runtime_available: true,
+    },
+  });
+  assert.equal(ui.handle.className, "handle auto-on");
+  assert.equal(ui.handle.getAttribute("data-auto"), "on");
+});
