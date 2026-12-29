@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.12";
+const H2W_CONTENT_VERSION = "26.1228.13";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -11850,7 +11850,11 @@ function normalizeHerdrMentionAlias(value) {
           content: ""; position: absolute; right: -2px; top: -2px;
           width: 9px; height: 9px; border: 2px solid var(--mm-panel); border-radius: 999px;
           background: var(--accent);
-          transition: background-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1);
+          opacity: 0; transform: scale(0.6); pointer-events: none;
+          transition: background-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1), opacity 180ms cubic-bezier(0.2, 0.7, 0.2, 1), transform 180ms cubic-bezier(0.2, 0.7, 0.2, 1);
+        }
+        .dock:has(.working, .waiting, .blocked, .recovering, .failed) .handle::after {
+          opacity: 1; transform: scale(1);
         }
         .dock:has(.working, .waiting) { --accent: var(--mm-working); }
         .dock:has(.blocked, .recovering) { --accent: var(--mm-blocked); }
@@ -12223,6 +12227,14 @@ function normalizeHerdrMentionAlias(value) {
       }
     }
     const visual = hudVisualClass(state);
+    const dotState = (visual === "working" || visual === "waiting")
+      ? "working"
+      : (visual === "blocked" || visual === "recovering")
+        ? "blocked"
+        : visual === "failed"
+          ? "failed"
+          : "hidden";
+    ui.handle.setAttribute("data-dot", dotState);
     ui.bar.className = `bar${effectiveEnabled ? " automation-on" : ""}${visual ? ` ${visual}` : ""}`;
   }
 

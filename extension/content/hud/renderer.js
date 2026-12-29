@@ -19,6 +19,6 @@ globalThis.H2W_HUD.renderReadonlyHud = function renderReadonlyHud(element, state
   if (blocked) taskParts.push(`${blocked} ${state.labels?.states?.blocked || "blocked"}`);
   if (failed) taskParts.push(`${failed} failed`);
   if (uncertain) taskParts.push(`${uncertain} uncertain`);
-  element.textContent = `Herdr ● ${label}${taskParts.length ? ` · ${taskParts.join(" · ")}` : ""}`;
+  element.textContent = `mmmux ● ${label}${taskParts.length ? ` · ${taskParts.join(" · ")}` : ""}`;
   element.title = globalThis.H2W_HUD.renderHudTooltip(state);
 };
