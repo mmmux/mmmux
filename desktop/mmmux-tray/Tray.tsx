@@ -1,21 +1,39 @@
-import { LayoutAnimation, Notifications, Storage, Text, UrlScheme, View, effect, mount, reduceMotion, signal } from "nsh";
+import { LayoutAnimation, Notifications, Scroll, Storage, Text, UrlScheme, View, effect, mount, reduceMotion, signal } from "nsh";
 import { Input } from "nsh/base";
 import { Application, Tray, Window } from "nsh/desktop";
 import { ApprovalPanel, createNoticeRouter, locateApproval, motionTokens, queueGroups } from "./approval-panel";
-import { streamBridge } from "./native";
-import { createOnboarding, nativeOnboarding, recovery } from "./onboarding";
+import { porcelainTheme, translate, type Language, type MessageKey, type Palette } from "./i18n";
+import { callBridge, launchBrowser, streamBridge } from "./native";
+import { createOnboarding, nativeOnboarding, recovery, type DetectedAgent } from "./onboarding";
+import { createPreferencesStore, type TrayPreferencesData } from "./preferences";
 import { createTrayStore, type TraySnapshot } from "./state";
 
+export { porcelainTheme };
+
+type MainTab = "guard" | "permissions" | "agents" | "settings" | "setup";
+
+const GITHUB_REPO_URL = "https://github.com/mmmux/mmmux";
+const WEB_DEVICES_URL = "https://app.mmmux.com/devices";
+const WEB_CONNECTIONS_URL = "https://app.mmmux.com/devices#/connections";
+
 const store = createTrayStore();
+const prefs = createPreferencesStore();
 const open = signal(true);
 const focused = signal<string | null>(null);
-const section = signal<"setup" | "guard">("setup");
+const activeTab = signal<MainTab>("guard");
+const showWelcomeStep = signal(true);
 const badge = signal(0);
 const connected = signal(false);
 const notificationHelp = signal<string | null>(null);
+const folderBusy = signal(false);
+const folderError = signal<string | null>(null);
 let daemonInstance: string | undefined;
 let stopStream: (() => void) | undefined;
 let streamGeneration = 0;
+
+const t = (key: MessageKey, vars?: Record<string, string | number>) => translate(prefs.language(), key, vars);
+const pal = (): Palette => porcelainTheme[prefs.theme()];
+
 const flow = createOnboarding(nativeOnboarding((path, trust) => store.addFolderViaIpc(path, trust), connect));
 const notices = createNoticeRouter({
   show(id, title, body) { void Notifications.show({ id, title, body }).catch(() => {}); },
@@ -27,7 +45,7 @@ const machine = (id?: string) => store.computers().find(computer => computer.id 
 
 function showGuard(id: string) {
   focused.set(id);
-  section.set("guard");
+  activeTab.set("guard");
   open.set(true);
   Window.get("mmmux")?.focus();
 }
@@ -68,90 +86,629 @@ function connect(startService = false): Promise<void> {
   });
 }
 
-export const porcelainTheme = {
-  light: {
-    surface: "#f4f7f5",
-    panel: "#ffffff",
-    raised: "#eaf1ee",
-    onSurface: "#10201b",
-    primary: "#087f5b",
-    onPrimary: "#ffffff",
-    done: "#16a34a",
-    alert: "#dc2626",
-  },
-  dark: {
-    surface: "#0a1512",
-    panel: "#10201b",
-    raised: "#162a24",
-    onSurface: "#edf5f1",
-    primary: "#2fbf8f",
-    onPrimary: "#0a1512",
-    done: "#3ecf8e",
-    alert: "#ff6b6b",
-  },
-} as const;
-const palette = porcelainTheme.dark;
-
-function Button(props: { label: string; press(): void; primary?: boolean; inactive?: boolean }) {
-  return <View role="button" onPress={() => { if (!props.inactive) props.press(); }} class="rounded-xl px-4 py-3 items-center"
-    style={{ minHeight: 48, backgroundColor: props.primary ? palette.primary : palette.raised, opacity: props.inactive ? 0.5 : 1 }}>
-    <Text class="text-sm font-semibold" style={{ color: props.primary ? palette.onPrimary : palette.onSurface }}>{props.label}</Text>
-  </View>;
+function togglePublishDevice(next: boolean) {
+  prefs.setPublishDevice(next);
+  if (connected()) {
+    void store.setKillSwitchViaIpc(!next);
+  }
 }
 
-function Setup() {
+async function addFolderFromFinder() {
+  if (folderBusy()) return;
+  folderBusy.set(true);
+  folderError.set(null);
+  try {
+    const picked = (await callBridge("folder")).folder as string | null;
+    if (picked) {
+      await store.addFolderViaIpc(picked, false);
+    }
+  } catch (error) {
+    folderError.set(error instanceof Error ? error.message : String(error));
+  } finally {
+    folderBusy.set(false);
+  }
+}
+
+async function removeAuthorizedFolder(path: string) {
+  if (folderBusy()) return;
+  folderBusy.set(true);
+  folderError.set(null);
+  try {
+    await store.removeFolderViaIpc(path);
+  } catch (error) {
+    folderError.set(error instanceof Error ? error.message : String(error));
+  } finally {
+    folderBusy.set(false);
+  }
+}
+
+function ActionButton(props: { label: string; press(): void; primary?: boolean; danger?: boolean; compact?: boolean; inactive?: boolean }) {
+  const c = pal();
+  const bg = props.primary ? c.primary : props.danger ? c.alert : c.raised;
+  const fg = props.primary || props.danger ? c.onPrimary : c.onSurface;
+  return (
+    <View
+      role="button"
+      onPress={() => { if (!props.inactive) props.press(); }}
+      class={props.compact ? "rounded-lg px-3 py-2 items-center justify-center" : "rounded-xl px-4 py-3 items-center justify-center"}
+      style={{
+        minHeight: props.compact ? 34 : 44,
+        backgroundColor: bg,
+        borderColor: props.primary || props.danger ? bg : c.border,
+        borderWidth: 1,
+        opacity: props.inactive ? 0.5 : 1,
+      }}
+    >
+      <Text class={props.compact ? "text-xs font-semibold" : "text-sm font-semibold"} style={{ color: fg }}>
+        {props.label}
+      </Text>
+    </View>
+  );
+}
+
+function SwitchRow(props: { title: string; desc: string; value: boolean; onToggle(next: boolean): void }) {
+  const c = pal();
+  return (
+    <View
+      role="button"
+      onPress={() => props.onToggle(!props.value)}
+      class="flex-row justify-between items-center gap-3 p-3 rounded-xl"
+      style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
+    >
+      <View class="flex-1 gap-1">
+        <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>{props.title}</Text>
+        <Text class="text-xs" style={{ color: c.muted }}>{props.desc}</Text>
+      </View>
+      <View
+        class="rounded-full px-3 py-1 items-center justify-center"
+        style={{
+          minWidth: 64,
+          backgroundColor: props.value ? c.primary : c.raised,
+          borderColor: props.value ? c.primary : c.border,
+          borderWidth: 1,
+        }}
+      >
+        <Text class="text-xs font-semibold" style={{ color: props.value ? c.onPrimary : c.muted }}>
+          {props.value ? t("switchOn") : t("switchOff")}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+function AgentRow(props: { agent: DetectedAgent }) {
+  const c = pal();
+  return (
+    <View
+      class="flex-row justify-between items-center gap-3 px-3 py-2 rounded-lg"
+      style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
+    >
+      <View class="flex-1 gap-0.5">
+        <Text class="text-sm font-medium" style={{ color: c.onSurface }}>{props.agent.name}</Text>
+        {props.agent.path ? <Text class="text-xs" style={{ color: c.muted }}>{props.agent.path}</Text> : null}
+      </View>
+      <View
+        class="rounded-full px-2.5 py-1"
+        style={{ backgroundColor: props.agent.available ? c.raised : c.surface, borderColor: c.border, borderWidth: 1 }}
+      >
+        <Text class="text-xs font-medium" style={{ color: props.agent.available ? c.done : c.muted }}>
+          {props.agent.available ? t("agentInstalled") : t("agentNotInstalled")}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+function SetupView() {
+  const c = pal();
   const token = signal("");
   const needsToken = () => flow.failure() === "device_unpaired" || flow.failure() === "pairing_failed";
+  const problem = () => { const code = flow.failure(); return code ? recovery[code] : null; };
+  const detected = () => (flow.result()?.detected_agents ?? []).filter((a) => a.available);
+
   function submitToken() {
     if (flow.busy() || !token().trim()) return;
     const input = token();
     token.set("");
     void flow.pair(input);
   }
-  const problem = () => { const code = flow.failure(); return code ? recovery[code] : null; };
-  return <View class="gap-4 p-4" style={{ backgroundColor: palette.panel, borderRadius: 12 }}>
-    <Text class="text-xs text-muted-foreground">Step {flow.step()} of 3</Text>
-    <Text class="text-lg font-semibold text-foreground">{flow.step() === 1 ? "Find your AI and local service" : flow.step() === 2 ? "Choose folders AI can access" : "Connect your AI account"}</Text>
-    {flow.completed() ? <Text class="text-sm font-semibold" style={{ color: palette.done }}>First read succeeded</Text> : null}
-    {flow.step() === 1 && flow.busy() ? <View class="gap-2">
-      <View style={{ backgroundColor: palette.raised, height: 16, width: 220, borderRadius: 6 }} />
-      <Text class="text-sm text-muted-foreground">Checking installed apps and the local service…</Text>
-    </View> : null}
-    {flow.step() === 1 ? flow.result()?.clients.map(client => <Text class="text-sm text-foreground">{client}</Text>) : null}
-    {flow.step() === 2 ? <>
-      <Text class="text-sm text-muted-foreground">Only share a folder you want AI to read. File changes still require approval.</Text>
-      <View role="button" onPress={() => flow.readAllowed.update(value => !value)} style={{ minHeight: 48 }} class="justify-center">
-        <Text class="text-sm text-foreground">{flow.readAllowed() ? "☑" : "☐"} Allow read-only access inside the folder</Text>
+
+  function finishOnboarding() {
+    prefs.setOnboardingCompleted(true);
+    showWelcomeStep.set(false);
+    activeTab.set("guard");
+  }
+
+  if (showWelcomeStep()) {
+    return (
+      <View class="gap-4 p-5 rounded-xl" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
+        <View class="gap-1">
+          <Text class="text-xs font-semibold" style={{ color: c.primary }}>{t("welcomeBadge")}</Text>
+          <Text class="text-lg font-semibold" style={{ color: c.onSurface }}>{t("welcomeTitle")}</Text>
+          <Text class="text-xs" style={{ color: c.muted }}>{t("welcomeSub")}</Text>
+        </View>
+
+        <View class="gap-2">
+          <Text class="text-xs font-semibold" style={{ color: c.secondary }}>{t("chooseLangLabel")}</Text>
+          <View class="flex-row gap-2">
+            <View class="flex-1">
+              <ActionButton label="中文" primary={prefs.language() === "zh-CN"} compact press={() => prefs.setLanguage("zh-CN")} />
+            </View>
+            <View class="flex-1">
+              <ActionButton label="English" primary={prefs.language() === "en"} compact press={() => prefs.setLanguage("en")} />
+            </View>
+          </View>
+        </View>
+
+        <View class="gap-2">
+          <Text class="text-xs font-semibold" style={{ color: c.secondary }}>{t("chooseDeviceModeLabel")}</Text>
+          <View
+            role="button"
+            onPress={() => prefs.setDeviceMode("new")}
+            class="p-3 rounded-xl gap-1"
+            style={{
+              backgroundColor: prefs.deviceMode() === "new" ? c.raised : c.surface,
+              borderColor: prefs.deviceMode() === "new" ? c.primary : c.border,
+              borderWidth: 1,
+            }}
+          >
+            <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>
+              {prefs.deviceMode() === "new" ? "● " : "○ "}{t("deviceModeNew")}
+            </Text>
+            <Text class="text-xs" style={{ color: c.muted }}>{t("deviceModeNewDesc")}</Text>
+          </View>
+          <View
+            role="button"
+            onPress={() => prefs.setDeviceMode("existing")}
+            class="p-3 rounded-xl gap-1"
+            style={{
+              backgroundColor: prefs.deviceMode() === "existing" ? c.raised : c.surface,
+              borderColor: prefs.deviceMode() === "existing" ? c.primary : c.border,
+              borderWidth: 1,
+            }}
+          >
+            <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>
+              {prefs.deviceMode() === "existing" ? "● " : "○ "}{t("deviceModeExisting")}
+            </Text>
+            <Text class="text-xs" style={{ color: c.muted }}>{t("deviceModeExistingDesc")}</Text>
+          </View>
+        </View>
+
+        <View class="flex-row gap-2 pt-1">
+          <View class="flex-1">
+            <ActionButton
+              label={t("startSetupBtn")}
+              primary
+              press={() => {
+                showWelcomeStep.set(false);
+                void flow.discover();
+              }}
+            />
+          </View>
+          <ActionButton label={t("skipToMainBtn")} press={finishOnboarding} />
+        </View>
       </View>
-      {flow.readAllowed() ? <View role="button" onPress={() => flow.sessionTrust.update(value => !value)} style={{ minHeight: 48 }} class="justify-center">
-        <Text class="text-sm text-foreground">{flow.sessionTrust() ? "☑" : "☐"} Trust this folder for the session</Text>
-      </View> : null}
-      <Text class="text-xs text-muted-foreground">{flow.readAllowed() && flow.sessionTrust()
-        ? "Revoke this access any time in Guard. Pausing AI access also ends the trust."
-        : flow.readAllowed() ? "The folder stays in the local service’s folder list until it restarts or you remove it."
-        : "Approve the first read in Guard when the request appears."}</Text>
-    </> : null}
-    {flow.step() === 3 && !flow.completed() ? <Text class="text-sm text-muted-foreground">
-      {flow.busy() ? "Waiting for browser authorization and the first read…" : "Authorize in your default browser. mmmux will verify access by listing the chosen folder."}
-    </Text> : null}
-    {problem() ? <>
-      <Text class="text-sm text-foreground">{problem()!.message}</Text>
-      <Button label={problem()!.action} inactive={flow.busy()} press={() => { void flow.recover(); }} primary />
-      {needsToken() ? <>
-        <Input value={token()} onChange={event => token.set(event.value)} onSubmit={submitToken} masked
-          maxLength={4096} autoCorrect={false} autoComplete="off" autoCapitalize="none" placeholder="Setup token"
-          class="rounded-md bg-secondary p-3 text-foreground" />
-        <Button label="Pair this computer" inactive={flow.busy() || !token().trim()} press={submitToken} />
-        <Button label="Pairing complete · Check again" press={() => { void flow.discover(); }} />
-      </> : null}
-    </> : !flow.completed() ? <Button primary inactive={flow.busy()}
-      label={flow.step() === 1 ? "Check connection" : flow.step() === 2 ? "Choose folder" : "Authorize in browser"}
-      press={() => {
-        if (flow.step() === 1) void flow.discover();
-        else if (flow.step() === 2) void flow.chooseFolder();
-        else flow.authorize();
-      }} /> : <Button label="Open Guard" press={() => section.set("guard")} primary />}
-  </View>;
+    );
+  }
+
+  return (
+    <View class="gap-4 p-5 rounded-xl" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
+      <View class="gap-1">
+        <Text class="text-xs font-semibold" style={{ color: c.primary }}>{t("stepProgress", { n: flow.step() })}</Text>
+        <Text class="text-lg font-semibold" style={{ color: c.onSurface }}>
+          {flow.step() === 1 ? t("step1Title") : flow.step() === 2 ? t("step2Title") : t("step3Title")}
+        </Text>
+      </View>
+
+      {flow.completed() ? (
+        <View class="gap-3">
+          <Text class="text-sm font-semibold" style={{ color: c.done }}>{t("setupDoneBadge")}</Text>
+          {!prefs.githubStarDismissed() ? (
+            <View class="p-3 rounded-xl gap-2" style={{ backgroundColor: c.raised, borderColor: c.border, borderWidth: 1 }}>
+              <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>{t("starTitle")}</Text>
+              <Text class="text-xs" style={{ color: c.muted }}>{t("starDesc")}</Text>
+              <View class="flex-row gap-2">
+                <ActionButton
+                  label={t("starBtn")}
+                  compact
+                  press={() => {
+                    prefs.setGithubStarDismissed(true);
+                    void launchBrowser(flow.result()?.github_url ?? GITHUB_REPO_URL).catch(() => {});
+                  }}
+                />
+              </View>
+            </View>
+          ) : null}
+          <ActionButton label={t("enterAppBtn")} primary press={finishOnboarding} />
+        </View>
+      ) : null}
+
+      {flow.step() === 1 && prefs.deviceMode() === "existing" ? (
+        <View class="p-3 rounded-lg" style={{ backgroundColor: c.raised, borderColor: c.border, borderWidth: 1 }}>
+          <Text class="text-xs" style={{ color: c.secondary }}>{t("existingDeviceNotice")}</Text>
+        </View>
+      ) : null}
+
+      {flow.step() === 1 && flow.busy() ? (
+        <View class="gap-2">
+          <View style={{ backgroundColor: c.raised, height: 14, width: 220, borderRadius: 6 }} />
+          <Text class="text-xs" style={{ color: c.muted }}>{t("checkingEnv")}</Text>
+        </View>
+      ) : null}
+
+      {flow.step() === 1 && !flow.busy() ? (
+        <View class="gap-2">
+          <Text class="text-xs font-semibold" style={{ color: c.secondary }}>{t("detectedAgentsHeading")}</Text>
+          {detected().length ? (
+            <View class="gap-1.5">
+              {detected().slice(0, 6).map((agent) => <AgentRow agent={agent} />)}
+            </View>
+          ) : (
+            <Text class="text-xs" style={{ color: c.muted }}>{t("noAgentsFoundYet")}</Text>
+          )}
+        </View>
+      ) : null}
+
+      {flow.step() === 2 ? (
+        <View class="gap-2">
+          <Text class="text-xs" style={{ color: c.muted }}>{t("folderHint")}</Text>
+          <View role="button" onPress={() => flow.readAllowed.update(value => !value)} style={{ minHeight: 40 }} class="justify-center">
+            <Text class="text-sm" style={{ color: c.onSurface }}>{flow.readAllowed() ? "☑" : "☐"} {t("allowReadLabel")}</Text>
+          </View>
+          {flow.readAllowed() ? (
+            <View role="button" onPress={() => flow.sessionTrust.update(value => !value)} style={{ minHeight: 40 }} class="justify-center">
+              <Text class="text-sm" style={{ color: c.onSurface }}>{flow.sessionTrust() ? "☑" : "☐"} {t("sessionTrustLabel")}</Text>
+            </View>
+          ) : null}
+          <Text class="text-xs" style={{ color: c.muted }}>
+            {flow.readAllowed() && flow.sessionTrust()
+              ? t("trustNoteSession")
+              : flow.readAllowed() ? t("trustNoteKeep") : t("trustNoteGuard")}
+          </Text>
+        </View>
+      ) : null}
+
+      {flow.step() === 3 && !flow.completed() ? (
+        <Text class="text-xs" style={{ color: c.muted }}>
+          {flow.busy() ? t("authorizingHint") : t("authorizeReadyHint")}
+        </Text>
+      ) : null}
+
+      {!flow.completed() && problem() ? (
+        <View class="gap-2">
+          <Text class="text-sm" style={{ color: c.onSurface }}>{problem()!.message}</Text>
+          <ActionButton
+            label={needsToken() ? t("signInWebBtn") : problem()!.action}
+            inactive={flow.busy()}
+            press={() => { void flow.recover(); }}
+            primary
+          />
+          {needsToken() ? (
+            <View class="gap-2 pt-1">
+              <Input
+                value={token()}
+                onChange={event => token.set(event.value)}
+                onSubmit={submitToken}
+                masked
+                maxLength={4096}
+                autoCorrect={false}
+                autoComplete="off"
+                autoCapitalize="none"
+                placeholder={t("pairPlaceholder")}
+                class="rounded-lg p-3"
+                style={{ backgroundColor: c.surface, color: c.onSurface, borderColor: c.border, borderWidth: 1 }}
+              />
+              <View class="flex-row gap-2">
+                <View class="flex-1">
+                  <ActionButton label={t("pairSubmitBtn")} inactive={flow.busy() || !token().trim()} press={submitToken} primary />
+                </View>
+                <ActionButton label={t("recheckBtn")} press={() => { void flow.discover(); }} />
+              </View>
+            </View>
+          ) : null}
+        </View>
+      ) : !flow.completed() ? (
+        <View class="flex-row gap-2">
+          <View class="flex-1">
+            <ActionButton
+              primary
+              inactive={flow.busy()}
+              label={flow.step() === 1 ? t("recheckBtn") : flow.step() === 2 ? t("chooseFolderBtn") : t("authorizeBtn")}
+              press={() => {
+                if (flow.step() === 1) void flow.discover();
+                else if (flow.step() === 2) void flow.chooseFolder();
+                else flow.authorize();
+              }}
+            />
+          </View>
+          <ActionButton label={t("skipToMainBtn")} press={finishOnboarding} />
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function GuardView() {
+  const c = pal();
+  const kill = () => store.killSwitchState();
+  return (
+    <View class="gap-4">
+      <View class="gap-1">
+        <Text class="text-lg font-semibold" style={{ color: c.onSurface }}>{t("guardTitle")}</Text>
+        <Text class="text-xs" style={{ color: c.muted }}>{t("guardSub")}</Text>
+      </View>
+
+      <View class="p-4 rounded-xl gap-3" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
+        <View class="flex-row justify-between items-center gap-3">
+          <View class="gap-1">
+            <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>{machine()}</Text>
+            <Text class="text-xs" style={{ color: c.muted }}>
+              {!connected()
+                ? t("statusDisconnected")
+                : !prefs.publishDevice()
+                  ? t("statusUnpublished")
+                  : kill() === "engaged"
+                    ? t("statusPaused")
+                    : kill() === "unknown"
+                      ? t("statusUnconfirmed")
+                      : t("statusOnline")}
+              {store.relayRttMs() !== null ? ` · ${t("relayRtt")} ${store.relayRttMs()} ms` : ""}
+            </Text>
+          </View>
+          <ActionButton
+            label={kill() === "engaged" ? t("resumeAll") : t("pauseAll")}
+            compact
+            danger={kill() !== "engaged"}
+            primary={kill() === "engaged"}
+            inactive={store.killSwitchBusy()}
+            press={() => {
+              const nextEngaged = kill() !== "engaged";
+              prefs.setPublishDevice(!nextEngaged);
+              void store.setKillSwitchViaIpc(nextEngaged);
+            }}
+          />
+        </View>
+        {store.fullAccessEnabled() ? (
+          <Text class="text-xs font-medium" style={{ color: c.alert }}>{t("fullAccessActive")}</Text>
+        ) : (
+          <Text class="text-xs font-medium" style={{ color: c.done }}>{t("sandboxActive")}</Text>
+        )}
+        {store.killSwitchMutationError() ? <Text class="text-xs" style={{ color: c.alert }}>{store.killSwitchMutationError()}</Text> : null}
+      </View>
+
+      <View class="flex-row gap-2">
+        <ActionButton
+          label={t("enableNotifyBtn")}
+          compact
+          press={() => {
+            void Notifications.requestPermission().then(permission => {
+              notificationHelp.set(permission === "granted" ? t("notifyGranted") : t("notifyDenied"));
+            }, () => notificationHelp.set(t("notifyUnavailable")));
+          }}
+        />
+        {!connected() ? <ActionButton label={t("reconnect")} compact press={() => { void connect(true).catch(() => {}); }} /> : null}
+      </View>
+      {notificationHelp() ? <Text class="text-xs" style={{ color: c.muted }}>{notificationHelp()}</Text> : null}
+
+      <ApprovalPanel
+        pending={store.approvalQueue()}
+        settled={store.recentApprovals()}
+        tasks={store.trayTasks()}
+        trusted={store.trustedFolders()}
+        focused={focused()}
+        paused={kill() !== "resumed"}
+        busy={store.approvalBusy()}
+        machine={machine}
+        notices={notices}
+        decide={(decision, id) => { void store.submitDecisionViaIpc(decision, id); }}
+        revoke={() => { void store.revokeAllTrust(); }}
+      />
+      {store.ipcErrorMessage() ? <Text class="text-xs" style={{ color: c.alert }}>{store.ipcErrorMessage()}</Text> : null}
+    </View>
+  );
+}
+
+function PermissionsView() {
+  const c = pal();
+  return (
+    <View class="gap-4">
+      <View class="gap-1">
+        <Text class="text-lg font-semibold" style={{ color: c.onSurface }}>{t("permTitle")}</Text>
+        <Text class="text-xs" style={{ color: c.muted }}>{t("permSub")}</Text>
+      </View>
+
+      <View class="gap-2">
+        <Text class="text-xs font-semibold" style={{ color: c.secondary }}>{t("permSwitchesHeading")}</Text>
+        <SwitchRow
+          title={t("swPublishDeviceTitle")}
+          desc={t("swPublishDeviceDesc")}
+          value={prefs.publishDevice()}
+          onToggle={togglePublishDevice}
+        />
+        <SwitchRow
+          title={t("swPublishActivityTitle")}
+          desc={t("swPublishActivityDesc")}
+          value={prefs.publishAgentActivity()}
+          onToggle={(next) => prefs.setPublishAgentActivity(next)}
+        />
+        <SwitchRow
+          title={t("swNewDeviceApprovalTitle")}
+          desc={t("swNewDeviceApprovalDesc")}
+          value={prefs.requireNewDeviceApproval()}
+          onToggle={(next) => prefs.setRequireNewDeviceApproval(next)}
+        />
+      </View>
+
+      <View class="p-4 rounded-xl flex-row justify-between items-center gap-3" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
+        <View class="gap-1 flex-1">
+          <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>{t("securityModeHeading")}</Text>
+          <Text class="text-xs" style={{ color: store.fullAccessEnabled() ? c.alert : c.done }}>
+            {store.fullAccessEnabled() ? t("fullAccessActive") : t("sandboxActive")}
+          </Text>
+        </View>
+        <ActionButton
+          label={t("manageInWebBtn")}
+          compact
+          press={() => { void launchBrowser(flow.result()?.devices_url ?? WEB_DEVICES_URL).catch(() => {}); }}
+        />
+      </View>
+
+      <View class="gap-2">
+        <View class="flex-row justify-between items-center">
+          <Text class="text-xs font-semibold" style={{ color: c.secondary }}>
+            {t("foldersHeading")} ({store.authorizedFolders().length})
+          </Text>
+          <ActionButton label={t("addFolderBtn")} compact primary inactive={folderBusy()} press={() => { void addFolderFromFinder(); }} />
+        </View>
+        {folderError() ? <Text class="text-xs" style={{ color: c.alert }}>{folderError()}</Text> : null}
+        {store.authorizedFolders().length ? (
+          <View class="gap-1.5">
+            {store.authorizedFolders().map((folder) => (
+              <View
+                class="flex-row justify-between items-center gap-2 px-3 py-2 rounded-lg"
+                style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
+              >
+                <Text class="text-xs flex-1" style={{ color: c.onSurface }}>{folder}</Text>
+                <ActionButton
+                  label={t("removeFolderBtn")}
+                  compact
+                  inactive={folderBusy()}
+                  press={() => { void removeAuthorizedFolder(folder); }}
+                />
+              </View>
+            ))}
+          </View>
+        ) : (
+          <View class="p-3 rounded-lg" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
+            <Text class="text-xs" style={{ color: c.muted }}>{t("noFoldersYet")}</Text>
+          </View>
+        )}
+      </View>
+    </View>
+  );
+}
+
+function AgentsView() {
+  const c = pal();
+  const allAgents = () => flow.result()?.detected_agents ?? [];
+  const cliAgents = () => allAgents().filter((a) => a.kind === "cli");
+  const desktopAgents = () => allAgents().filter((a) => a.kind !== "cli");
+
+  return (
+    <View class="gap-4">
+      <View class="flex-row justify-between items-center gap-2">
+        <View class="gap-1 flex-1">
+          <Text class="text-lg font-semibold" style={{ color: c.onSurface }}>{t("agentsTitle")}</Text>
+          <Text class="text-xs" style={{ color: c.muted }}>{t("agentsSub")}</Text>
+        </View>
+        <ActionButton label={t("rescanAgentsBtn")} compact inactive={flow.busy()} press={() => { void flow.discover(); }} />
+      </View>
+
+      <View class="gap-2">
+        <Text class="text-xs font-semibold" style={{ color: c.secondary }}>{t("cliAgentsHeading")}</Text>
+        {cliAgents().length ? (
+          <View class="gap-1.5">{cliAgents().map((agent) => <AgentRow agent={agent} />)}</View>
+        ) : (
+          <Text class="text-xs" style={{ color: c.muted }}>{t("noAgentsFoundYet")}</Text>
+        )}
+      </View>
+
+      <View class="gap-2">
+        <Text class="text-xs font-semibold" style={{ color: c.secondary }}>{t("desktopAppsHeading")}</Text>
+        {desktopAgents().length ? (
+          <View class="gap-1.5">{desktopAgents().map((agent) => <AgentRow agent={agent} />)}</View>
+        ) : null}
+      </View>
+
+      <View class="pt-1">
+        <ActionButton
+          label={t("openWebConnectionsBtn")}
+          press={() => { void launchBrowser(flow.result()?.connections_url ?? WEB_CONNECTIONS_URL).catch(() => {}); }}
+        />
+      </View>
+    </View>
+  );
+}
+
+function SettingsView() {
+  const c = pal();
+  return (
+    <View class="gap-4">
+      <View class="gap-1">
+        <Text class="text-lg font-semibold" style={{ color: c.onSurface }}>{t("settingsTitle")}</Text>
+        <Text class="text-xs" style={{ color: c.muted }}>{t("settingsSub")}</Text>
+      </View>
+
+      <View class="p-4 rounded-xl gap-3" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
+        <Text class="text-xs font-semibold" style={{ color: c.secondary }}>{t("chooseLangLabel")}</Text>
+        <View class="flex-row gap-2">
+          <View class="flex-1">
+            <ActionButton label="中文" compact primary={prefs.language() === "zh-CN"} press={() => prefs.setLanguage("zh-CN")} />
+          </View>
+          <View class="flex-1">
+            <ActionButton label="English" compact primary={prefs.language() === "en"} press={() => prefs.setLanguage("en")} />
+          </View>
+        </View>
+
+        <Text class="text-xs font-semibold pt-1" style={{ color: c.secondary }}>{t("themeLabel")}</Text>
+        <View class="flex-row gap-2">
+          <View class="flex-1">
+            <ActionButton label={t("themeLight")} compact primary={prefs.theme() === "light"} press={() => prefs.setTheme("light")} />
+          </View>
+          <View class="flex-1">
+            <ActionButton label={t("themeDark")} compact primary={prefs.theme() === "dark"} press={() => prefs.setTheme("dark")} />
+          </View>
+        </View>
+      </View>
+
+      <View class="gap-2">
+        <ActionButton
+          label={t("rerunOnboardingBtn")}
+          press={() => {
+            showWelcomeStep.set(true);
+            activeTab.set("setup");
+          }}
+        />
+        <ActionButton
+          label={t("openWebConsoleBtn")}
+          press={() => { void launchBrowser(flow.result()?.devices_url ?? WEB_DEVICES_URL).catch(() => {}); }}
+        />
+        <ActionButton
+          label={t("githubRepoBtn")}
+          primary
+          press={() => { void launchBrowser(flow.result()?.github_url ?? GITHUB_REPO_URL).catch(() => {}); }}
+        />
+      </View>
+
+      <Text class="text-xs" style={{ color: c.muted }}>{t("versionLabel")} v26.1228.8</Text>
+    </View>
+  );
+}
+
+function SidebarItem(props: { tab: MainTab; label: string; badgeText?: string }) {
+  const c = pal();
+  const selected = () => activeTab() === props.tab;
+  return (
+    <View
+      role="button"
+      onPress={() => activeTab.set(props.tab)}
+      class="flex-row justify-between items-center px-3 py-2.5 rounded-lg"
+      style={{
+        backgroundColor: selected() ? c.panel : "transparent",
+        borderColor: selected() ? c.border : "transparent",
+        borderWidth: 1,
+      }}
+    >
+      <Text class="text-sm font-medium" style={{ color: selected() ? c.onSurface : c.secondary }}>
+        {props.label}
+      </Text>
+      {props.badgeText ? (
+        <View class="rounded-full px-2 py-0.5" style={{ backgroundColor: c.alert }}>
+          <Text class="text-xs font-semibold" style={{ color: c.onPrimary }}>{props.badgeText}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
 }
 
 export function TrayApp() {
@@ -159,50 +716,108 @@ export function TrayApp() {
     Application.setQuitMode("explicit");
     const stopOpen = UrlScheme.on("open", ({ url }) => { const id = locateApproval(url); if (id) showGuard(id); });
     const stopNotice = Notifications.on("press", ({ id }) => { if (/^apr_[1-9][0-9]{0,19}$/.test(id)) showGuard(id); });
-    Promise.resolve().then(() => { void connect().catch(() => {}); void flow.discover(); });
+    Promise.resolve().then(async () => {
+      await prefs.hydrate();
+      void connect().catch(() => {});
+      await flow.discover();
+      const disc = flow.result();
+      if (disc?.preferences) {
+        prefs.apply(disc.preferences as Partial<TrayPreferencesData>);
+      }
+      if (!prefs.onboardingCompleted() && !disc?.paired) {
+        showWelcomeStep.set(true);
+        activeTab.set("setup");
+      } else {
+        showWelcomeStep.set(false);
+        activeTab.set("guard");
+      }
+    });
     return () => { stopOpen(); stopNotice(); streamGeneration++; stopStream?.(); flow.cancel(); notices.reset(); };
   });
+
   effect(() => {
+    const c = pal();
     const reveal = () => { open.set(true); Window.get("mmmux")?.focus(); };
-    Tray.set({ title: badge() ? [{ text: "mmmux " }, { text: "●", color: palette.alert }] : [{ text: "mmmux" }],
-      tooltip: badge() ? "mmmux approvals waiting" : "mmmux", onClick: reveal,
-      menu: [{ label: "Open mmmux", onSelect: reveal }, { role: "quit" }],
+    const paused = !prefs.publishDevice() || store.killSwitchState() === "engaged";
+    Tray.set({
+      title: badge()
+        ? [{ text: "mmmux " }, { text: "●", color: c.alert }]
+        : paused
+          ? [{ text: "mmmux · " }, { text: prefs.language() === "zh-CN" ? "暂停" : "paused", color: c.muted }]
+          : [{ text: "mmmux" }],
+      tooltip: badge() ? t("trayApprovalsWaiting") : "mmmux",
+      onClick: reveal,
+      menu: [
+        { label: t("trayOpen"), onSelect: reveal },
+        {
+          label: prefs.publishDevice() ? t("trayPausePublish") : t("trayResumePublish"),
+          onSelect: () => togglePublishDevice(!prefs.publishDevice()),
+        },
+        {
+          label: t("trayOpenWeb"),
+          onSelect: () => { void launchBrowser(WEB_DEVICES_URL).catch(() => {}); },
+        },
+        { role: "quit" },
+      ],
     });
   });
+
   effect(() => { void Storage.setItem("onboarding-funnel-v2", JSON.stringify(flow.events())).catch(() => {}); });
-  const kill = () => store.killSwitchState();
-  return <Window id="mmmux" title="mmmux" open={open()} onOpenChange={event => open.set(event.open)} defaultSize={{ width: 480, height: 650 }}>
-    <View class="flex-1 gap-3 p-4" style={{ backgroundColor: palette.surface }}>
-      <View class="flex-row justify-between items-center">
-        <View>
-          <Text class="text-lg font-semibold text-foreground">mmmux</Text>
-          <Text class="text-xs text-muted-foreground">{kill() === "engaged" ? "AI access paused" : kill() === "unknown" ? "Access unconfirmed" : "Local service connected"}</Text>
+
+  const c = pal();
+  return (
+    <Window
+      id="mmmux"
+      title="MMmux"
+      open={open()}
+      onOpenChange={event => open.set(event.open)}
+      defaultSize={{ width: 780, height: 580 }}
+    >
+      <View class="flex-1 flex-row" style={{ backgroundColor: c.surface }}>
+        <View
+          class="p-3 justify-between"
+          style={{ width: 204, backgroundColor: c.chrome, borderRightColor: c.border, borderRightWidth: 1 }}
+        >
+          <View class="gap-4">
+            <View class="px-2 pt-1 gap-1">
+              <Text class="text-base font-bold" style={{ color: c.onSurface }}>{t("appName")}</Text>
+              <Text class="text-xs" style={{ color: connected() && prefs.publishDevice() ? c.done : c.muted }}>
+                ● {connected() ? (prefs.publishDevice() ? t("statusOnline") : t("statusUnpublished")) : t("statusDisconnected")}
+              </Text>
+            </View>
+            <View class="gap-1">
+              <SidebarItem tab="guard" label={t("navGuard")} badgeText={badge() ? String(badge()) : undefined} />
+              <SidebarItem tab="permissions" label={t("navPermissions")} />
+              <SidebarItem tab="agents" label={t("navAgents")} />
+              <SidebarItem tab="settings" label={t("navSettings")} />
+              {activeTab() === "setup" ? <SidebarItem tab="setup" label={t("navSetup")} /> : null}
+            </View>
+          </View>
+
+          <View class="gap-2">
+            {!connected() ? (
+              <ActionButton label={t("reconnect")} compact press={() => { void connect(true).catch(() => {}); }} />
+            ) : null}
+            <ActionButton
+              label={t("trayOpenWeb")}
+              compact
+              press={() => { void launchBrowser(WEB_DEVICES_URL).catch(() => {}); }}
+            />
+          </View>
         </View>
-        <Button label={kill() === "engaged" ? "Resume AI access" : "Pause all AI access"}
-          inactive={store.killSwitchBusy()} press={() => { void store.setKillSwitchViaIpc(kill() !== "engaged"); }} />
+
+        <Scroll class="flex-1">
+          <View class="p-5">
+            {activeTab() === "setup" ? <SetupView /> : null}
+            {activeTab() === "guard" ? <GuardView /> : null}
+            {activeTab() === "permissions" ? <PermissionsView /> : null}
+            {activeTab() === "agents" ? <AgentsView /> : null}
+            {activeTab() === "settings" ? <SettingsView /> : null}
+          </View>
+        </Scroll>
       </View>
-      {store.relayRttMs() !== null ? <Text class="text-xs text-muted-foreground">Relay RTT: {store.relayRttMs()} ms</Text> : null}
-      {store.fullAccessEnabled() ? <Text class="text-xs font-medium text-destructive">Full Access (Unsandboxed) Active</Text> : null}
-      {store.killSwitchMutationError() ? <Text class="text-xs text-destructive">{store.killSwitchMutationError()}</Text> : null}
-      <View class="flex-row gap-2">
-        <Button label="Setup" primary={section() === "setup"} press={() => section.set("setup")} />
-        <Button label={badge() ? "Guard · " + badge() : "Guard"} primary={section() === "guard"} press={() => section.set("guard")} />
-        {!connected() ? <Button label="Reconnect" press={() => { void connect().catch(() => {}); }} /> : null}
-      </View>
-      {section() === "setup" ? <Setup /> : <>
-        <Button label="Enable system notifications" press={() => {
-          void Notifications.requestPermission().then(permission => {
-            notificationHelp.set(permission === "granted" ? "System notifications enabled" : "Review mmmux notifications in System Settings.");
-          }, () => notificationHelp.set("System notifications unavailable. Guard and the menu bar still show approvals."));
-        }} />
-        {notificationHelp() ? <Text class="text-xs text-muted-foreground">{notificationHelp()}</Text> : null}
-        <ApprovalPanel pending={store.approvalQueue()} settled={store.recentApprovals()} tasks={store.trayTasks()} trusted={store.trustedFolders()}
-          focused={focused()} paused={kill() !== "resumed"} busy={store.approvalBusy()} machine={machine} notices={notices}
-          decide={(decision, id) => { void store.submitDecisionViaIpc(decision, id); }} revoke={() => { void store.revokeAllTrust(); }} />
-        {store.ipcErrorMessage() ? <Text class="text-xs text-destructive">{store.ipcErrorMessage()}</Text> : null}
-      </>}
-    </View>
-  </Window>;
+    </Window>
+  );
 }
 
 mount(TrayApp);

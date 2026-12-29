@@ -194,17 +194,179 @@ fn discovered_clients(home: &Path) -> Vec<&'static str> {
     clients
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct TrayPreferences {
+    language: String,
+    theme: String,
+    publish_device: bool,
+    publish_agent_activity: bool,
+    require_new_device_approval: bool,
+    onboarding_completed: bool,
+    device_mode: String,
+    github_star_dismissed: bool,
+}
+
+impl Default for TrayPreferences {
+    fn default() -> Self {
+        let lang_env = std::env::var("LANG")
+            .or_else(|_| std::env::var("LC_ALL"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let language = if lang_env.starts_with("zh") {
+            "zh-CN".to_owned()
+        } else {
+            "en".to_owned()
+        };
+        Self {
+            language,
+            theme: "light".to_owned(),
+            publish_device: true,
+            publish_agent_activity: true,
+            require_new_device_approval: true,
+            onboarding_completed: false,
+            device_mode: "new".to_owned(),
+            github_star_dismissed: false,
+        }
+    }
+}
+
+fn preferences_path() -> Result<std::path::PathBuf, String> {
+    Ok(home_dir()?.join(".mmmux").join("tray-preferences.json"))
+}
+
+fn load_preferences() -> TrayPreferences {
+    let Ok(path) = preferences_path() else {
+        return TrayPreferences::default();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<TrayPreferences>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_preferences(prefs: &TrayPreferences) -> Result<(), String> {
+    let path = preferences_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create prefs dir: {e}"))?;
+    }
+    let body = serde_json::to_string_pretty(prefs).map_err(|e| format!("serialize prefs: {e}"))?;
+    std::fs::write(&path, body).map_err(|e| format!("write prefs: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn find_cli_binary(home: &Path, bin: &str) -> Option<String> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.as_os_str().is_empty() {
+                dirs.push(dir);
+            }
+        }
+    }
+    for extra in [
+        std::path::PathBuf::from("/opt/homebrew/bin"),
+        std::path::PathBuf::from("/usr/local/bin"),
+        home.join(".local/bin"),
+        home.join(".cargo/bin"),
+        home.join(".npm-global/bin"),
+    ] {
+        if !dirs.contains(&extra) {
+            dirs.push(extra);
+        }
+    }
+    for dir in dirs {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn detected_agents(home: &Path) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (id, name, bin) in [
+        ("claude-code", "Claude Code", "claude"),
+        ("codex-cli", "Codex CLI", "codex"),
+        ("gemini-cli", "Gemini CLI", "gemini"),
+        ("opencode", "OpenCode", "opencode"),
+        ("aider", "Aider", "aider"),
+        ("goose", "Goose", "goose"),
+    ] {
+        let found = find_cli_binary(home, bin);
+        out.push(json!({
+            "id": id,
+            "name": name,
+            "kind": "cli",
+            "available": found.is_some(),
+            "path": found,
+        }));
+    }
+    for (id, name, app) in [
+        ("claude-desktop", "Claude", "Claude.app"),
+        ("chatgpt-desktop", "ChatGPT", "ChatGPT.app"),
+        ("codex-desktop", "Codex", "Codex.app"),
+        ("cursor", "Cursor", "Cursor.app"),
+        ("vscode", "VS Code", "Visual Studio Code.app"),
+        ("windsurf", "Windsurf", "Windsurf.app"),
+        ("zed", "Zed", "Zed.app"),
+    ] {
+        let sys = Path::new("/Applications").join(app);
+        let usr = home.join("Applications").join(app);
+        let found = if sys.is_dir() {
+            Some(sys.to_string_lossy().into_owned())
+        } else if usr.is_dir() {
+            Some(usr.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        out.push(json!({
+            "id": id,
+            "name": name,
+            "kind": "desktop",
+            "available": found.is_some(),
+            "path": found,
+        }));
+    }
+    let ext_installed = discovered_clients(home)
+        .iter()
+        .any(|c| *c == "mmmux browser extension");
+    out.push(json!({
+        "id": "mmmux-extension",
+        "name": "MMmux Browser Extension",
+        "kind": "extension",
+        "available": ext_installed,
+        "path": Value::Null,
+    }));
+    out
+}
+
 async fn discover() -> Result<(), String> {
     let home = home_dir()?;
-    let paired = CloudCredentials::load(&CloudCredentials::path()?)
-        .map_err(|_| "pairing_invalid".to_owned())?
-        .is_some();
+    let creds = CloudCredentials::load(&CloudCredentials::path()?)
+        .map_err(|_| "pairing_invalid".to_owned())?;
+    let paired = creds.is_some();
     let clients = discovered_clients(&home);
+    let agents = detected_agents(&home);
     let daemon_running = daemon().await.is_ok();
-    emit(
-        &json!({"clients": clients, "machine": hostname(), "paired": paired, "daemon_running": daemon_running,
-        "connections_url": format!("{BRAND_CONSOLE_ORIGIN}/connections")}),
-    )
+    let preferences = load_preferences();
+    emit(&json!({
+        "clients": clients,
+        "detected_agents": agents,
+        "machine": hostname(),
+        "paired": paired,
+        "daemon_running": daemon_running,
+        "connections_url": format!("{BRAND_CONSOLE_ORIGIN}/connections"),
+        "devices_url": format!("{BRAND_CONSOLE_ORIGIN}/devices"),
+        "github_url": "https://github.com/mmmux/mmmux",
+        "preferences": preferences,
+    }))
 }
 
 fn random_url_token() -> Result<String, String> {
@@ -407,6 +569,14 @@ pub async fn run(args: &[String]) -> ExitCode {
             watch(command == "watch-or-serve").await
         }
         [command] if command == "discover" => discover().await,
+        [command] if command == "preferences-get" => emit(&json!({"preferences": load_preferences()})),
+        [command] if command == "preferences-set" => match input().and_then(|raw| {
+            serde_json::from_str::<TrayPreferences>(&raw)
+                .map_err(|_| "invalid preferences payload".into())
+        }) {
+            Ok(prefs) => save_preferences(&prefs).and_then(|()| emit(&json!({"preferences": prefs}))),
+            Err(error) => Err(error),
+        },
         [command] if command == "pair" => pair().await,
         [command] if command == "folder" => {
             folder_panel::pick().and_then(|path| emit(&json!({"folder":path})))

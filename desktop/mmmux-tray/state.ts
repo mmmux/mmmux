@@ -162,6 +162,10 @@ export interface IpcMethodMap {
     params: { path: string };
     result: { added: boolean; canonical_path: string; authorized_workspaces: string[] };
   };
+  "workspaces.revoke": {
+    params: { path: string };
+    result: { revoked: boolean; canonical_path?: string; authorized_workspaces: string[] };
+  };
   "tray.trust_folder": { params: { path: string }; result: { folder: string } };
   "guard.list_pending": {
     params: { now_unix?: number };
@@ -388,6 +392,13 @@ export function createInMemoryDaemonIpcTransport(): IpcTransport {
             workspaces.push(path);
           }
           return ok({ added, canonical_path: path, authorized_workspaces: [...workspaces] });
+        }
+        case "workspaces.revoke": {
+          const path = String(req.params?.path ?? "").trim();
+          const idx = workspaces.indexOf(path);
+          const revoked = idx !== -1;
+          if (revoked) workspaces.splice(idx, 1);
+          return ok({ revoked, canonical_path: path, authorized_workspaces: [...workspaces] });
         }
         case "guard.list_pending":
           return ok({ pending: [...pending] });
@@ -1026,6 +1037,11 @@ export function createTrayStore(
       const res = await ipcClient.call("workspaces.add", { path });
       authorizedFolders.set(res.authorized_workspaces);
       ipcLastMethod.set("workspaces.add");
+    },
+    async removeFolderViaIpc(path: string) {
+      const res = await ipcClient.call("workspaces.revoke", { path });
+      authorizedFolders.set(res.authorized_workspaces);
+      ipcLastMethod.set("workspaces.revoke");
     },
     async setKillSwitchViaIpc(engaged: boolean) {
       const reqSeq = issueSeq();

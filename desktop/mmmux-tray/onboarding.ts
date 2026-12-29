@@ -4,12 +4,24 @@ import { callBridge, launchBrowser, streamBridge } from "./native";
 export const funnelStages = ["install", "device_registered", "folder_selected", "oauth_completed", "first_read_success"] as const;
 export type FunnelStage = typeof funnelStages[number];
 
+export interface DetectedAgent {
+  id: string;
+  name: string;
+  kind: "cli" | "desktop" | "extension";
+  available: boolean;
+  path?: string | null;
+}
+
 export interface Discovery {
   clients: string[];
+  detected_agents?: DetectedAgent[];
   machine: string;
   paired: boolean;
   daemon_running: boolean;
   connections_url: string;
+  devices_url?: string;
+  github_url?: string;
+  preferences?: Record<string, unknown>;
 }
 export type OAuthProgress = "oauth_completed" | "first_read_success";
 type OAuthTiming = { stage_elapsed_ms: number[]; onboarding_elapsed_ms: number; uploaded_stages: number };

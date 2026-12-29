@@ -134,13 +134,25 @@ test("user can approve while motion is in flight | Given a ready queue and indep
   expect(store.killSwitchState()).toBe("engaged");
 });
 
-test("user can open Guard while setup is checking | Given the native tray entry and no packaged executable | When switching from setup to Guard | Then the tray keeps access unconfirmed and displays the approval queue", async () => {
+test("user can navigate full bilingual Mac desktop UI from welcome to Guard, Permissions, Agents, and Settings | Given the upgraded nsh tray app | When switching tabs, toggling the 3 privacy/approval switches, and switching language | Then every screen renders cleanly and reacts immediately", async () => {
   const app = await open("./Tray.tsx");
-  expect(app.texts()).toContain("Find your AI and local service");
-  expect(app.texts()).toContain("Access unconfirmed");
-  await app.press("Guard");
+  expect(app.texts()).toContain("欢迎使用 MMmux");
+  expect(app.texts()).toContain("中文");
+  expect(app.texts()).toContain("English");
+  await app.press("概览与审批");
   expect(app.texts()).toContain("Needs input");
   expect(app.texts()).toContain("Working");
   expect(app.texts()).toContain("Done");
   expect(app.texts()).toContain("No approvals waiting");
+  await app.press("权限与安全");
+  expect(app.texts()).toContain("允许发布当前设备");
+  expect(app.texts()).toContain("允许发布 Agent 活动");
+  expect(app.texts()).toContain("新设备连接需要审批");
+  await app.press("本机 Agent");
+  expect(app.texts()).toContain("本机 CLI Agent");
+  await app.press("设置");
+  expect(app.texts()).toContain("GitHub 开源仓库 · 去点 Star");
+  await app.press("English");
+  expect(app.texts()).toContain("Settings");
+  expect(app.texts()).toContain("GitHub Repository · Star");
 });
