@@ -513,3 +513,56 @@ test("user distinguishes Auto ON from Auto OFF on the collapsed floating HUD han
   assert.equal(ui.handle.className, "handle auto-on");
   assert.equal(ui.handle.getAttribute("data-auto"), "on");
 });
+
+test("user sees mmmux branding and no idle status dot on the floating HUD | Given real HUD scripts and the floating HUD shadow DOM | When rendering state across idle, done, working, blocked, and offline | Then status reads mmmux ● without Herdr ●, shadow CSS hides handle::after until active or alert classes match, and data-dot matches each state", () => {
+  const hudCtx = vm.createContext({ globalThis: null, Date, Number, String, Boolean, Object, Array });
+  hudCtx.globalThis = hudCtx;
+  for (const rel of [
+    "../extension/content/hud/state-view.js",
+    "../extension/content/hud/tooltip.js",
+    "../extension/content/hud/renderer.js",
+    "../extension/content/hud/hud.js",
+  ]) {
+    const src = readFileSync(new URL(rel, import.meta.url), "utf8");
+    vm.runInContext(src, hudCtx);
+  }
+  const statusEl = { textContent: "", title: "" };
+  hudCtx.H2W_HUD.updateReadonlyHud(statusEl, {
+    state: "idle",
+    labels: {
+      ...SAMPLE_LABELS,
+      states: { idle: "Idle", done: "Done", working: "Working", blocked: "Blocked", ready: "Ready", offline: "Offline" },
+    },
+  });
+  assert.match(statusEl.textContent, /^mmmux ● /);
+  assert.doesNotMatch(statusEl.textContent, /Herdr ●/);
+
+  const { paintPageHud, ensurePageHud } = createHudHarness();
+  const ui = ensurePageHud();
+  const html = ui.host.shadowRoot.innerHTML;
+  assert.match(html, /\.handle::after\s*\{[^}]*opacity:\s*0;\s*transform:\s*scale\(0\.6\);\s*pointer-events:\s*none;/);
+  assert.match(html, /\.dock:has\(\.working,\s*\.waiting,\s*\.blocked,\s*\.recovering,\s*\.failed\)\s*\.handle::after\s*\{\s*opacity:\s*1;\s*transform:\s*scale\(1\);\s*\}/);
+
+  const cases = [
+    { state: "idle", runtime: true, dot: "hidden" },
+    { state: "done", runtime: true, dot: "hidden" },
+    { state: "working", runtime: true, dot: "working" },
+    { state: "blocked", runtime: true, dot: "blocked" },
+    { state: "idle", runtime: false, dot: "failed" },
+  ];
+  for (const c of cases) {
+    paintPageHud({
+      hud: {
+        ok: true,
+        labels: SAMPLE_LABELS,
+        state: c.state,
+        enabled: false,
+        effective_enabled: false,
+        bound: true,
+        bound_workspace_count: 1,
+        runtime_available: c.runtime,
+      },
+    });
+    assert.equal(ui.handle.getAttribute("data-dot"), c.dot, `state=${c.state} runtime=${c.runtime}`);
+  }
+});

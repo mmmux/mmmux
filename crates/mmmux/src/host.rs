@@ -8214,6 +8214,7 @@ where
                             None
                         };
 
+                        let refused_before_exec = blocked.is_some() || post_hold_refusal.is_some();
                         let reply = if let Some(refused) = blocked.or(post_hold_refusal) {
                             if let Some(g) = wss_dedupe_guard.take() {
                                 g.abort_pre_send();
@@ -8619,6 +8620,9 @@ where
                         {
                             g.complete(result.clone(), unix_now());
                         }
+                        rt_clone
+                            .ipc_state
+                            .record_mcp_activity(is_mutating_call && !refused_before_exec);
                         let _ = out_tx_task.send(reply).await;
                     });
                 } else if let Ok(frame_v2) = decode_frame(&txt, ConnectMode::ManagedCloud) {

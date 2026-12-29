@@ -881,6 +881,15 @@ async fn push_mcp_activity_tracks_real_call_and_mutation_counters() {
     assert_eq!(act3["mcp_call_seq"], 3);
     assert_eq!(act3["mcp_mutation_seq"], 1);
 
+    daemon_rt.ipc_state.record_mcp_activity(false);
+    daemon_rt.ipc_state.record_mcp_activity(true);
+    fetch_act().await;
+    let act4: Value =
+        serde_json::from_str(rx.recv().await.unwrap()["body"].as_str().unwrap()).unwrap();
+    assert_eq!(act4["mcp_call_seq"], 5);
+    assert_eq!(act4["mcp_mutation_seq"], 2);
+    assert_eq!(daemon_rt.ipc_state.drain_local_audit_events(16).len(), 3);
+
     ipc_handle.shutdown().await;
     let _ = fs::remove_dir_all(&dir);
 }

@@ -384,18 +384,22 @@ impl DaemonIpcState {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn push_local_audit_event(&self, ev: mmmux_proto::orchestration::LocalAuditEventV2) {
+    pub fn record_mcp_activity(&self, is_mutating: bool) {
         let now_ms = now_unix_ms();
         self.mcp_call_seq
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.last_mcp_call_at_ms
             .store(now_ms, std::sync::atomic::Ordering::Release);
-        if is_mutating_mcp_audit_event(&ev) {
+        if is_mutating {
             self.mcp_mutation_seq
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.last_mcp_mutation_at_ms
                 .store(now_ms, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    pub fn push_local_audit_event(&self, ev: mmmux_proto::orchestration::LocalAuditEventV2) {
+        self.record_mcp_activity(is_mutating_mcp_audit_event(&ev));
         if let Ok(mut q) = self.local_audit_queue.lock() {
             while q.len() >= 256 {
                 q.pop_front();
