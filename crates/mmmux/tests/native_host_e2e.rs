@@ -600,3 +600,160 @@ async fn extension_host_stream_wire_message_matches_local_auth_handshake() {
     ipc_handle.shutdown().await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn extension_host_boot_id_is_stable_across_contexts_and_advances_on_socket_rebuild() {
+    let dir = temp_dir("mm_nh_boot_id");
+    let config_dir = dir.join("cfg");
+    fs::create_dir_all(&config_dir).unwrap();
+    let sock_path = dir.join("mmmuxd.sock");
+
+    let fake_hc = dir.join("hc");
+    fs::write(
+        &fake_hc,
+        "#!/bin/sh\nif [ \"$1\" = \"ls\" ]; then\n  echo '{\"machines\":[],\"terminals\":[]}'\n  exit 0\nfi\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&fake_hc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let origin = "chrome-extension://knpdclpdbbikgedpcclpmegmhgkifpgo/".to_owned();
+    let make_ctx = |sp: PathBuf| {
+        Arc::new(NativeHostContext {
+            config_dir: config_dir.clone(),
+            socket_path: sp,
+            caller_origin: Some(origin.clone()),
+            allowed_origins: vec![origin.clone()],
+            hc_binary: Some(fake_hc.display().to_string()),
+        })
+    };
+
+    // Part A: Live daemon IPC returns identical boot_id across two independent contexts
+    // (short /push/state host vs long /push/events stream host) and advances on restart.
+    let daemon_rt_1 = Arc::new(HostV2Runtime::new(
+        CrossDevicePoolSlot::default(),
+        Some("dev_boot1".to_owned()),
+    ));
+    let ipc_1 = IpcServer::bind_unix(&sock_path, Arc::clone(&daemon_rt_1.ipc_state))
+        .await
+        .unwrap()
+        .spawn();
+
+    let ctx_state = make_ctx(sock_path.clone());
+    let ctx_stream = make_ctx(sock_path.clone());
+    let streams_a = Arc::new(Mutex::new(HashMap::new()));
+    let streams_b = Arc::new(Mutex::new(HashMap::new()));
+    let (tx_a, mut rx_a) = mpsc::unbounded_channel::<Value>();
+    let (tx_b, mut rx_b) = mpsc::unbounded_channel::<Value>();
+
+    dispatch_native_message(
+        &ctx_state,
+        &streams_a,
+        &tx_a,
+        json!({ "type": "request", "request_id": "boot_state_1", "method": "GET", "path": "/push/state" }),
+    )
+    .await;
+    let state_resp_1 = rx_a.recv().await.unwrap();
+    let state_body_1: Value = serde_json::from_str(state_resp_1["body"].as_str().unwrap()).unwrap();
+    let boot_id_state = state_body_1["boot_id"].as_str().unwrap().to_owned();
+    assert!(boot_id_state.starts_with("boot_") && boot_id_state.len() == 21);
+
+    dispatch_native_message(
+        &ctx_stream,
+        &streams_b,
+        &tx_b,
+        json!({
+            "type": "stream",
+            "base_url": "http://127.0.0.1:8772",
+            "path": "/push/events?browser_endpoint_ref=be_boot",
+            "timeout_ms": 10000
+        }),
+    )
+    .await;
+    let _open = rx_b.recv().await.unwrap();
+    let hello_chunk = rx_b.recv().await.unwrap();
+    let hello_bytes = BASE64_STANDARD
+        .decode(hello_chunk["chunk_b64"].as_str().unwrap())
+        .unwrap();
+    let hello_text = String::from_utf8(hello_bytes).unwrap();
+    let hello_data = hello_text
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    let hello_json: Value = serde_json::from_str(hello_data).unwrap();
+    assert_eq!(hello_json["boot_id"].as_str().unwrap(), boot_id_state);
+
+    dispatch_native_message(
+        &ctx_stream,
+        &streams_b,
+        &tx_b,
+        json!({ "type": "stream_close", "stream_id": "stream_1" }),
+    )
+    .await;
+    let _ = rx_b.recv().await.unwrap();
+    ipc_1.shutdown().await;
+    let _ = fs::remove_file(&sock_path);
+
+    let daemon_rt_2 = Arc::new(HostV2Runtime::new(
+        CrossDevicePoolSlot::default(),
+        Some("dev_boot1".to_owned()),
+    ));
+    let ipc_2 = IpcServer::bind_unix(&sock_path, Arc::clone(&daemon_rt_2.ipc_state))
+        .await
+        .unwrap()
+        .spawn();
+    dispatch_native_message(
+        &ctx_state,
+        &streams_a,
+        &tx_a,
+        json!({ "type": "request", "request_id": "boot_state_2", "method": "GET", "path": "/push/state" }),
+    )
+    .await;
+    let state_resp_2 = rx_a.recv().await.unwrap();
+    let state_body_2: Value = serde_json::from_str(state_resp_2["body"].as_str().unwrap()).unwrap();
+    let boot_id_restarted = state_body_2["boot_id"].as_str().unwrap().to_owned();
+    assert_ne!(boot_id_restarted, boot_id_state);
+    ipc_2.shutdown().await;
+
+    // Part B: Offline socket inode fallback stays stable across contexts and changes when recreated.
+    let offline_sock = dir.join("offline_mmmuxd.sock");
+    fs::write(&offline_sock, b"sock_v1").unwrap();
+    let ctx_off_1 = make_ctx(offline_sock.clone());
+    let ctx_off_2 = make_ctx(offline_sock.clone());
+    dispatch_native_message(
+        &ctx_off_1,
+        &streams_a,
+        &tx_a,
+        json!({ "type": "request", "request_id": "off_1", "method": "GET", "path": "/push/state" }),
+    )
+    .await;
+    let off_body_1: Value =
+        serde_json::from_str(rx_a.recv().await.unwrap()["body"].as_str().unwrap()).unwrap();
+    dispatch_native_message(
+        &ctx_off_2,
+        &streams_b,
+        &tx_b,
+        json!({ "type": "request", "request_id": "off_2", "method": "GET", "path": "/push/state" }),
+    )
+    .await;
+    let off_body_2: Value =
+        serde_json::from_str(rx_b.recv().await.unwrap()["body"].as_str().unwrap()).unwrap();
+    assert_eq!(off_body_1["boot_id"], off_body_2["boot_id"]);
+
+    // Create a replacement file before renaming so APFS assigns a distinct inode.
+    let offline_sock_next = dir.join("offline_mmmuxd.sock.new");
+    fs::write(&offline_sock_next, b"sock_v2").unwrap();
+    fs::rename(&offline_sock_next, &offline_sock).unwrap();
+    dispatch_native_message(
+        &ctx_off_1,
+        &streams_a,
+        &tx_a,
+        json!({ "type": "request", "request_id": "off_3", "method": "GET", "path": "/push/state" }),
+    )
+    .await;
+    let off_body_3: Value =
+        serde_json::from_str(rx_a.recv().await.unwrap()["body"].as_str().unwrap()).unwrap();
+    assert_ne!(off_body_3["boot_id"], off_body_1["boot_id"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

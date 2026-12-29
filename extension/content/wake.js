@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.10";
+const H2W_CONTENT_VERSION = "26.1228.11";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -11732,13 +11732,35 @@ function normalizeHerdrMentionAlias(value) {
           display: grid; place-items: center; cursor: pointer;
         }
         .handle svg { width: 24px; height: 9px; display: block; }
+        .handle.auto-on {
+          background: var(--mm-done-soft);
+          border-color: var(--mm-done);
+          box-shadow: 0 0 0 1px var(--mm-done), var(--mm-float-shadow);
+        }
+        .handle.auto-on::before {
+          content: "AUTO";
+          position: absolute;
+          left: 50%;
+          bottom: -6px;
+          transform: translateX(-50%);
+          padding: 0 5px;
+          height: 12px;
+          line-height: 12px;
+          border-radius: 999px;
+          background: var(--mm-done);
+          color: #ffffff;
+          font-size: 8px;
+          font-weight: 700;
+          letter-spacing: 0.05em;
+          pointer-events: none;
+          box-shadow: 0 1px 3px rgba(16, 32, 27, 0.18);
+        }
         .handle::after {
-          content: ""; position: absolute; right: -1px; bottom: -1px;
+          content: ""; position: absolute; right: -2px; top: -2px;
           width: 9px; height: 9px; border: 2px solid var(--mm-panel); border-radius: 999px;
           background: var(--accent);
           transition: background-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1);
         }
-        .dock:has(.automation-on, .done) { --accent: var(--mm-done); }
         .dock:has(.working, .waiting) { --accent: var(--mm-working); }
         .dock:has(.blocked, .recovering) { --accent: var(--mm-blocked); }
         .dock:has(.failed) { --accent: var(--mm-alert); }
@@ -11848,9 +11870,10 @@ function normalizeHerdrMentionAlias(value) {
           .toast.ok { border-color: #3ecf8e; background: #122f22; color: #3ecf8e; }
           .toast.warn { border-color: #f2a33c; background: #2e2212; color: #f2a33c; }
           .toast.err { border-color: #ff6b6b; background: #311717; color: #ff6b6b; }
+          .handle.auto-on::before { color: #0a1512; }
         }
         @media (prefers-reduced-motion: reduce) {
-          .handle, .bar, .handle::after, .quick, .quick::before, .quick::after, .manual { transition-duration: 0.01ms !important; }
+          .handle, .bar, .handle::before, .handle::after, .quick, .quick::before, .quick::after, .manual { transition-duration: 0.01ms !important; }
         }
       </style>
       <div class="toast" role="status" hidden></div>
@@ -12048,6 +12071,8 @@ function normalizeHerdrMentionAlias(value) {
     syncDocumentTitle(hud, state);
     ui.webStatus.textContent = hudWebActivityLabel();
     ui.handle.setAttribute("aria-label", ui.status.textContent);
+    ui.handle.className = preferenceEnabled ? "handle auto-on" : "handle";
+    ui.handle.setAttribute("data-auto", preferenceEnabled ? "on" : "off");
     const boundWorkspaceCount = Number(hud?.bound_workspace_count ?? hud?.binding_count ?? 0);
     ui.scopeCounts.textContent = hud?.bound
       ? hudText("scope_binding_count", { count: boundWorkspaceCount }, `🔗${boundWorkspaceCount}`)
