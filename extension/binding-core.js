@@ -576,6 +576,14 @@ function stripLeadingConnectorMention(text) {
   return String(text || "").trim().replace(/^(?:@(?:mmmux|herdr)\s+)+/iu, "").trim();
 }
 
+export function extractCleanResendUserPrompt(userText) {
+  let clean = String(userText || "").trim();
+  if (!clean) return "";
+  clean = clean.replace(/^(?:@(?:mmmux|herdr)(?=$|\s|[,，:：;；])[\s,，:：;；]*)+/iu, "").trim();
+  clean = clean.replace(/(?:(?:^|[\s,，:：;；]+)@(?:mmmux|herdr)\b)+[\s。.!！?？,，;；]*$/iu, "").trim();
+  return clean;
+}
+
 export function isIdleNudgeText(text) {
   const t = stripLeadingConnectorMention(text);
   if (!t) return false;
@@ -627,6 +635,28 @@ export function classifyTurnActivityAnomaly(evidence = {}) {
   const deltaMutationCalls = typeof evidence?.deltaMutationCalls === "number" && Number.isFinite(evidence.deltaMutationCalls)
     ? evidence.deltaMutationCalls
     : null;
+
+  const isEmptyResponse = evidence?.emptyResponse === true
+    || (
+      turnStructure?.hasResponseContainer === true
+      && turnStructure?.composerGenerating !== true
+      && (
+        turnStructure?.hasModelResponse === false
+        || (turnStructure?.responseCharCount === 0 && assistantText.length === 0)
+      )
+    );
+  if (isEmptyResponse) {
+    const retryMode = !bootIdChanged && deltaMutationCalls !== null && deltaMutationCalls > 0
+      ? "reconcile_first"
+      : "safe_retry";
+    return {
+      anomalous: true,
+      kind: "empty_response",
+      retryMode,
+      reason: "empty_model_response",
+    };
+  }
+
   const hasCodeBlock = turnStructure?.hasCodeBlock === true || /```/.test(assistantText);
   const hasStructuredList = turnStructure?.hasStructuredList === true
     || /(?:^|\n)\s*(?:[-*•]|\d+\.)\s+/m.test(assistantText);
@@ -648,11 +678,23 @@ export function classifyTurnActivityAnomaly(evidence = {}) {
     };
   }
 
+  const userTextStr = String(evidence?.userText || "").trim();
+  const userCharLen = typeof turnStructure?.userCharCount === "number" && Number.isFinite(turnStructure.userCharCount)
+    ? turnStructure.userCharCount
+    : 0;
   const actionable = typeof evidence?.userRequestedToolWork === "boolean"
     ? evidence.userRequestedToolWork
-    : promptImpliesActionableWork(evidence?.userText, evidence?.wakeTriggered === true);
+    : (
+      promptImpliesActionableWork(evidence?.userText, evidence?.wakeTriggered === true)
+      || turnStructure?.userHasAppChip === true
+      || turnStructure?.userHasRawConnectorMention === true
+      || (evidence?.isBoundWorkspace === true && (userCharLen >= 12 || userTextStr.length >= 12))
+    );
   const lines = assistantText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const hasConcreteArtifact = /(?:\/[\w.-]+\/|\b[a-z0-9_-]+\.(?:rs|js|mjs|ts|tsx|json|md|py|sh|toml|css|html)\b|\bmmmux_[a-z_]+\b)/i.test(assistantText);
+  const blockCountOk = typeof turnStructure?.assistantBlockCount === "number"
+    ? turnStructure.assistantBlockCount <= 1
+    : true;
   if (
     !bootIdChanged
     && deltaMcpCalls === 0
@@ -664,6 +706,7 @@ export function classifyTurnActivityAnomaly(evidence = {}) {
     && assistantText.length > 0
     && assistantText.length <= 220
     && lines.length <= 2
+    && blockCountOk
   ) {
     return {
       anomalous: true,

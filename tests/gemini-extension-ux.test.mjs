@@ -5,6 +5,7 @@ import vm from "node:vm";
 import {
   assistantDeclaresPendingWork,
   classifyTurnActivityAnomaly,
+  extractCleanResendUserPrompt,
   isIdleNudgeText,
   shouldAutoContinueWithoutLlm,
 } from "../extension/binding-core.js";
@@ -1137,4 +1138,352 @@ test("user emits h2w_turn_ended for incomplete Gemini shell after 4 ticks using 
   assert.equal(emitted[0].wakeTriggered, true);
   assert.equal(emitted[1].turnStructure.turnId, "turn-2");
   assert.equal(emitted[1].turnStartMcpSeq, 8);
+});
+
+test("user sees accurate structural turn metrics without counting user-query as model reply | Given Gemini inspectLatestTurnStructure | When a conversation turn has no model-response versus a multi-block model-response with code/tool elements and chip or raw mention | Then missing model-response reports hasModelResponse false and zero response metrics while user and assistant block counts stay exact", () => {
+  const { root, adapter } = loadGeminiRuntime();
+
+  // 1. Turn with only <user-query> (raw @Mmmux mention + <pre> inside user prompt) and NO <model-response>.
+  const userQueryRaw = makeNode({
+    tag: "user-query",
+    children: [
+      makeNode({ tag: "div", attrs: { class: "query-text" }, text: "Check build status @Mmmux" }),
+      makeNode({ tag: "pre", text: "echo user-code" }),
+    ],
+  });
+  const turnEmpty = makeNode({
+    tag: "div",
+    attrs: { class: "conversation-container", id: "turn-empty-1" },
+    children: [userQueryRaw],
+  });
+  root.appendChild(turnEmpty);
+
+  const emptyStruct = adapter.inspectLatestTurnStructure();
+  assert.equal(emptyStruct.hasResponseContainer, true);
+  assert.equal(emptyStruct.hasModelResponse, false);
+  assert.equal(emptyStruct.responseCharCount, 0);
+  assert.equal(emptyStruct.assistantBlockCount, 0);
+  assert.equal(emptyStruct.hasCodeBlock, false);
+  assert.equal(emptyStruct.hasStructuredList, false);
+  assert.equal(emptyStruct.hasToolCard, false);
+  assert.equal(emptyStruct.userHasAppChip, false);
+  assert.equal(emptyStruct.userHasRawConnectorMention, true);
+  assert.ok(emptyStruct.userCharCount > 0);
+
+  // 2. Turn with verified app chip in user-query and multi-block model-response (nested p inside blockquote must count once).
+  const chip = makeNode({
+    tag: "span",
+    attrs: { "data-inline-selection-pill": "", "data-keyword": "mmmux" },
+    text: "@Mmmux",
+  });
+  const userQueryChip = makeNode({
+    tag: "user-query",
+    children: [
+      chip,
+      makeNode({ tag: "div", attrs: { class: "query-text" }, text: "Inspect repo state now" }),
+    ],
+  });
+  const mr = makeNode({
+    tag: "model-response",
+    children: [
+      makeNode({
+        tag: "message-content",
+        children: [
+          makeNode({ tag: "p", text: "First summary paragraph." }),
+          makeNode({
+            tag: "blockquote",
+            children: [makeNode({ tag: "p", text: "Quoted nested line." })],
+          }),
+          makeNode({ tag: "ul", children: [makeNode({ tag: "li", text: "item one" })] }),
+        ],
+      }),
+      makeNode({ tag: "div", attrs: { class: "response-footer complete" } }),
+    ],
+  });
+  const turnMulti = makeNode({
+    tag: "div",
+    attrs: { class: "conversation-container", id: "turn-multi-2" },
+    children: [userQueryChip, mr],
+  });
+  root.appendChild(turnMulti);
+
+  const multiStruct = adapter.inspectLatestTurnStructure();
+  assert.equal(multiStruct.hasModelResponse, true);
+  assert.ok(multiStruct.responseCharCount > 0);
+  assert.equal(multiStruct.assistantBlockCount, 3);
+  assert.equal(multiStruct.hasStructuredList, true);
+  assert.equal(multiStruct.userHasAppChip, true);
+  assert.equal(multiStruct.userHasRawConnectorMention, false);
+});
+
+test("user captures empty-response turns automatically from idle MCP baseline without a Send click | Given startProviderTurnEndWatch mounted on an idle turn | When turnId advances via native suggestion click and the tab goes hidden with no model-response | Then it auto-arms preserving the idle baseline and emits emptyResponse after 6 stable ticks", async () => {
+  const startFn = wakeSource.indexOf("function startProviderTurnEndWatch()");
+  const endFn = wakeSource.indexOf("\n  // ---- Idle nudge:", startFn);
+  assert.ok(startFn > 0 && endFn > startFn);
+
+  let intervalCb = null;
+  const sent = [];
+  const doc = { hidden: false, addEventListener() {} };
+  let turnId = "turn-base";
+  let hasModelResponse = true;
+  let responseCharCount = 40;
+  let assistantText = "Previous completed reply.";
+  let mcpSeq = 12;
+
+  const ctx = {
+    providerTurnEndWatchStarted: false,
+    providerTurnEndArmHook: null,
+    registeredBrowserSessionRef: "bs_empty",
+    document: doc,
+    Date,
+    Promise,
+    setInterval(fn) { intervalCb = fn; return 1; },
+    clearInterval() {},
+    runtimeAlive: () => true,
+    isExperimentalSiteActive: () => true,
+    isTurnInProgress: () => false,
+    isComposerGenerating: () => false,
+    hasPendingPermissionCard: () => false,
+    lastMessageByRole: (role) => (role === "assistant" ? assistantText : "Run check @Mmmux"),
+    assistantSignature: (t) => `${String(t || "").length}:${String(t || "")}`,
+    normText: (t) => String(t || "").replace(/\s+/g, " ").trim(),
+    isSendButton: () => false,
+    findSendButton: () => null,
+    sendBg: async (msg) => {
+      sent.push(msg);
+      if (msg.type === "h2w_mcp_activity") {
+        return { ok: true, boot_id: "boot_v19", mcp_call_seq: mcpSeq, mcp_mutation_seq: 0 };
+      }
+      return { ok: true };
+    },
+    refreshPageHud: async () => {},
+    ADAPTER: {
+      name: "gemini",
+      getConversationKey: () => "https://gemini.google.com/app/emptyturn12345678",
+      getSessionIdentity: () => "emptyturn12345678",
+      getInputEl: () => null,
+      observeGenerationStopState: () => "in_progress",
+      inspectLatestTurnStructure: () => ({
+        turnId,
+        hasResponseContainer: true,
+        hasModelResponse,
+        composerGenerating: false,
+        responseCharCount,
+        shellIncomplete: false,
+      }),
+      inputHasContent: () => false,
+    },
+    automationEnabled: true,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${wakeSource.slice(startFn, endFn)}\nstartProviderTurnEndWatch();`, ctx);
+
+  // Let initial idle MCP baseline fetch resolve.
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.filter((m) => m.type === "h2w_mcp_activity").length, 1);
+
+  // Simulate FollowUp chip creating a new turn with zero model-response while MCP already bumped to 15.
+  turnId = "turn-empty-new";
+  hasModelResponse = false;
+  responseCharCount = 0;
+  assistantText = "";
+  mcpSeq = 15;
+
+  intervalCb(); // tick 1: auto-arms preserving idle baseline (mcpSeq 12)
+  doc.hidden = true; // background tab must still settle an armed turn
+  for (let i = 0; i < 4; i += 1) intervalCb(); // ticks 2..5
+  assert.equal(sent.filter((m) => m.type === "h2w_turn_ended").length, 0);
+
+  intervalCb(); // tick 6 -> emits once
+  await new Promise((resolve) => setImmediate(resolve));
+  const emitted = sent.filter((m) => m.type === "h2w_turn_ended");
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].emptyResponse, true);
+  assert.equal(emitted[0].assistantText, "");
+  assert.equal(emitted[0].turnStartMcpSeq, 12);
+  assert.equal(emitted[0].turnStructure.hasModelResponse, false);
+  assert.equal(emitted[0].turnStructure.turnId, "turn-empty-new");
+});
+
+test("user resends clean stripped prompts with Mmmux directly on zero-activity collapse or empty response and stops after 2 retries | Given maybeIdleNudgeInner and routeWakeAttempt | When arbitrary short reply XYZ-000 or emptyResponse repeats under zero MCP activity vs after mutation | Then safe_retry strips bare mentions and dispatches without workspace roster, stops at anomaly_retry_exhausted on attempt 3, and mutation uses reconcile_first", async () => {
+  assert.equal(extractCleanResendUserPrompt("@Mmmux Check status @Mmmux"), "Check status");
+  assert.equal(extractCleanResendUserPrompt("Continue task, @herdr。"), "Continue task");
+  assert.equal(extractCleanResendUserPrompt("contact user@mmmux please"), "contact user@mmmux please");
+
+  const fnStart = backgroundSource.indexOf("async function maybeIdleNudgeInner(msg)");
+  const fnEnd = backgroundSource.indexOf("\nfunction paceIntervalSec()", fnStart);
+  const routeStart = backgroundSource.indexOf("async function routeWakeAttempt(");
+  const routeEnd = backgroundSource.indexOf("\nasync function deliverWakeToTab(", routeStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart && routeStart > 0 && routeEnd > routeStart);
+
+  const delivered = [];
+  const timers = [];
+  const badges = [];
+  const retryMap = new Map();
+  let mcpLive = { ok: true, boot_id: "boot_1", mcp_call_seq: 4, mcp_mutation_seq: 0 };
+  const convKey = "https://gemini.google.com/app/collapse123456789";
+
+  const ctx = {
+    Date,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Array,
+    Math,
+    Map,
+    MAX_ANOMALY_RETRIES_PER_GOAL: 2,
+    ANOMALY_RETRY_DELAYS_MS: [4000, 10000],
+    anomalyRetryStateByConv: retryMap,
+    clearAnomalyRetryTimer: (k) => { const p = retryMap.get(k); if (p) p.timerId = null; },
+    resetAnomalyRetryState: (k) => { retryMap.delete(k); },
+    anomalyRetryPrompt: (mode) => (mode === "reconcile_first" ? "RECONCILE_PROMPT" : "SAFE_PROMPT"),
+    fetchLocalMcpActivity: async () => mcpLive,
+    classifyTurnActivityAnomaly,
+    extractCleanResendUserPrompt,
+    setActionBadge: (text) => { badges.push(text); },
+    setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms }); return id; },
+    routeWake: async (b, extra, template) => ctx.routeWakeAttempt(b, extra, template),
+    automationEnabledForBinding: () => true,
+    automationRuntimeGate: async () => ({ ok: true }),
+    loadHandoffTransfers: async () => ({}),
+    activeTransferFromSource: () => null,
+    bindingDeliveryConvKey: (b) => b?.convKey || "",
+    bindingOwningAccountRef: (b) => b?.browser_account_ref || null,
+    bindingRequiredApps: () => [],
+    CFG: {},
+    defaultWakeTemplate: () => "DEFAULT",
+    deliverWakeToTab: async (b, payload) => { delivered.push({ b, payload }); return { ok: true }; },
+    lastTurnEndedPayload: new Map(),
+    lastJudgedAssistantFp: new Map(),
+    lastIdleNudgeAt: new Map(),
+    queuedInsertActorAccountRef: () => ({ accountRef: "bra_1", identityStatus: "verified" }),
+    loadBindings: async () => ({ [convKey]: { convKey, site: "gemini", status: "idle", tabId: 33, workspace: "ws_1" } }),
+    bindingsForConv: (all, k) => (all[k] ? [all[k]] : []),
+    filterBindingsForTabActor: (rows) => rows,
+    queuedInsertStateForConversation: async () => ({ count: 0 }),
+    automationScopeForConversation: () => ({ enabled: true }),
+    paceIntervalSec: () => 30,
+    rememberConversationNudgeState: (map, k, v) => { map.set(k, v); },
+    rememberIdleNudge: (_k, r) => r,
+    browserConversationInfoFromSupportedUrl: () => ({ site: "gemini" }),
+    assistantDeclaresPendingWork,
+    runtimeSemanticCapabilities: async () => ({ chat_available: false }),
+    requestOwnedTabSnapshot: async () => ({ generating: false, turnInProgress: false, inputHasContent: false }),
+    looksLikeSubstantiveReply: () => true,
+    isIdleNudgeText,
+    assistantNudgeFingerprint: (t) => `fp:${String(t)}`,
+    workingPaneMap: () => ({}),
+    scheduleIdleNudgeRetry: () => {},
+    clearIdleNudgeRetry: () => {},
+    runGoalSupervisor: async () => ({ owned: false }),
+    autoContinueWithoutLlm: async () => ({ nudged: false, reason: "fallback_complete" }),
+    callLog: () => {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${backgroundSource.slice(fnStart, fnEnd)}\n${backgroundSource.slice(routeStart, routeEnd)}`, ctx);
+
+  // 1. Zero-activity collapsed gibberish reply "XYZ-000" triggers clean direct resend with @Mmmux.
+  const r1 = await ctx.maybeIdleNudgeInner({
+    convKey,
+    _senderTabId: 33,
+    userText: "@Mmmux Verify current pane @Mmmux",
+    assistantText: "XYZ-000",
+    turnStructure: {
+      hasResponseContainer: true,
+      hasModelResponse: true,
+      responseCharCount: 7,
+      assistantBlockCount: 1,
+      userCharCount: 33,
+      userHasRawConnectorMention: true,
+      hasToolCard: false,
+    },
+    turnStartMcpSeq: 4,
+    turnStartMutationSeq: 0,
+    turnStartBootId: "boot_1",
+  });
+  assert.equal(r1.reason, "anomaly_retry_scheduled");
+  assert.equal(r1.cause, "zero_activity_collapse");
+  assert.equal(r1.retry_mode, "safe_retry");
+  assert.equal(r1.send, "Verify current pane");
+
+  // Run scheduled timer and confirm clean direct payload (no roster, optionalApps: ["mmmux"]).
+  timers[0].fn();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].payload.data.template, "Verify current pane");
+  assert.equal(delivered[0].payload.data.llmNudge, false);
+  assert.equal(delivered[0].payload.data.allowAnomalyResend, true);
+  assert.deepEqual([...delivered[0].payload.data.optionalApps], ["mmmux"]);
+  assert.equal(delivered[0].payload.data.template.includes("pane roster"), false);
+
+  // 2. Identical collapsed text "XYZ-000" still allows retry 2 (not blocked by same_assistant).
+  const r2 = await ctx.maybeIdleNudgeInner({
+    convKey,
+    _senderTabId: 33,
+    userText: "@Mmmux Verify current pane @Mmmux",
+    assistantText: "XYZ-000",
+    turnStructure: {
+      hasResponseContainer: true,
+      hasModelResponse: true,
+      responseCharCount: 7,
+      assistantBlockCount: 1,
+      userHasRawConnectorMention: true,
+      hasToolCard: false,
+    },
+    turnStartMcpSeq: 4,
+    turnStartMutationSeq: 0,
+    turnStartBootId: "boot_1",
+  });
+  assert.equal(r2.reason, "anomaly_retry_scheduled");
+  assert.equal(r2.attempt, 2);
+  assert.equal(r2.delay_ms, 10000);
+
+  // 3. Third failure hits anomaly_retry_exhausted.
+  const r3 = await ctx.maybeIdleNudgeInner({
+    convKey,
+    _senderTabId: 33,
+    userText: "@Mmmux Verify current pane @Mmmux",
+    assistantText: "XYZ-000",
+    turnStructure: {
+      hasResponseContainer: true,
+      hasModelResponse: true,
+      responseCharCount: 7,
+      assistantBlockCount: 1,
+      userHasRawConnectorMention: true,
+      hasToolCard: false,
+    },
+    turnStartMcpSeq: 4,
+    turnStartMutationSeq: 0,
+    turnStartBootId: "boot_1",
+  });
+  assert.equal(r3.reason, "anomaly_retry_exhausted");
+  assert.deepEqual(badges, ["!"]);
+
+  // 4. Reset state and verify empty_response with local mutation uses reconcile_first prompt.
+  retryMap.delete(convKey);
+  mcpLive = { ok: true, boot_id: "boot_1", mcp_call_seq: 6, mcp_mutation_seq: 1 };
+  const rEmptyMut = await ctx.maybeIdleNudgeInner({
+    convKey,
+    _senderTabId: 33,
+    userText: "@Mmmux Apply patch",
+    assistantText: "",
+    emptyResponse: true,
+    turnStructure: {
+      turnId: "t-empty-mut",
+      hasResponseContainer: true,
+      hasModelResponse: false,
+      composerGenerating: false,
+      responseCharCount: 0,
+    },
+    turnStartMcpSeq: 4,
+    turnStartMutationSeq: 0,
+    turnStartBootId: "boot_1",
+  });
+  assert.equal(rEmptyMut.reason, "anomaly_retry_scheduled");
+  assert.equal(rEmptyMut.cause, "empty_response");
+  assert.equal(rEmptyMut.retry_mode, "reconcile_first");
+  assert.equal(rEmptyMut.send, "RECONCILE_PROMPT");
 });

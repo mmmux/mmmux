@@ -1051,24 +1051,51 @@ class GeminiAdapter extends BaseAdapter {
       ? [...(latest.querySelectorAll?.("model-response") || [])].filter((mr) => this.elementVisible(mr))
       : [];
     const latestMr = responses[responses.length - 1] || null;
-    const target = latestMr || latest;
+    const hasModelResponse = Boolean(latestMr);
     const footers = latestMr ? this.ownVisibleResponseFooters(latestMr) : [];
     const hasFooter = footers.length > 0;
     const hasAnimated = footers.some((f) => this.hasClassToken(f, "animated"));
     const hasCompleteFooter = hasFooter && footers.every((f) => this.hasClassToken(f, "complete"));
-    const hasActions = Boolean(target && this.hasVisibleMessageActions(target));
+    const hasActions = Boolean(latestMr && this.hasVisibleMessageActions(latestMr));
     const hasStoppedStatus = Boolean(latest && this.hasVisibleStoppedStatus(latest));
     const composerGenerating = this.getStopButtonCandidates().length > 0 || hasAnimated;
     const stopState = this.observeGenerationStopState();
-    const rawText = target ? String(target.innerText ?? target.textContent ?? "") : "";
-    const responseCharCount = rawText.replace(/\s+/g, " ").trim().length;
+    const mrClean = latestMr ? String(this.extractAssistantText(latestMr) || "") : "";
+    const responseCharCount = mrClean.replace(/\s+/g, " ").trim().length;
     const q = (sel) => {
-      try { return Boolean(target?.querySelector?.(sel)); } catch (_) { return false; }
+      try { return Boolean(latestMr?.querySelector?.(sel)); } catch (_) { return false; }
     };
     const hasCodeBlock = q("pre, code-block");
     const hasStructuredList = q("ul, ol, table");
     const hasToolCard = q(
       "[data-test-id*='tool'], [data-test-id*='extension'], tool-call, extension-card, .extension-chip, [class*='tool-call'], [class*='mcp']",
+    );
+    let assistantBlockCount = 0;
+    if (latestMr && responseCharCount > 0) {
+      let matched = [];
+      try {
+        matched = [...(latestMr.querySelectorAll?.("p, pre, code-block, ul, ol, table, blockquote, h1, h2, h3, h4") || [])]
+          .filter((el) => {
+            if (!this.elementVisible(el)) return false;
+            const nonAnswer = el.closest?.(GEMINI_NON_ANSWER_ANCESTORS);
+            if (nonAnswer && latestMr.contains?.(nonAnswer)) return false;
+            return true;
+          });
+      } catch (_) {
+        matched = [];
+      }
+      const topBlocks = matched.filter((el) => !matched.some((other) => other !== el && other.contains?.(el)));
+      assistantBlockCount = topBlocks.length > 0 ? topBlocks.length : 1;
+    }
+    const users = latest
+      ? [...(latest.querySelectorAll?.("user-query") || [])].filter((u) => this.elementVisible(u))
+      : [];
+    const latestUser = users[users.length - 1] || null;
+    const userClean = latestUser ? String(this.extractUserText(latestUser) || "") : "";
+    const userCharCount = userClean.replace(/\s+/g, " ").trim().length;
+    const userHasAppChip = Boolean(latestUser && this.getVerifiedAppChipNodes(latestUser).length > 0);
+    const userHasRawConnectorMention = Boolean(
+      latestUser && /(?:^|\s)@(?:mmmux|herdr)\b/i.test(String(userClean || latestUser.textContent || "")),
     );
     const hasResponseContainer = Boolean(latestMr || latest);
     const turnId = latest ? String(this.getContainerId(latest) || "") : "";
@@ -1082,6 +1109,7 @@ class GeminiAdapter extends BaseAdapter {
     );
     return {
       hasResponseContainer,
+      hasModelResponse,
       turnId,
       hasFooter,
       hasCompleteFooter,
@@ -1091,6 +1119,10 @@ class GeminiAdapter extends BaseAdapter {
       composerGenerating,
       stopState,
       responseCharCount,
+      assistantBlockCount,
+      userCharCount,
+      userHasAppChip,
+      userHasRawConnectorMention,
       hasCodeBlock,
       hasStructuredList,
       hasToolCard,

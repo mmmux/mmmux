@@ -15,6 +15,7 @@ import {
   isIdleNudgeText, looksLikeSubstantiveReply, buildLlmJudgeUserMessage, interpretLlmJudgeReply,
   assistantNudgeFingerprint, assistantDeclaresPendingWork, shouldAutoContinueWithoutLlm,
   classifyTurnActivityAnomaly, conversationInfoFromSupportedUrl,
+  extractCleanResendUserPrompt,
   normalizePinnedPaneId, collectBindingOwnedPaneIds, filterScopeAgentsForBinding, selectBindingsForPaneEvent,
   transferExclusivePanePinInWorkspace, pickPreferredActiveTab,
 } from "./binding-core.js";
@@ -75,7 +76,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.18";
+const H2W_SCRIPT_VERSION = "26.1228.19";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -10267,7 +10268,9 @@ async function maybeIdleNudgeInner(msg) {
     && Boolean(senderTabId)
     && convSite === "gemini"
     && (assistantDeclaresPendingWork(msg.assistantText || "") === true
-      || msg?.turnStructure?.shellIncomplete === true);
+      || msg?.turnStructure?.shellIncomplete === true
+      || msg?.emptyResponse === true
+      || (msg?.turnStructure?.hasResponseContainer === true && msg?.turnStructure?.hasModelResponse === false));
   if (!primary && !unboundGeminiContinue) {
     return rememberIdleNudge(convKey, { nudged: false, reason: "unbound" });
   }
@@ -10280,11 +10283,6 @@ async function maybeIdleNudgeInner(msg) {
 
   const userText = msg.userText || "";
   let assistantText = msg.assistantText || "";
-  if (!String(assistantText).trim()) {
-    return rememberIdleNudge(convKey, { nudged: false, reason: "empty_assistant" });
-  }
-  const semanticCapabilities = await runtimeSemanticCapabilities();
-  const semanticJudgeConfigured = semanticCapabilities.chat_available;
 
   let liveGenerating = false;
   if (b.tabId) {
@@ -10310,10 +10308,12 @@ async function maybeIdleNudgeInner(msg) {
 
   // Only skip when the *assistant* bubble is our injected continue text (should not happen).
   // Do NOT skip when userText is a prior nudge — that is the normal follow-up turn after we wake.
-  if (isIdleNudgeText(assistantText)) {
+  if (assistantText && isIdleNudgeText(assistantText)) {
     return rememberIdleNudge(convKey, { nudged: false, reason: "nudge_loop" });
   }
-  const fp = assistantNudgeFingerprint(assistantText);
+  const fp = assistantText
+    ? assistantNudgeFingerprint(assistantText)
+    : (msg?.turnStructure?.turnId ? `empty:${msg.turnStructure.turnId}` : "empty:0");
 
   let deltaMcpCalls = null;
   let deltaMutationCalls = null;
@@ -10343,6 +10343,8 @@ async function maybeIdleNudgeInner(msg) {
       bootIdChanged,
       hasPendingPermission: false,
       wakeTriggered: msg.wakeTriggered === true,
+      isBoundWorkspace: Boolean(primary),
+      emptyResponse: msg?.emptyResponse === true,
     })
     : { anomalous: false, kind: null, retryMode: null };
 
@@ -10351,7 +10353,10 @@ async function maybeIdleNudgeInner(msg) {
       row?.status === "working" || Object.keys(workingPaneMap(row)).length > 0
     ));
     if (!hasWorkingWorkspaceForAnomaly) {
-      if (lastJudgedAssistantFp.get(convKey) === fp && anomaly.kind !== "aborted_shell") {
+      const repeatableAnomalyKind = anomaly.kind === "aborted_shell"
+        || anomaly.kind === "empty_response"
+        || anomaly.kind === "zero_activity_collapse";
+      if (lastJudgedAssistantFp.get(convKey) === fp && !repeatableAnomalyKind) {
         return rememberIdleNudge(convKey, { nudged: false, reason: "same_assistant" });
       }
       const prevRetry = anomalyRetryStateByConv.get(convKey) || { count: 0, timerId: null };
@@ -10372,9 +10377,19 @@ async function maybeIdleNudgeInner(msg) {
       const delays = typeof ANOMALY_RETRY_DELAYS_MS !== "undefined" ? ANOMALY_RETRY_DELAYS_MS : [4000, 10000];
       const delayMs = delays[prevRetry.count] ?? 10000;
       if (typeof clearAnomalyRetryTimer === "function") clearAnomalyRetryTimer(convKey);
-      const retryMsgText = typeof anomalyRetryPrompt === "function"
+      let retryMsgText = typeof anomalyRetryPrompt === "function"
         ? anomalyRetryPrompt(anomaly.retryMode)
         : "The previous turn ended unexpectedly before completing the step. Please retry the last requested step directly and continue the task.";
+      if (
+        anomaly.retryMode === "safe_retry"
+        && typeof extractCleanResendUserPrompt === "function"
+        && !isIdleNudgeText(userText)
+      ) {
+        const cleanUserPrompt = extractCleanResendUserPrompt(userText);
+        if (cleanUserPrompt) {
+          retryMsgText = cleanUserPrompt;
+        }
+      }
       const retryState = {
         count: attempt,
         timerId: null,
@@ -10411,16 +10426,13 @@ async function maybeIdleNudgeInner(msg) {
               }
             }
             rememberConversationNudgeState(lastIdleNudgeAt, convKey, Date.now());
-            const res = await routeWake(b, {
+            await routeWake(b, {
               status: "anomaly_retry_nudge",
               output: `bounded activity anomaly retry (${anomaly.kind}, ${anomaly.retryMode})`,
               working_count: 0,
               pane: b.pane,
               agent: b.agent,
             }, retryMsgText);
-            if (res?.ok) {
-              rememberConversationNudgeState(lastJudgedAssistantFp, convKey, fp);
-            }
           })();
         }, delayMs);
       }
@@ -10439,6 +10451,12 @@ async function maybeIdleNudgeInner(msg) {
       });
     }
   }
+
+  if (!String(assistantText).trim()) {
+    return rememberIdleNudge(convKey, { nudged: false, reason: "empty_assistant" });
+  }
+  const semanticCapabilities = await runtimeSemanticCapabilities();
+  const semanticJudgeConfigured = semanticCapabilities.chat_available;
 
   if (!semanticJudgeConfigured && !looksLikeSubstantiveReply(assistantText)) {
     return rememberIdleNudge(convKey, { nudged: false, reason: "not_substantive" });
@@ -10831,6 +10849,25 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
       data: {
         template: rawText,
         llmNudge: true,
+        autoAllow: true,
+        requiredApps: reqApps,
+        ...(optApps.length ? { optionalApps: optApps } : {}),
+      },
+    };
+    return deliverWakeToTab(b, payload, { experimentalToken: routeExpToken });
+  }
+
+  if (extra.status === "anomaly_retry_nudge") {
+    const bindingApps = bindingRequiredApps(b);
+    const isGemini = b?.site === "gemini";
+    const reqApps = isGemini ? [] : bindingApps;
+    const optApps = isGemini ? (bindingApps.length ? bindingApps : ["mmmux"]) : [];
+    const payload = {
+      type: "h2w_wake",
+      data: {
+        template: rawText,
+        llmNudge: false,
+        allowAnomalyResend: true,
         autoAllow: true,
         requiredApps: reqApps,
         ...(optApps.length ? { optionalApps: optApps } : {}),
