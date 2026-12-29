@@ -37,6 +37,16 @@ impl CloudCredentials {
         &self.hub_url
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn region(&self) -> &str {
+        &self.region
+    }
+
     pub(crate) fn path() -> Result<PathBuf, String> {
         Ok(default_mmmux_config_dir()?.join("cloud.json"))
     }

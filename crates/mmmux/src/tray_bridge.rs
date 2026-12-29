@@ -354,11 +354,22 @@ async fn discover() -> Result<(), String> {
     let agents = detected_agents(&home);
     let daemon_running = daemon().await.is_ok();
     let preferences = load_preferences();
+    let account = creds.as_ref().map(|c| {
+        json!({
+            "paired": true,
+            "device_id": c.device_id,
+            "device_name": c.device_name(),
+            "tenant_id": c.tenant_id,
+            "region": c.region(),
+            "hub_url": c.hub_url(),
+        })
+    });
     emit(&json!({
         "clients": clients,
         "detected_agents": agents,
-        "machine": hostname(),
+        "machine": creds.as_ref().map(|c| c.device_name().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(hostname),
         "paired": paired,
+        "account": account,
         "daemon_running": daemon_running,
         "connections_url": format!("{BRAND_CONSOLE_ORIGIN}/connections"),
         "devices_url": format!("{BRAND_CONSOLE_ORIGIN}/devices"),

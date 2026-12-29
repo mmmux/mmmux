@@ -1,8 +1,8 @@
 import { LayoutAnimation, Notifications, Scroll, Storage, Text, UrlScheme, View, effect, mount, reduceMotion, signal } from "nsh";
-import { Input } from "nsh/base";
+import { Button, Input, Switch } from "nsh/base";
 import { Application, Tray, Window } from "nsh/desktop";
 import { ApprovalPanel, createNoticeRouter, locateApproval, motionTokens, queueGroups } from "./approval-panel";
-import { porcelainTheme, translate, type Language, type MessageKey, type Palette } from "./i18n";
+import { porcelainTheme, translate, type MessageKey, type Palette } from "./i18n";
 import { callBridge, launchBrowser, streamBridge } from "./native";
 import { createOnboarding, nativeOnboarding, recovery, type DetectedAgent } from "./onboarding";
 import { createPreferencesStore, type TrayPreferencesData } from "./preferences";
@@ -34,6 +34,12 @@ let streamGeneration = 0;
 const t = (key: MessageKey, vars?: Record<string, string | number>) => translate(prefs.language(), key, vars);
 const pal = (): Palette => porcelainTheme[prefs.theme()];
 
+function shortId(id?: string | null): string {
+  const s = String(id ?? "").trim();
+  if (!s) return "—";
+  return s.length > 10 ? "…" + s.slice(-6) : s;
+}
+
 const flow = createOnboarding(nativeOnboarding((path, trust) => store.addFolderViaIpc(path, trust), connect));
 const notices = createNoticeRouter({
   show(id, title, body) { void Notifications.show({ id, title, body }).catch(() => {}); },
@@ -41,7 +47,10 @@ const notices = createNoticeRouter({
   badge: badge.set,
 });
 const machine = (id?: string) => store.computers().find(computer => computer.id === id)?.name
-  ?? flow.result()?.machine ?? id ?? "This Mac";
+  ?? flow.result()?.account?.device_name
+  ?? flow.result()?.machine
+  ?? id
+  ?? "This Mac";
 
 function showGuard(id: string) {
   focused.set(id);
@@ -127,12 +136,14 @@ function ActionButton(props: { label: string; press(): void; primary?: boolean; 
   const bg = props.primary ? c.primary : props.danger ? c.alert : c.raised;
   const fg = props.primary || props.danger ? c.onPrimary : c.onSurface;
   return (
-    <View
-      role="button"
+    <Button
+      disabled={Boolean(props.inactive)}
       onPress={() => { if (!props.inactive) props.press(); }}
-      class={props.compact ? "rounded-lg px-3 py-2 items-center justify-center" : "rounded-xl px-4 py-3 items-center justify-center"}
+      class={props.compact
+        ? "rounded-lg px-3 py-2 items-center justify-center active:opacity-80"
+        : "rounded-xl px-4 py-3 items-center justify-center active:opacity-80"}
       style={{
-        minHeight: props.compact ? 34 : 44,
+        minHeight: props.compact ? 34 : 42,
         backgroundColor: bg,
         borderColor: props.primary || props.danger ? bg : c.border,
         borderWidth: 1,
@@ -142,7 +153,7 @@ function ActionButton(props: { label: string; press(): void; primary?: boolean; 
       <Text class={props.compact ? "text-xs font-semibold" : "text-sm font-semibold"} style={{ color: fg }}>
         {props.label}
       </Text>
-    </View>
+    </Button>
   );
 }
 
@@ -150,27 +161,81 @@ function SwitchRow(props: { title: string; desc: string; value: boolean; onToggl
   const c = pal();
   return (
     <View
-      role="button"
-      onPress={() => props.onToggle(!props.value)}
-      class="flex-row justify-between items-center gap-3 p-3 rounded-xl"
+      class="flex-row justify-between items-center gap-3 p-3.5 rounded-xl"
       style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
     >
       <View class="flex-1 gap-1">
         <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>{props.title}</Text>
         <Text class="text-xs" style={{ color: c.muted }}>{props.desc}</Text>
       </View>
-      <View
-        class="rounded-full px-3 py-1 items-center justify-center"
-        style={{
-          minWidth: 64,
-          backgroundColor: props.value ? c.primary : c.raised,
-          borderColor: props.value ? c.primary : c.border,
-          borderWidth: 1,
+      <Switch
+        checked={props.value}
+        accessibilityLabel={props.title}
+        onChange={(e) => props.onToggle(e.checked)}
+        trackClass="w-11 h-6 rounded-full p-0.5 justify-center"
+        trackStyle={{ backgroundColor: props.value ? c.primary : c.border }}
+        thumbClass="w-5 h-5 rounded-full"
+        thumbStyle={{
+          backgroundColor: c.panel,
+          transform: [{ translateX: props.value ? 20 : 0 }],
         }}
-      >
-        <Text class="text-xs font-semibold" style={{ color: props.value ? c.onPrimary : c.muted }}>
-          {props.value ? t("switchOn") : t("switchOff")}
-        </Text>
+      />
+    </View>
+  );
+}
+
+function AccountCard() {
+  const c = pal();
+  const acct = () => flow.result()?.account ?? null;
+  return (
+    <View class="p-4 rounded-xl gap-3" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
+      <View class="flex-row justify-between items-center gap-2">
+        <View class="gap-0.5 flex-1">
+          <Text class="text-xs font-semibold" style={{ color: c.secondary }}>{t("accountHeading")}</Text>
+          <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>
+            {acct()?.device_name ?? machine()}
+          </Text>
+        </View>
+        <View
+          class="rounded-full px-2.5 py-1"
+          style={{ backgroundColor: c.raised, borderColor: c.border, borderWidth: 1 }}
+        >
+          <Text class="text-xs font-semibold" style={{ color: acct()?.paired ? c.done : c.warn }}>
+            {acct()?.paired ? t("accountPaired") : t("accountUnpaired")}
+          </Text>
+        </View>
+      </View>
+
+      {acct() ? (
+        <View class="gap-1">
+          <Text class="text-xs" style={{ color: c.muted }}>
+            {t("accountDeviceId")}: {shortId(acct()!.device_id)} · {t("accountTenantId")}: {shortId(acct()!.tenant_id)}
+          </Text>
+          <Text class="text-xs" style={{ color: c.muted }}>
+            {t("accountHub")}: {acct()!.hub_url}
+          </Text>
+        </View>
+      ) : null}
+
+      <View class="flex-row gap-2">
+        {acct()?.paired ? (
+          <ActionButton
+            label={t("accountManageWeb")}
+            compact
+            press={() => { void launchBrowser(flow.result()?.devices_url ?? WEB_DEVICES_URL).catch(() => {}); }}
+          />
+        ) : (
+          <ActionButton
+            label={t("accountPairNow")}
+            compact
+            primary
+            press={() => {
+              showWelcomeStep.set(false);
+              activeTab.set("setup");
+              void flow.discover();
+            }}
+          />
+        )}
       </View>
     </View>
   );
@@ -180,7 +245,7 @@ function AgentRow(props: { agent: DetectedAgent }) {
   const c = pal();
   return (
     <View
-      class="flex-row justify-between items-center gap-3 px-3 py-2 rounded-lg"
+      class="flex-row justify-between items-center gap-3 px-3 py-2.5 rounded-lg"
       style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
     >
       <View class="flex-1 gap-0.5">
@@ -242,10 +307,9 @@ function SetupView() {
 
         <View class="gap-2">
           <Text class="text-xs font-semibold" style={{ color: c.secondary }}>{t("chooseDeviceModeLabel")}</Text>
-          <View
-            role="button"
+          <Button
             onPress={() => prefs.setDeviceMode("new")}
-            class="p-3 rounded-xl gap-1"
+            class="p-3 rounded-xl gap-1 items-start"
             style={{
               backgroundColor: prefs.deviceMode() === "new" ? c.raised : c.surface,
               borderColor: prefs.deviceMode() === "new" ? c.primary : c.border,
@@ -256,11 +320,10 @@ function SetupView() {
               {prefs.deviceMode() === "new" ? "● " : "○ "}{t("deviceModeNew")}
             </Text>
             <Text class="text-xs" style={{ color: c.muted }}>{t("deviceModeNewDesc")}</Text>
-          </View>
-          <View
-            role="button"
+          </Button>
+          <Button
             onPress={() => prefs.setDeviceMode("existing")}
-            class="p-3 rounded-xl gap-1"
+            class="p-3 rounded-xl gap-1 items-start"
             style={{
               backgroundColor: prefs.deviceMode() === "existing" ? c.raised : c.surface,
               borderColor: prefs.deviceMode() === "existing" ? c.primary : c.border,
@@ -271,7 +334,7 @@ function SetupView() {
               {prefs.deviceMode() === "existing" ? "● " : "○ "}{t("deviceModeExisting")}
             </Text>
             <Text class="text-xs" style={{ color: c.muted }}>{t("deviceModeExistingDesc")}</Text>
-          </View>
+          </Button>
         </View>
 
         <View class="flex-row gap-2 pt-1">
@@ -352,13 +415,13 @@ function SetupView() {
       {flow.step() === 2 ? (
         <View class="gap-2">
           <Text class="text-xs" style={{ color: c.muted }}>{t("folderHint")}</Text>
-          <View role="button" onPress={() => flow.readAllowed.update(value => !value)} style={{ minHeight: 40 }} class="justify-center">
+          <Button onPress={() => flow.readAllowed.update(value => !value)} class="py-2 items-start">
             <Text class="text-sm" style={{ color: c.onSurface }}>{flow.readAllowed() ? "☑" : "☐"} {t("allowReadLabel")}</Text>
-          </View>
+          </Button>
           {flow.readAllowed() ? (
-            <View role="button" onPress={() => flow.sessionTrust.update(value => !value)} style={{ minHeight: 40 }} class="justify-center">
+            <Button onPress={() => flow.sessionTrust.update(value => !value)} class="py-2 items-start">
               <Text class="text-sm" style={{ color: c.onSurface }}>{flow.sessionTrust() ? "☑" : "☐"} {t("sessionTrustLabel")}</Text>
-            </View>
+            </Button>
           ) : null}
           <Text class="text-xs" style={{ color: c.muted }}>
             {flow.readAllowed() && flow.sessionTrust()
@@ -438,9 +501,17 @@ function GuardView() {
         <Text class="text-xs" style={{ color: c.muted }}>{t("guardSub")}</Text>
       </View>
 
+      {flow.failure() === "bridge_unavailable" ? (
+        <View class="p-3 rounded-xl" style={{ backgroundColor: c.raised, borderColor: c.warn, borderWidth: 1 }}>
+          <Text class="text-xs" style={{ color: c.onSurface }}>{t("bridgeMissingHint")}</Text>
+        </View>
+      ) : null}
+
+      <AccountCard />
+
       <View class="p-4 rounded-xl gap-3" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
         <View class="flex-row justify-between items-center gap-3">
-          <View class="gap-1">
+          <View class="gap-1 flex-1">
             <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>{machine()}</Text>
             <Text class="text-xs" style={{ color: c.muted }}>
               {!connected()
@@ -639,6 +710,8 @@ function SettingsView() {
         <Text class="text-xs" style={{ color: c.muted }}>{t("settingsSub")}</Text>
       </View>
 
+      <AccountCard />
+
       <View class="p-4 rounded-xl gap-3" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
         <Text class="text-xs font-semibold" style={{ color: c.secondary }}>{t("chooseLangLabel")}</Text>
         <View class="flex-row gap-2">
@@ -680,7 +753,7 @@ function SettingsView() {
         />
       </View>
 
-      <Text class="text-xs" style={{ color: c.muted }}>{t("versionLabel")} v26.1228.8</Text>
+      <Text class="text-xs" style={{ color: c.muted }}>{t("versionLabel")} v26.1228.10</Text>
     </View>
   );
 }
@@ -689,10 +762,10 @@ function SidebarItem(props: { tab: MainTab; label: string; badgeText?: string })
   const c = pal();
   const selected = () => activeTab() === props.tab;
   return (
-    <View
-      role="button"
+    <Button
+      selected={selected()}
       onPress={() => activeTab.set(props.tab)}
-      class="flex-row justify-between items-center px-3 py-2.5 rounded-lg"
+      class="flex-row justify-between items-center px-3 py-2.5 rounded-lg active:opacity-80"
       style={{
         backgroundColor: selected() ? c.panel : "transparent",
         borderColor: selected() ? c.border : "transparent",
@@ -707,7 +780,7 @@ function SidebarItem(props: { tab: MainTab; label: string; badgeText?: string })
           <Text class="text-xs font-semibold" style={{ color: c.onPrimary }}>{props.badgeText}</Text>
         </View>
       ) : null}
-    </View>
+    </Button>
   );
 }
 
@@ -776,7 +849,7 @@ export function TrayApp() {
       <View class="flex-1 flex-row" style={{ backgroundColor: c.surface }}>
         <View
           class="p-3 justify-between"
-          style={{ width: 204, backgroundColor: c.chrome, borderRightColor: c.border, borderRightWidth: 1 }}
+          style={{ width: 212, backgroundColor: c.chrome, borderRightColor: c.border, borderRightWidth: 1 }}
         >
           <View class="gap-4">
             <View class="px-2 pt-1 gap-1">
@@ -795,6 +868,12 @@ export function TrayApp() {
           </View>
 
           <View class="gap-2">
+            {flow.result()?.account ? (
+              <View class="px-2.5 py-2 rounded-lg gap-0.5" style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}>
+                <Text class="text-xs font-semibold" style={{ color: c.onSurface }}>{flow.result()!.account!.device_name}</Text>
+                <Text class="text-xs" style={{ color: c.muted }}>{shortId(flow.result()!.account!.device_id)}</Text>
+              </View>
+            ) : null}
             {!connected() ? (
               <ActionButton label={t("reconnect")} compact press={() => { void connect(true).catch(() => {}); }} />
             ) : null}

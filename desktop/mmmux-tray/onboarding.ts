@@ -12,11 +12,21 @@ export interface DetectedAgent {
   path?: string | null;
 }
 
+export interface AccountInfo {
+  paired: boolean;
+  device_id: string;
+  device_name: string;
+  tenant_id: string;
+  region: string;
+  hub_url: string;
+}
+
 export interface Discovery {
   clients: string[];
   detected_agents?: DetectedAgent[];
   machine: string;
   paired: boolean;
+  account?: AccountInfo | null;
   daemon_running: boolean;
   connections_url: string;
   devices_url?: string;
