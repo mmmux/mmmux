@@ -147,6 +147,8 @@ class GeminiAdapter extends BaseAdapter {
     this._stoppedContainers = new WeakSet();
     this._turnsWithLaterContainer = new Set();
     this._settledCompleteMaxLen = new Map();
+    this._syntheticContainerIds = new WeakMap();
+    this._syntheticContainerSeq = 0;
   }
 
   get name() { return "gemini"; }
@@ -655,9 +657,61 @@ class GeminiAdapter extends BaseAdapter {
 
   getContainerId(container) {
     if (!container) return null;
-    const rawId = String(container.getAttribute?.("id") || container.id || "").trim();
-    if (!rawId || rawId.length > 128 || /[:\s\u0000-\u001f\u007f]/.test(rawId)) return null;
-    return rawId;
+    const isValid = (raw) => {
+      const val = String(raw || "").trim();
+      if (!val || val.length > 128 || /[:\s\u0000-\u001f\u007f]/.test(val)) return null;
+      return val;
+    };
+    const nativeId = isValid(container.getAttribute?.("id") || container.id || "");
+    if (nativeId) return nativeId;
+    for (const attr of ["data-turn-id", "data-message-id", "data-conversation-turn-id", "data-h2w-turn-id"]) {
+      const val = isValid(container.getAttribute?.(attr) || "");
+      if (val) return val;
+    }
+    const testId = isValid(container.getAttribute?.("data-test-id") || "");
+    if (testId && !/^(?:conversation-container|turn|chat-turn|message|response)$/i.test(testId)) {
+      return testId;
+    }
+    let childNodes = [];
+    try {
+      childNodes = [...(container.querySelectorAll?.("user-query, model-response") || [])]
+        .filter((el) => this.elementVisible(el));
+    } catch (_) {
+      childNodes = [];
+    }
+    for (const child of childNodes) {
+      for (const attr of ["id", "data-message-id", "data-turn-id"]) {
+        const val = isValid(child.getAttribute?.(attr) || (attr === "id" ? child.id : "") || "");
+        if (val) return val;
+      }
+    }
+    if (childNodes.length === 0) return null;
+    if (this._syntheticContainerIds?.has(container)) {
+      return this._syntheticContainerIds.get(container);
+    }
+    if (this._submitBaseline) return null;
+    if (this.allConversationContainers().some((c) => Boolean(isValid(c.getAttribute?.("id") || c.id || "")))) {
+      return null;
+    }
+    if (!this._syntheticContainerIds) this._syntheticContainerIds = new WeakMap();
+    this._syntheticContainerSeq = (this._syntheticContainerSeq || 0) + 1;
+    const synthetic = `h2w-turn-${this._syntheticContainerSeq}`;
+    this._syntheticContainerIds.set(container, synthetic);
+    try { container.setAttribute?.("data-h2w-turn-id", synthetic); } catch (_) {}
+    return synthetic;
+  }
+
+  getRegistrationDiagnosticCounters() {
+    const convIdentity = this.getConversationIdentity();
+    const containers = this.allConversationContainers();
+    const hydratedContainerCount = containers.filter((container) => (
+      this.elementVisible(container) && Boolean(this.getContainerId(container))
+    )).length;
+    return {
+      urlSlot: convIdentity?.userSlot ?? null,
+      containerCount: containers.length,
+      hydratedContainerCount,
+    };
   }
 
   getTurnId(element) {
@@ -1251,6 +1305,7 @@ class GeminiAdapter extends BaseAdapter {
   isGoogleAccountChromeLink(element) {
     if (!isGeminiSignOutLinkVisible(element)) return false;
     if (element.closest?.(GEMINI_NON_ACCOUNT_ANCESTORS)) return false;
+    if (element.closest?.('[role="dialog"], [role="menu"], iframe')) return false;
     if (element.closest?.(GEMINI_ACCOUNT_CHROME_SELECTOR)) return true;
     for (let cur = element; cur; cur = cur.parentElement) {
       const cls = String(cur.getAttribute?.("class") || cur.className || "");
@@ -1272,6 +1327,11 @@ class GeminiAdapter extends BaseAdapter {
 
   readSignOutOptionsEmails() {
     const emails = new Set();
+    let pageSlot = null;
+    try {
+      const slotMatch = new URL(location.href).pathname.match(/^\/u\/(0|[1-9][0-9]?)(?:\/|$)/);
+      if (slotMatch) pageSlot = slotMatch[1];
+    } catch (_) {}
     for (const element of document.querySelectorAll("a[href][aria-label]")) {
       if (!this.isGoogleAccountChromeLink(element)) continue;
       const rawHref = String(element.getAttribute?.("href") || "").trim();
@@ -1286,6 +1346,12 @@ class GeminiAdapter extends BaseAdapter {
           || parsed.pathname !== "/SignOutOptions") {
         continue;
       }
+      if (pageSlot !== null) {
+        const authUser = parsed.searchParams.get("authuser");
+        if (authUser !== null && GEMINI_USER_INDEX_RE.test(authUser.trim()) && authUser.trim() !== pageSlot) {
+          continue;
+        }
+      }
       const extracted = this.extractSingleCleanEmailFromLabel(element.getAttribute?.("aria-label") || "");
       if (extracted) emails.add(extracted);
     }
@@ -1297,23 +1363,61 @@ class GeminiAdapter extends BaseAdapter {
     const rawIndex = wiz?.QrtxK != null ? String(wiz.QrtxK).trim() : "";
     const userIndex = GEMINI_USER_INDEX_RE.test(rawIndex) ? rawIndex : null;
     const convIdentity = this.getConversationIdentity();
+    const urlSlot = convIdentity?.userSlot ?? null;
+    const wizEmail = normalizeStrictAsciiEmail(wiz?.oPEP7c);
     if (convIdentity?.userSlot != null && userIndex !== null && convIdentity.userSlot !== userIndex) {
-      return { nativeIdentity: null, email: null, userIndex, reason: "slot_mismatch" };
+      return {
+        nativeIdentity: null,
+        email: null,
+        userIndex,
+        reason: "slot_mismatch",
+        urlSlot,
+        wizSlot: userIndex,
+        hasWizEmail: Boolean(wizEmail),
+        domEmailCount: null,
+      };
     }
 
-    const wizEmail = normalizeStrictAsciiEmail(wiz?.oPEP7c);
     const domEmails = this.readSignOutOptionsEmails();
-    if (domEmails.length > 1) {
-      return { nativeIdentity: null, email: null, userIndex, reason: "email_conflict" };
+    const domEmailCount = domEmails.length;
+    const multiDomResolvedByWiz = Boolean(domEmails.length > 1 && wizEmail && domEmails.includes(wizEmail));
+    if (domEmails.length > 1 && !multiDomResolvedByWiz) {
+      return {
+        nativeIdentity: null,
+        email: null,
+        userIndex,
+        reason: "email_conflict",
+        urlSlot,
+        wizSlot: userIndex,
+        hasWizEmail: Boolean(wizEmail),
+        domEmailCount,
+      };
     }
     const domEmail = domEmails.length === 1 ? domEmails[0] : null;
     if (wizEmail && domEmail && wizEmail !== domEmail) {
-      return { nativeIdentity: null, email: null, userIndex, reason: "email_conflict" };
+      return {
+        nativeIdentity: null,
+        email: null,
+        userIndex,
+        reason: "email_conflict",
+        urlSlot,
+        wizSlot: userIndex,
+        hasWizEmail: Boolean(wizEmail),
+        domEmailCount,
+      };
     }
-    const email = wizEmail || domEmail || null;
+    const email = multiDomResolvedByWiz ? wizEmail : (wizEmail || domEmail || null);
 
     if (!email || !globalThis.crypto?.subtle) {
-      return { nativeIdentity: null, email: null, userIndex };
+      return {
+        nativeIdentity: null,
+        email: null,
+        userIndex,
+        urlSlot,
+        wizSlot: userIndex,
+        hasWizEmail: Boolean(wizEmail),
+        domEmailCount,
+      };
     }
     const digest = await globalThis.crypto.subtle.digest(
       "SHA-256",
@@ -1326,6 +1430,10 @@ class GeminiAdapter extends BaseAdapter {
       nativeIdentity: `google-account-sha256:${hex}`,
       email: GEMINI_DISPLAY_EMAIL_RE.test(email) ? email : null,
       userIndex,
+      urlSlot,
+      wizSlot: userIndex,
+      hasWizEmail: Boolean(wizEmail),
+      domEmailCount,
     };
   }
 

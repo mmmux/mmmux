@@ -76,7 +76,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.20";
+const H2W_SCRIPT_VERSION = "26.1228.21";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -643,6 +643,79 @@ async function syncDynamicContentScripts() {
   await syncSupportedContentScripts();
 }
 
+const orphanTabHealInFlight = new Set();
+
+function manifestScriptsForSupportedTabUrl(rawUrl) {
+  try {
+    const url = new URL(String(rawUrl || ""));
+    const origin = url.origin;
+    if (origin === "https://grok.com") {
+      return [...(PROVIDER_REGISTRY.grok?.scriptSpec?.js || [])];
+    }
+    const manifestScripts = chrome.runtime?.getManifest?.()?.content_scripts;
+    if (!Array.isArray(manifestScripts)) return [];
+    for (const spec of manifestScripts) {
+      if (spec?.world === "MAIN") continue;
+      const matches = Array.isArray(spec?.matches) ? spec.matches : [];
+      if (matches.some((pat) => String(pat || "").startsWith(`${origin}/`))) {
+        return Array.isArray(spec?.js) ? [...spec.js] : [];
+      }
+    }
+  } catch (_) {}
+  return [];
+}
+
+async function healOrphanedSupportedTabs() {
+  if (!chrome.tabs?.query || !chrome.tabs?.sendMessage || !chrome.scripting?.executeScript) return;
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({
+      url: [
+        "https://chatgpt.com/*",
+        "https://gemini.google.com/*",
+        "https://claude.ai/*",
+        "https://grok.com/*",
+      ],
+    });
+  } catch (_) {
+    return;
+  }
+  for (const tab of tabs) {
+    if (!tab?.id || tab.discarded === true || orphanTabHealInFlight.has(tab.id)) continue;
+    const files = manifestScriptsForSupportedTabUrl(tab.url);
+    if (!files.length) continue;
+    orphanTabHealInFlight.add(tab.id);
+    void (async () => {
+      try {
+        let timer = null;
+        await Promise.race([
+          chrome.tabs.sendMessage(tab.id, { type: "h2w_get_convkey" }),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("probe-timeout")), 1500);
+          }),
+        ]).finally(() => {
+          if (timer !== null) clearTimeout(timer);
+        });
+      } catch (err) {
+        const msg = String(err?.message || err || "");
+        if (/receiving end does not exist/i.test(msg)) {
+          try {
+            await chrome.scripting.executeScript({
+              target: { tabId: tab.id },
+              files,
+            });
+            callLog(`healed orphaned content scripts on tab ${tab.id}`);
+          } catch (injectErr) {
+            callLog(`orphan tab heal failed for tab ${tab.id}:`, injectErr?.message || String(injectErr));
+          }
+        }
+      } finally {
+        orphanTabHealInFlight.delete(tab.id);
+      }
+    })();
+  }
+}
+
 function conversationAutomationSiteForConversation(convKey) {
   const chatgpt = chatGptConversationInfo(convKey);
   if (chatgpt?.site === "chatgpt" && !chatgpt.project_id && chatgpt.conversation_id) return "chatgpt";
@@ -975,6 +1048,7 @@ const configReady = new Promise((r) => { resolveConfigReady = r; });
     ]);
   } catch (e) {}
   await syncDynamicContentScripts();
+  void healOrphanedSupportedTabs();
   resolveConfigReady();
 })();
 
@@ -4533,15 +4607,27 @@ async function h2wMainWorldVerifyOrSubmit(selector, identityFence) {
             }
           };
           const domEmails = new Set();
+          let pageSlot = null;
+          try {
+            const sm = new URL(location.href).pathname.match(/^\/u\/(0|[1-9][0-9]?)(?:\/|$)/);
+            if (sm) pageSlot = sm[1];
+          } catch (_) {}
           for (const link of document.querySelectorAll("a[href][aria-label]")) {
             if (!isSignOutLinkVisible(link)) continue;
             if (link.closest?.("model-response, model-response-content, message-content, user-query, .conversation-container, chat-history, infinite-scroller")) continue;
+            if (link.closest?.('[role="dialog"], [role="menu"], iframe')) continue;
             const inChrome = Boolean(link.closest?.('header, [role="banner"], #gb, top-bar-actions, [data-ogsr-up], [data-ogsr-fb]'))
               || (() => { for (let c = link; c; c = c.parentElement) { if (/(?:^|\s)gb_[A-Za-z0-9_-]+(?:\s|$)/.test(String(c.getAttribute?.("class") || c.className || ""))) return true; } return false; })();
             if (!inChrome) continue;
             let parsedHref = null;
             try { parsedHref = new URL(String(link.getAttribute?.("href") || ""), location.href); } catch (_) { continue; }
             if (parsedHref.origin !== "https://accounts.google.com" || parsedHref.pathname !== "/SignOutOptions") continue;
+            if (pageSlot !== null) {
+              const authUser = parsedHref.searchParams.get("authuser");
+              if (authUser !== null && /^(?:0|[1-9][0-9]?)$/.test(authUser.trim()) && authUser.trim() !== pageSlot) {
+                continue;
+              }
+            }
             const label = String(link.getAttribute?.("aria-label") || "").trim();
             const direct = normAsciiEmail(label);
             let extracted = direct;
@@ -4552,8 +4638,11 @@ async function h2wMainWorldVerifyOrSubmit(selector, identityFence) {
             if (extracted) domEmails.add(extracted);
           }
           const domList = [...domEmails];
-          const conflict = slotMismatch || domList.length > 1 || (wizEmail && domList.length === 1 && wizEmail !== domList[0]);
-          const agreedEmail = conflict ? null : (wizEmail || (domList.length === 1 ? domList[0] : null));
+          const multiDomResolvedByWiz = Boolean(domList.length > 1 && wizEmail && domList.includes(wizEmail));
+          const conflict = slotMismatch
+            || (domList.length > 1 && !multiDomResolvedByWiz)
+            || (wizEmail && domList.length === 1 && wizEmail !== domList[0]);
+          const agreedEmail = conflict ? null : (multiDomResolvedByWiz ? wizEmail : (wizEmail || (domList.length === 1 ? domList[0] : null)));
           if (agreedEmail) {
             const hex = await sha256Hex(agreedEmail);
             if (hex) liveAcct = `google-account-sha256:${hex}`;
@@ -8489,6 +8578,26 @@ async function onPushSettled(storeKey, data) {
   const finalWorkingCount = routed?.working_count ?? d.working_count;
   if (routed?.ok === true) {
     if (typeof cancelSettledWakeRetry === "function") cancelSettledWakeRetry(storeKey);
+    if (typeof recordWakeDiagnostic === "function") {
+      const diagKey = (typeof bindingDeliveryConvKey === "function" ? bindingDeliveryConvKey(b) : null) || b?.convKey || "";
+      if (diagKey) {
+        void recordWakeDiagnostic(diagKey, {
+          site: b?.site || null,
+          tabId: b?.tabId ?? null,
+          lastWake: {
+            at: Date.now(),
+            stage: "onPushSettled",
+            ok: true,
+            reason: null,
+            error: null,
+            blocked: null,
+            wakeKind: finalKind,
+            settleSeq: d.lastSettle?.seq ?? null,
+            retryAttempt: 0,
+          },
+        });
+      }
+    }
     if (finalKind === "partial") {
       callLog(`partial settled: ${data.pane} @ ${ws}, still working=${finalWorkingCount}`);
       setActionBadge("…", "#d97706");
@@ -8498,6 +8607,26 @@ async function onPushSettled(storeKey, data) {
     }
   } else {
     const failReason = String(routed?.reason || routed?.error || routed?.blocked || "wake_failed");
+    if (typeof recordWakeDiagnostic === "function") {
+      const diagKey = (typeof bindingDeliveryConvKey === "function" ? bindingDeliveryConvKey(b) : null) || b?.convKey || "";
+      if (diagKey) {
+        void recordWakeDiagnostic(diagKey, {
+          site: b?.site || null,
+          tabId: b?.tabId ?? null,
+          lastWake: {
+            at: Date.now(),
+            stage: "onPushSettled",
+            ok: false,
+            reason: routed?.reason || null,
+            error: routed?.error || null,
+            blocked: routed?.blocked || null,
+            wakeKind: finalKind,
+            settleSeq: d.lastSettle?.seq ?? null,
+            retryAttempt: 0,
+          },
+        });
+      }
+    }
     if (failReason !== "disabled") setActionBadge("!", "#d97706", 6000);
     if (typeof noteSettledWakeFailure === "function") {
       noteSettledWakeFailure(b, routed, {
@@ -8599,12 +8728,46 @@ function scheduleSettledWakeRetry(storeKey, ctx) {
         if (convKey && lastIdleNudgeResult.get(convKey)?.reason === "wake_failed") {
           lastIdleNudgeResult.delete(convKey);
         }
+        if (convKey && typeof recordWakeDiagnostic === "function") {
+          void recordWakeDiagnostic(convKey, {
+            site: liveB?.site || null,
+            tabId: liveB?.tabId ?? null,
+            lastWake: {
+              at: Date.now(),
+              stage: "scheduleSettledWakeRetry",
+              ok: true,
+              reason: null,
+              error: null,
+              blocked: null,
+              wakeKind: retryRouted?.h2w_wake_kind || ctx.wakeKind,
+              settleSeq: entry.settleSeq ?? null,
+              retryAttempt: attempt + 1,
+            },
+          });
+        }
         const finalKind = retryRouted?.h2w_wake_kind || ctx.wakeKind;
         if (finalKind === "partial") setActionBadge("…", "#d97706");
         else setActionBadge("✓", "#16a34a", 4000);
         return;
       }
       const failReason = String(retryRouted?.reason || retryRouted?.error || retryRouted?.blocked || "wake_failed");
+      if (convKey && typeof recordWakeDiagnostic === "function") {
+        void recordWakeDiagnostic(convKey, {
+          site: liveB?.site || null,
+          tabId: liveB?.tabId ?? null,
+          lastWake: {
+            at: Date.now(),
+            stage: "scheduleSettledWakeRetry",
+            ok: false,
+            reason: retryRouted?.reason || null,
+            error: retryRouted?.error || null,
+            blocked: retryRouted?.blocked || null,
+            wakeKind: retryRouted?.h2w_wake_kind || ctx.wakeKind,
+            settleSeq: entry.settleSeq ?? null,
+            retryAttempt: attempt + 1,
+          },
+        });
+      }
       if (convKey && failReason !== "disabled" && typeof rememberIdleNudge === "function") {
         rememberIdleNudge(convKey, { nudged: false, reason: "wake_failed", cause: failReason, error: failReason });
       }
@@ -8638,6 +8801,129 @@ function noteSettledWakeFailure(b, routed, { fields, effectiveTemplate, wakeKind
 // #1037: conversation keys arrive from every visited page, bound or not; keep
 // the per-conversation nudge memory bounded (least recently written evicted).
 const CONVERSATION_NUDGE_STATE_MAX = 256;
+const WAKE_DIAGNOSTICS_STORAGE_KEY = "h2wWakeDiagnosticsV1";
+const WAKE_DIAGNOSTICS_MAX_KEYS = 32;
+let wakeDiagnosticsCache = null;
+let wakeDiagnosticsLoadPromise = null;
+let wakeDiagnosticsWriteChain = Promise.resolve();
+
+function sanitizeDiagToken(val) {
+  if (val == null) return null;
+  const s = String(val).trim();
+  if (!s) return null;
+  const cleaned = s.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 64);
+  return cleaned || null;
+}
+
+function sanitizeConvDiagKey(rawKey) {
+  const s = String(rawKey || "").trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol === "https:" || u.protocol === "http:") {
+      return `${u.origin}${u.pathname}`.replace(/\/+$/, "").slice(0, 160);
+    }
+  } catch (_) {}
+  return s.split(/[?#]/)[0].slice(0, 160) || null;
+}
+
+function sanitizeDiagInt(val) {
+  if (val == null || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.trunc(n) : null;
+}
+
+async function loadWakeDiagnostics() {
+  if (wakeDiagnosticsCache) return wakeDiagnosticsCache;
+  if (wakeDiagnosticsLoadPromise) return wakeDiagnosticsLoadPromise;
+  wakeDiagnosticsLoadPromise = (async () => {
+    try {
+      if (typeof chrome !== "undefined" && chrome?.storage?.local?.get) {
+        const res = await chrome.storage.local.get(WAKE_DIAGNOSTICS_STORAGE_KEY);
+        const raw = res?.[WAKE_DIAGNOSTICS_STORAGE_KEY];
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          wakeDiagnosticsCache = { ...raw };
+          return wakeDiagnosticsCache;
+        }
+      }
+    } catch (_) {}
+    wakeDiagnosticsCache = {};
+    return wakeDiagnosticsCache;
+  })();
+  try {
+    return await wakeDiagnosticsLoadPromise;
+  } finally {
+    wakeDiagnosticsLoadPromise = null;
+  }
+}
+
+function recordWakeDiagnostic(rawConvKey, patch = {}) {
+  const convKey = sanitizeConvDiagKey(rawConvKey);
+  if (!convKey || !patch || typeof patch !== "object") return Promise.resolve(null);
+  const run = async () => {
+    const map = await loadWakeDiagnostics();
+    const prev = map[convKey] && typeof map[convKey] === "object" ? map[convKey] : {};
+    const next = {
+      updatedAt: Date.now(),
+      site: sanitizeDiagToken(patch.site) ?? sanitizeDiagToken(prev.site),
+      tabId: Number.isInteger(patch.tabId) ? patch.tabId : (Number.isInteger(prev.tabId) ? prev.tabId : null),
+      registration: prev.registration || null,
+      lastWake: prev.lastWake || null,
+    };
+    if (patch.registration && typeof patch.registration === "object") {
+      const r = patch.registration;
+      next.registration = {
+        at: Number.isFinite(Number(r.at)) ? Math.trunc(Number(r.at)) : Date.now(),
+        ok: Boolean(r.ok),
+        status: sanitizeDiagToken(r.status),
+        reason: sanitizeDiagToken(r.reason),
+        urlSlot: sanitizeDiagToken(r.urlSlot),
+        wizSlot: sanitizeDiagToken(r.wizSlot),
+        hasWizEmail: typeof r.hasWizEmail === "boolean" ? r.hasWizEmail : null,
+        domEmailCount: sanitizeDiagInt(r.domEmailCount),
+        containerCount: sanitizeDiagInt(r.containerCount),
+        hydratedContainerCount: sanitizeDiagInt(r.hydratedContainerCount),
+      };
+    }
+    if (patch.lastWake && typeof patch.lastWake === "object") {
+      const w = patch.lastWake;
+      next.lastWake = {
+        at: Number.isFinite(Number(w.at)) ? Math.trunc(Number(w.at)) : Date.now(),
+        stage: sanitizeDiagToken(w.stage),
+        ok: Boolean(w.ok),
+        reason: sanitizeDiagToken(w.reason),
+        error: sanitizeDiagToken(w.error),
+        blocked: sanitizeDiagToken(w.blocked),
+        wakeKind: sanitizeDiagToken(w.wakeKind),
+        settleSeq: sanitizeDiagInt(w.settleSeq),
+        retryAttempt: sanitizeDiagInt(w.retryAttempt),
+      };
+    }
+    map[convKey] = next;
+    const keys = Object.keys(map);
+    if (keys.length > WAKE_DIAGNOSTICS_MAX_KEYS) {
+      keys.sort((a, b) => Number(map[a]?.updatedAt || 0) - Number(map[b]?.updatedAt || 0));
+      while (Object.keys(map).length > WAKE_DIAGNOSTICS_MAX_KEYS) {
+        delete map[keys.shift()];
+      }
+    }
+    try {
+      if (typeof chrome !== "undefined" && chrome?.storage?.local?.set) {
+        await chrome.storage.local.set({ [WAKE_DIAGNOSTICS_STORAGE_KEY]: map });
+      }
+    } catch (_) {}
+    return next;
+  };
+  wakeDiagnosticsWriteChain = wakeDiagnosticsWriteChain.then(run, run);
+  return wakeDiagnosticsWriteChain;
+}
+
+async function getWakeDiagnosticForConv(rawConvKey) {
+  const convKey = sanitizeConvDiagKey(rawConvKey);
+  if (!convKey) return null;
+  const map = await loadWakeDiagnostics();
+  return map[convKey] || null;
+}
 
 function rememberConversationNudgeState(map, convKey, value) {
   map.delete(convKey);
@@ -8841,6 +9127,26 @@ async function routeAgentTaskInboxWake(binding, { wakeKind = null, settleRetry =
   if (routed?.ok) {
     for (const task of terminalInboxTasks(terminalInbox)) {
       await ackAgentTask(binding, task?.task_id);
+    }
+  }
+  if (typeof recordWakeDiagnostic === "function") {
+    const diagKey = (typeof bindingDeliveryConvKey === "function" ? bindingDeliveryConvKey(binding) : null) || binding?.convKey || "";
+    if (diagKey) {
+      void recordWakeDiagnostic(diagKey, {
+        site: binding?.site || null,
+        tabId: binding?.tabId ?? null,
+        lastWake: {
+          at: Date.now(),
+          stage: "routeAgentTaskInboxWake",
+          ok: Boolean(routed?.ok),
+          reason: routed?.ok ? null : (routed?.reason || null),
+          error: routed?.ok ? null : (routed?.error || null),
+          blocked: routed?.ok ? null : (routed?.blocked || null),
+          wakeKind: wakeKind || "round",
+          settleSeq: null,
+          retryAttempt: 0,
+        },
+      });
     }
   }
   return { matched: true, wake: Boolean(routed?.ok), decision, inbox: terminalInbox, routed };
@@ -10807,17 +11113,40 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
     ? captureExperimentalSiteToken(routeExpSite)
     : null;
   if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(routeExpToken)) {
+    if (typeof recordWakeDiagnostic === "function") {
+      void recordWakeDiagnostic(bindingDeliveryConvKey(b) || b?.convKey || "", {
+        site: b?.site || null,
+        tabId: b?.tabId ?? null,
+        lastWake: { at: Date.now(), stage: "routeWakeAttempt", ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled", blocked: null, wakeKind, settleSeq: null, retryAttempt: null },
+      });
+    }
     return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
   }
   // `ownTask` marks a wake for a task this conversation dispatched itself. That
   // task is the conversation's own durable work, so only the Auto on/off
   // preference is bypassed; every other gate below still applies.
+  if (!ownTask && !automationEnabledForBinding(b) && typeof recordWakeDiagnostic === "function") {
+    void recordWakeDiagnostic(bindingDeliveryConvKey(b) || b?.convKey || "", {
+      site: b?.site || null,
+      tabId: b?.tabId ?? null,
+      lastWake: { at: Date.now(), stage: "routeWakeAttempt", ok: false, reason: "disabled", error: null, blocked: null, wakeKind, settleSeq: null, retryAttempt: null },
+    });
+  }
   if (!ownTask && !automationEnabledForBinding(b)) return { ok: false, reason: "disabled" };
   const runtimeGate = await automationRuntimeGate();
   if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(routeExpToken)) {
     return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
   }
-  if (!runtimeGate.ok) return runtimeGate;
+  if (!runtimeGate.ok) {
+    if (typeof recordWakeDiagnostic === "function") {
+      void recordWakeDiagnostic(bindingDeliveryConvKey(b) || b?.convKey || "", {
+        site: b?.site || null,
+        tabId: b?.tabId ?? null,
+        lastWake: { at: Date.now(), stage: "routeWakeAttempt", ok: false, reason: runtimeGate.reason || "local_runtime_unavailable", error: runtimeGate.error || null, blocked: null, wakeKind, settleSeq: null, retryAttempt: null },
+      });
+    }
+    return runtimeGate;
+  }
   const handoffs = await loadHandoffTransfers();
   if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(routeExpToken)) {
     return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
@@ -10830,6 +11159,13 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
     bindingDeliveryConvKey(b) || b?.convKey || "",
     routeBindingAccountRef ? { accountRef: routeBindingAccountRef, confirmedMissing: true } : {},
   )) {
+    if (typeof recordWakeDiagnostic === "function") {
+      void recordWakeDiagnostic(bindingDeliveryConvKey(b) || b?.convKey || "", {
+        site: b?.site || null,
+        tabId: b?.tabId ?? null,
+        lastWake: { at: Date.now(), stage: "routeWakeAttempt", ok: false, reason: "handoff_active", error: null, blocked: null, wakeKind, settleSeq: null, retryAttempt: null },
+      });
+    }
     return { ok: false, reason: "handoff_active" };
   }
   const isLlmNudge = [
@@ -11099,6 +11435,25 @@ async function deliverWakeToTab(b, payload, options = null) {
     }
     deliverWakeToTab._lastDiagnostics = diag;
   };
+  const recordDeliverWakeDiag = (ok, tabIdUsed, resOrReason) => {
+    if (typeof recordWakeDiagnostic !== "function") return;
+    const isObj = resOrReason && typeof resOrReason === "object";
+    void recordWakeDiagnostic(deliveryConvKey, {
+      site: b?.site || null,
+      tabId: tabIdUsed ?? b?.tabId ?? null,
+      lastWake: {
+        at: Date.now(),
+        stage: "deliverWakeToTab",
+        ok: Boolean(ok),
+        reason: ok ? null : (isObj ? (resOrReason.reason || null) : (resOrReason || null)),
+        error: ok ? null : (isObj ? (resOrReason.error || null) : null),
+        blocked: ok ? null : (isObj ? (resOrReason.blocked || null) : null),
+        wakeKind: null,
+        settleSeq: null,
+        retryAttempt: null,
+      },
+    });
+  };
 
   let rejectedDirectTabId = null;
   let directRejectReason = null;
@@ -11152,19 +11507,24 @@ async function deliverWakeToTab(b, payload, options = null) {
             recovered: false,
             duration_ms: 0,
           });
+          recordDeliverWakeDiag(false, b.tabId, ownership.reason);
           return { ok: false, reason: ownership.reason, error: ownership.reason };
         }
       } else {
         const result = await chrome.tabs.sendMessage(b.tabId, payloadForTab(b.tabId));
         callLog(`wake sent to tab ${b.tabId}`, JSON.stringify(result || {}));
         if (result?.identityInvalidated === true) {
+          recordDeliverWakeDiag(false, b.tabId, { reason: result?.error || "account_mismatch", error: result?.error || null, blocked: result?.blocked || null });
           return { ok: false, reason: result?.error || "account_mismatch", ...result };
         }
-        return result || { ok: true };
+        const finalRes = result || { ok: true };
+        recordDeliverWakeDiag(finalRes.ok === true, b.tabId, finalRes);
+        return finalRes;
       }
     } catch (e) { /* Stale tab; recover by URL. */ }
   }
   if (!allowUrlRecovery) {
+    recordDeliverWakeDiag(false, b?.tabId ?? null, directRejectReason || "no_tab");
     return { ok: false, reason: directRejectReason || "no_tab" };
   }
   // 2) Recover by conversation URL after page refresh or browser restart.
@@ -11255,7 +11615,9 @@ async function deliverWakeToTab(b, payload, options = null) {
           duration_ms: Math.max(0, nowFn() - startedAt),
         });
         callLog(`wake sent to recovered tab ${t.id} (${t.url})`, JSON.stringify(result || {}));
-        return result || { ok: true };
+        const finalRes = result || { ok: true };
+        recordDeliverWakeDiag(finalRes.ok === true, t.id, finalRes);
+        return finalRes;
       } catch (e) { /* No content script in this tab; try the next match. */ }
     }
     const failReason = chainCapped
@@ -11282,9 +11644,11 @@ async function deliverWakeToTab(b, payload, options = null) {
     callLog(
       `no reachable tab for convKey=${deliveryConvKey}; reason=${failReason} checked=${checkedTabs} mismatch=${rejectedMismatch} missing=${rejectedMissing} unobserved=${rejectedUnobserved} timeout=${timedOutTabs}`,
     );
+    recordDeliverWakeDiag(false, null, failReason);
     return { ok: false, reason: failReason };
   } catch (e) {
     callLog("route recovery failed:", e.message);
+    recordDeliverWakeDiag(false, null, { reason: "route_failed", error: e.message });
     return { ok: false, reason: "route_failed", error: e.message };
   }
 }
@@ -14863,15 +15227,27 @@ async function h2wMainWorldInsertText(text, selector, append) {
             }
           };
           const domEmails = new Set();
+          let pageSlot = null;
+          try {
+            const sm = new URL(location.href).pathname.match(/^\/u\/(0|[1-9][0-9]?)(?:\/|$)/);
+            if (sm) pageSlot = sm[1];
+          } catch (_) {}
           for (const link of document.querySelectorAll("a[href][aria-label]")) {
             if (!isSignOutLinkVisible(link)) continue;
             if (link.closest?.("model-response, model-response-content, message-content, user-query, .conversation-container, chat-history, infinite-scroller")) continue;
+            if (link.closest?.('[role="dialog"], [role="menu"], iframe')) continue;
             const inChrome = Boolean(link.closest?.('header, [role="banner"], #gb, top-bar-actions, [data-ogsr-up], [data-ogsr-fb]'))
               || (() => { for (let c = link; c; c = c.parentElement) { if (/(?:^|\s)gb_[A-Za-z0-9_-]+(?:\s|$)/.test(String(c.getAttribute?.("class") || c.className || ""))) return true; } return false; })();
             if (!inChrome) continue;
             let parsedHref = null;
             try { parsedHref = new URL(String(link.getAttribute?.("href") || ""), location.href); } catch (_) { continue; }
             if (parsedHref.origin !== "https://accounts.google.com" || parsedHref.pathname !== "/SignOutOptions") continue;
+            if (pageSlot !== null) {
+              const authUser = parsedHref.searchParams.get("authuser");
+              if (authUser !== null && /^(?:0|[1-9][0-9]?)$/.test(authUser.trim()) && authUser.trim() !== pageSlot) {
+                continue;
+              }
+            }
             const label = String(link.getAttribute?.("aria-label") || "").trim();
             const direct = normAsciiEmail(label);
             let extracted = direct;
@@ -14882,8 +15258,11 @@ async function h2wMainWorldInsertText(text, selector, append) {
             if (extracted) domEmails.add(extracted);
           }
           const domList = [...domEmails];
-          const conflict = slotMismatch || domList.length > 1 || (wizEmail && domList.length === 1 && wizEmail !== domList[0]);
-          const agreedEmail = conflict ? null : (wizEmail || (domList.length === 1 ? domList[0] : null));
+          const multiDomResolvedByWiz = Boolean(domList.length > 1 && wizEmail && domList.includes(wizEmail));
+          const conflict = slotMismatch
+            || (domList.length > 1 && !multiDomResolvedByWiz)
+            || (wizEmail && domList.length === 1 && wizEmail !== domList[0]);
+          const agreedEmail = conflict ? null : (multiDomResolvedByWiz ? wizEmail : (wizEmail || (domList.length === 1 ? domList[0] : null)));
           if (agreedEmail) {
             const hex = await sha256Hex(agreedEmail);
             if (hex) liveAcct = `google-account-sha256:${hex}`;
@@ -16618,6 +16997,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
         markTabIdentityStatus(sender.tab.id, "missing", { accountNativeIdentity: null });
         clearTabRegistrationScopeAndTargets(sender.tab.id);
+        if (typeof recordWakeDiagnostic === "function") {
+          void recordWakeDiagnostic(pageInfo?.convKey || msg.convKey || "", {
+            site: registeringSite,
+            tabId: sender.tab.id,
+            registration: { at: Date.now(), ok: false, status: "identity_missing", reason: "identity_missing" },
+          });
+        }
       }
       let browserObservation = null;
       if (browserPageInfo && sender.tab?.id && accountNativeIdentity) {
@@ -16835,6 +17221,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const responseMatched = liveMatched.length ? liveMatched : matched;
         const first = responseMatched[0];
         const firstBinding = bindings[first.storeKey] || first;
+        if (typeof recordWakeDiagnostic === "function") {
+          void recordWakeDiagnostic(pageInfo?.convKey || msg.convKey || "", {
+            site: registeringSite,
+            tabId: sender?.tab?.id ?? null,
+            registration: { at: Date.now(), ok: true, status: "registered", reason: null },
+          });
+        }
         sendResponse({
           bound: true,
           workspace_id: firstBinding.workspace_id || normalizeWorkspaceId(firstBinding),
@@ -16850,6 +17243,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           browser_space_ref: browserObservation?.spaceRef || null,
         });
       } else {
+        if (typeof recordWakeDiagnostic === "function") {
+          void recordWakeDiagnostic(pageInfo?.convKey || msg.convKey || "", {
+            site: registeringSite,
+            tabId: sender?.tab?.id ?? null,
+            registration: { at: Date.now(), ok: true, status: "registered", reason: null },
+          });
+        }
         sendResponse({
           bound: false,
           browser_session_ref: browserObservation?.sessionRef || null,
@@ -17105,6 +17505,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     void (async () => {
       await configReady;
       const tabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+      const hasExplicitEmptyDocId = typeof sender?.documentId === "string" && !sender.documentId.trim();
       const documentId = typeof sender?.documentId === "string" && sender.documentId.trim()
         ? sender.documentId.trim()
         : null;
@@ -17116,53 +17517,71 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!tabId
           || sender?.frameId !== 0
           || (lifecycle && lifecycle !== "active")
-          || !documentId
+          || hasExplicitEmptyDocId
           || tabOrigin !== "https://gemini.google.com") {
         sendResponse({ ok: false, error: "gemini-wiz-unavailable" });
         return;
       }
-      try {
-        const res = await chrome.scripting.executeScript({
-          target: { tabId, documentIds: [documentId] },
-          world: "MAIN",
-          func: () => {
-            try {
-              if (location?.origin !== "https://gemini.google.com") return null;
-              const wiz = window?.WIZ_global_data;
-              if (!wiz || typeof wiz !== "object") return null;
-              const rawEmail = wiz.oPEP7c;
-              const rawIndex = wiz.QrtxK;
-              let email = null;
-              if (typeof rawEmail === "string") {
-                const trimmed = rawEmail.trim();
-                if (trimmed.length > 0
-                    && trimmed.length <= 320
-                    && /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(trimmed)) {
-                  const normalized = trimmed.toLowerCase();
-                  const [local, domain] = normalized.split("@");
-                  const labels = domain.split(".");
-                  if (local.length <= 64
-                      && !local.startsWith(".") && !local.endsWith(".") && !local.includes("..")
-                      && domain.length <= 255 && labels.length >= 2
-                      && labels.every((lbl) => lbl.length >= 1 && lbl.length <= 63 && !lbl.startsWith("-") && !lbl.endsWith("-"))
-                      && /^[a-z]{2,}$/.test(labels[labels.length - 1])) {
-                    email = normalized;
-                  }
-                }
+      const wizFunc = () => {
+        try {
+          if (location?.origin !== "https://gemini.google.com") return null;
+          const wiz = window?.WIZ_global_data;
+          if (!wiz || typeof wiz !== "object") return null;
+          const rawEmail = wiz.oPEP7c;
+          const rawIndex = wiz.QrtxK;
+          let email = null;
+          if (typeof rawEmail === "string") {
+            const trimmed = rawEmail.trim();
+            if (trimmed.length > 0
+                && trimmed.length <= 320
+                && /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(trimmed)) {
+              const normalized = trimmed.toLowerCase();
+              const [local, domain] = normalized.split("@");
+              const labels = domain.split(".");
+              if (local.length <= 64
+                  && !local.startsWith(".") && !local.endsWith(".") && !local.includes("..")
+                  && domain.length <= 255 && labels.length >= 2
+                  && labels.every((lbl) => lbl.length >= 1 && lbl.length <= 63 && !lbl.startsWith("-") && !lbl.endsWith("-"))
+                  && /^[a-z]{2,}$/.test(labels[labels.length - 1])) {
+                email = normalized;
               }
-              let userIndex = null;
-              if (typeof rawIndex === "string" || typeof rawIndex === "number") {
-                const normalizedIndex = String(rawIndex).trim();
-                if (/^(?:0|[1-9][0-9]?)$/.test(normalizedIndex)) {
-                  userIndex = normalizedIndex;
-                }
-              }
-              return { oPEP7c: email, QrtxK: userIndex };
-            } catch (_) {
-              return null;
             }
-          },
-        });
+          }
+          let userIndex = null;
+          if (typeof rawIndex === "string" || typeof rawIndex === "number") {
+            const normalizedIndex = String(rawIndex).trim();
+            if (/^(?:0|[1-9][0-9]?)$/.test(normalizedIndex)) {
+              userIndex = normalizedIndex;
+            }
+          }
+          return { oPEP7c: email, QrtxK: userIndex };
+        } catch (_) {
+          return null;
+        }
+      };
+      try {
+        let res = null;
+        if (documentId) {
+          try {
+            res = await chrome.scripting.executeScript({
+              target: { tabId, documentIds: [documentId] },
+              world: "MAIN",
+              func: wizFunc,
+            });
+          } catch (_) {
+            res = await chrome.scripting.executeScript({
+              target: { tabId, frameIds: [0] },
+              world: "MAIN",
+              func: wizFunc,
+            });
+          }
+        } else {
+          res = await chrome.scripting.executeScript({
+            target: { tabId, frameIds: [0] },
+            world: "MAIN",
+            func: wizFunc,
+          });
+        }
         const raw = res?.[0]?.result;
         if (!raw || typeof raw !== "object") {
           sendResponse({ ok: true, data: null });
@@ -17743,6 +18162,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const idleNudgeLast = convInfo?.convKey
         ? (lastIdleNudgeResult.get(convInfo.convKey) || null)
         : null;
+      const wakeDiagnostics = typeof getWakeDiagnosticForConv === "function"
+        ? await getWakeDiagnosticForConv(convInfo?.convKey || pageInfo?.convKey || bindingKey || "")
+        : null;
       const stateTabId = Number.isInteger(msg.tabId) ? msg.tabId : null;
       const stateTabScope = stateTabId !== null && typeof browserTabScopes !== "undefined"
         ? (browserTabScopes.get(stateTabId) || null)
@@ -17778,6 +18200,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         binding: bindingViewOne,
         sessionBindings,
         idleNudgeLast,
+        wakeDiagnostics,
         handoff: handoffView(transfer, convInfo?.convKey || null),
         bindings: Object.entries(bindings).map(([storeKey, b]) => ({
           storeKey,
@@ -18928,8 +19351,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     });
     return true;
   }
+  if (msg?.type === "h2w_report_registration_diag") {
+    void (async () => {
+      if (typeof recordWakeDiagnostic === "function" && msg?.convKey) {
+        await recordWakeDiagnostic(msg.convKey, {
+          site: msg.site || null,
+          tabId: Number.isInteger(sender?.tab?.id) ? sender.tab.id : null,
+          registration: msg.registration && typeof msg.registration === "object"
+            ? msg.registration
+            : { at: Date.now(), ok: false, status: "unknown", reason: "unknown" },
+        });
+      }
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
   if (msg?.type === "h2w_wake_ack") {
     callLog(`wake ack ${msg.convKey}:`, JSON.stringify(msg.result), JSON.stringify(msg.confirm || {}));
+    if (typeof recordWakeDiagnostic === "function" && msg?.convKey) {
+      void recordWakeDiagnostic(msg.convKey, {
+        site: msg.site || null,
+        tabId: Number.isInteger(sender?.tab?.id) ? sender.tab.id : null,
+        lastWake: {
+          at: Date.now(),
+          stage: "h2w_wake_ack",
+          ok: Boolean(msg.result?.ok),
+          reason: msg.result?.ok ? null : (msg.result?.reason || null),
+          error: msg.result?.ok ? null : (msg.result?.error || null),
+          blocked: msg.result?.ok ? null : (msg.result?.blocked || null),
+          wakeKind: null,
+          settleSeq: null,
+          retryAttempt: null,
+        },
+      });
+    }
     // Toolbar badge gives immediate wake result feedback.
     if (msg.result?.ok) setActionBadge("✓", "#16a34a", 4000);
     else setActionBadge("!", "#dc2626", 8000);

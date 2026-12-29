@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.20";
+const H2W_CONTENT_VERSION = "26.1228.21";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -8273,6 +8273,82 @@ function normalizeHerdrMentionAlias(value) {
     }
   }
 
+  const HYDRATION_RETRY_DELAYS_MS = [800, 1500, 3000];
+  const HYDRATION_RETRY_MAX_ATTEMPTS = 12;
+  const REG_DIAG_THROTTLE_MS = 10_000;
+  const regDiagSentAt = new Map();
+  let initialHydrationRetryTimer = null;
+  let initialHydrationRetryConvKey = null;
+  let initialHydrationRetryAttempts = 0;
+
+  function clearInitialHydrationRetry() {
+    if (initialHydrationRetryTimer !== null) {
+      try { clearTimeout(initialHydrationRetryTimer); } catch (_) {}
+      initialHydrationRetryTimer = null;
+    }
+    initialHydrationRetryConvKey = null;
+    initialHydrationRetryAttempts = 0;
+  }
+
+  function scheduleInitialHydrationRetry(convKey) {
+    if (!convKey || registeredConvKey !== null || !runtimeAlive()) return;
+    if (initialHydrationRetryConvKey !== convKey) {
+      if (initialHydrationRetryTimer !== null) {
+        try { clearTimeout(initialHydrationRetryTimer); } catch (_) {}
+        initialHydrationRetryTimer = null;
+      }
+      initialHydrationRetryConvKey = convKey;
+      initialHydrationRetryAttempts = 0;
+    }
+    if (initialHydrationRetryTimer !== null) return;
+    if (initialHydrationRetryAttempts >= HYDRATION_RETRY_MAX_ATTEMPTS) return;
+    const delayMs = HYDRATION_RETRY_DELAYS_MS[Math.min(initialHydrationRetryAttempts, HYDRATION_RETRY_DELAYS_MS.length - 1)];
+    initialHydrationRetryAttempts += 1;
+    initialHydrationRetryTimer = setTimeout(() => {
+      initialHydrationRetryTimer = null;
+      if (!runtimeAlive() || registeredConvKey !== null) return;
+      if (ADAPTER.getConversationKey() !== convKey) return;
+      void registerCurrentConversation("hydration-retry").catch(() => {});
+    }, delayMs);
+  }
+
+  function reportRegistrationDiagnostic(convKey, { ok = false, status = null, reason = null, observation = null } = {}) {
+    if (!convKey || typeof chrome === "undefined" || typeof chrome?.runtime?.sendMessage !== "function") return;
+    const statusStr = status ? String(status) : null;
+    const reasonStr = reason ? String(reason) : null;
+    const throttleKey = `${convKey}|${statusStr || ""}|${reasonStr || ""}`;
+    const now = Date.now();
+    const lastAt = regDiagSentAt.get(throttleKey) || 0;
+    if (now - lastAt < REG_DIAG_THROTTLE_MS) return;
+    regDiagSentAt.delete(throttleKey);
+    regDiagSentAt.set(throttleKey, now);
+    while (regDiagSentAt.size > 64) regDiagSentAt.delete(regDiagSentAt.keys().next().value);
+    const counters = typeof ADAPTER?.getRegistrationDiagnosticCounters === "function"
+      ? (ADAPTER.getRegistrationDiagnosticCounters() || {})
+      : {};
+    try {
+      chrome.runtime.sendMessage({
+        type: "h2w_report_registration_diag",
+        convKey,
+        site: ADAPTER?.name || null,
+        registration: {
+          at: now,
+          ok: Boolean(ok),
+          status: statusStr,
+          reason: reasonStr,
+          urlSlot: observation?.urlSlot ?? counters.urlSlot ?? null,
+          wizSlot: observation?.wizSlot ?? observation?.userIndex ?? null,
+          hasWizEmail: typeof observation?.hasWizEmail === "boolean" ? observation.hasWizEmail : null,
+          domEmailCount: typeof observation?.domEmailCount === "number" ? observation.domEmailCount : null,
+          containerCount: typeof counters.containerCount === "number" ? counters.containerCount : null,
+          hydratedContainerCount: typeof counters.hydratedContainerCount === "number" ? counters.hydratedContainerCount : null,
+        },
+      }, () => {
+        void chrome.runtime?.lastError;
+      });
+    } catch (_) {}
+  }
+
   async function runConversationRegistration(reason, convKey, registrationAttempt, siteEpoch = null) {
     // A provider with the richer account-observation hook records a display-only
     // platform-account label beside the native identity. Providers without it
@@ -8307,6 +8383,17 @@ function normalizeHerdrMentionAlias(value) {
         && !accountNativeIdentity) {
       if (registrationAttempt < browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey) {
         return null;
+      }
+      if (typeof reportRegistrationDiagnostic === "function") {
+        reportRegistrationDiagnostic(convKey, {
+          ok: false,
+          status: lastBrowserRegistrationStatus,
+          reason: accountObservation?.reason || lastBrowserRegistrationStatus,
+          observation: accountObservation,
+        });
+      }
+      if (typeof scheduleInitialHydrationRetry === "function") {
+        scheduleInitialHydrationRetry(convKey);
       }
       invalidateLocalRegistration({ clearConvKey: true });
       clearBrowserRegistrationScope(registrationAttempt);
@@ -8418,12 +8505,31 @@ function normalizeHerdrMentionAlias(value) {
     }
     if (currentAccount.nativeIdentity !== accountNativeIdentity) {
       lastBrowserRegistrationStatus = "account_changed";
+      if (typeof reportRegistrationDiagnostic === "function") {
+        reportRegistrationDiagnostic(convKey, {
+          ok: false,
+          status: "account_changed",
+          reason: currentAccount?.reason || "account_changed",
+          observation: currentAccount,
+        });
+      }
+      if (typeof scheduleInitialHydrationRetry === "function") {
+        scheduleInitialHydrationRetry(convKey);
+      }
       invalidateLocalRegistration({ clearConvKey: true });
       clearBrowserRegistrationScope(registrationAttempt);
       return null;
     }
     if ((currentProject?.id || null) !== (browserCurrentProject?.id || null)) {
       lastBrowserRegistrationStatus = "project_changed";
+      if (typeof reportRegistrationDiagnostic === "function") {
+        reportRegistrationDiagnostic(convKey, {
+          ok: false,
+          status: "project_changed",
+          reason: "project_changed",
+          observation: currentAccount,
+        });
+      }
       invalidateLocalRegistration({ clearConvKey: true });
       clearBrowserRegistrationScope(registrationAttempt);
       return null;
@@ -8432,6 +8538,17 @@ function normalizeHerdrMentionAlias(value) {
         && typeof ADAPTER.isConversationReadyForRegistration === "function"
         && !ADAPTER.isConversationReadyForRegistration()) {
       lastBrowserRegistrationStatus = "provider_readback_unavailable";
+      if (typeof reportRegistrationDiagnostic === "function") {
+        reportRegistrationDiagnostic(convKey, {
+          ok: false,
+          status: "provider_readback_unavailable",
+          reason: "baseline_unhydrated",
+          observation: currentAccount,
+        });
+      }
+      if (typeof scheduleInitialHydrationRetry === "function") {
+        scheduleInitialHydrationRetry(convKey);
+      }
       if (registeredConvKey === convKey) {
         invalidateLocalRegistration({ clearConvKey: true });
       }
@@ -8459,6 +8576,22 @@ function normalizeHerdrMentionAlias(value) {
         || registrationAttempt !== browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey
         || response?.stale === true
         || response?.ok === false) {
+      if (registrationAttempt === browserRegistrationAttempt
+          && ADAPTER.getConversationKey() === convKey
+          && response?.stale !== true
+          && (response === null || response?.ok === false)) {
+        if (typeof reportRegistrationDiagnostic === "function") {
+          reportRegistrationDiagnostic(convKey, {
+            ok: false,
+            status: "register_failed",
+            reason: response?.error || "background_unavailable",
+            observation: currentAccount,
+          });
+        }
+        if (registeredConvKey === null && typeof scheduleInitialHydrationRetry === "function") {
+          scheduleInitialHydrationRetry(convKey);
+        }
+      }
       if (registeredConvKey === convKey && ADAPTER.getConversationKey() !== convKey) {
         invalidateLocalRegistration({ clearConvKey: true });
       }
@@ -8469,6 +8602,7 @@ function normalizeHerdrMentionAlias(value) {
         && typeof response?.browser_account_ref === "string" && response.browser_account_ref
         ? "registry_observed" : "registry_unobserved";
     if (response !== null) {
+      if (typeof clearInitialHydrationRetry === "function") clearInitialHydrationRetry();
       const changed = lastCommittedConvKey !== null && lastCommittedConvKey !== convKey;
       registeredConvKey = convKey;
       lastCommittedConvKey = convKey;
@@ -8615,6 +8749,7 @@ function normalizeHerdrMentionAlias(value) {
         void registerCurrentConversation("pageshow-bfcache");
       });
       window.addEventListener("pagehide", () => {
+        if (typeof clearInitialHydrationRetry === "function") clearInitialHydrationRetry();
         if (typeof browserRegistrationAttempt === "number") browserRegistrationAttempt += 1;
         if (typeof invalidateLocalRegistration === "function") invalidateLocalRegistration({ clearConvKey: true });
         if (typeof clearBrowserRegistrationScope === "function") clearBrowserRegistrationScope(browserRegistrationAttempt);

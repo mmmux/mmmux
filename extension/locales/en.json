@@ -471,6 +471,8 @@
   "cc_wake_tab_switch_label": "Route wake events to this tab",
   "cc_page_auto_label": "Auto",
   "cc_page_auto_aria": "Toggle Auto continuation for current conversation",
+  "cc_page_diag_reg_blocked": "Registration blocked: {reason}",
+  "cc_page_diag_wake_failed": "Last wake not delivered: {reason}",
   "cc_native_host_setup_title": "Local bridge not installed",
   "cc_native_host_setup_hint": "Run this command in your terminal to connect Control Center to local mmmuxd, then retry.",
   "cc_native_host_owner_title": "Native host owned by another channel",
