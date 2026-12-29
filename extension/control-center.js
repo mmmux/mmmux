@@ -514,8 +514,21 @@ function renderPageContext(state) {
   if (info.conversation_id) identity.push(t("cc_page_conversation_id", { value: shortIdentity(info.conversation_id, 48) }));
   pageContextTitle.title = identity.join(" · ");
   pageContextMeta.title = identity.join(" · ");
-  pageContextHelp.hidden = !pageContext.error;
-  pageContextHelp.textContent = pageContext.error || "";
+  let helpText = pageContext.error || "";
+  if (!helpText) {
+    const diag = pageContext.response?.wakeDiagnostics || null;
+    if (diag?.registration?.ok === false) {
+      helpText = t("cc_page_diag_reg_blocked", {
+        reason: String(diag.registration.reason || diag.registration.status || "unknown"),
+      });
+    } else if (diag?.lastWake?.ok === false) {
+      helpText = t("cc_page_diag_wake_failed", {
+        reason: String(diag.lastWake.reason || diag.lastWake.error || diag.lastWake.blocked || "unknown"),
+      });
+    }
+  }
+  pageContextHelp.hidden = !helpText;
+  pageContextHelp.textContent = helpText;
   const pageAutoAvailable = Boolean(
     info?.project_id
       || pageContext.response?.config?.conversationAutomationAvailable === true

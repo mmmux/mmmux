@@ -471,6 +471,8 @@
   "cc_wake_tab_switch_label": "このタブへ Wake をルーティング",
   "cc_page_auto_label": "自動",
   "cc_page_auto_aria": "現在の会話の自動続行を切り替え",
+  "cc_page_diag_reg_blocked": "登録ブロック: {reason}",
+  "cc_page_diag_wake_failed": "前回の Wake 未配信: {reason}",
   "cc_native_host_setup_title": "ローカルブリッジが未インストールです",
   "cc_native_host_setup_hint": "ターミナルで次のコマンドを実行して mmmuxd に接続し、再試行してください。",
   "cc_native_host_owner_title": "ネイティブホストが別のチャネルに紐付いています",

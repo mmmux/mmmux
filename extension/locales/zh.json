@@ -471,6 +471,8 @@
   "cc_wake_tab_switch_label": "将唤醒事件路由至当前标签页",
   "cc_page_auto_label": "自动",
   "cc_page_auto_aria": "切换当前会话自动续跑",
+  "cc_page_diag_reg_blocked": "注册受阻：{reason}",
+  "cc_page_diag_wake_failed": "上次唤醒未送达：{reason}",
   "cc_native_host_setup_title": "尚未安装本机桥接宿主",
   "cc_native_host_setup_hint": "在终端运行以下命令以连接本机 mmmuxd 守护进程，然后点击重试。",
   "cc_native_host_owner_title": "原生宿主当前归属其他渠道",

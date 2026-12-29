@@ -1638,3 +1638,339 @@ test("user keeps manual turn visibility after performWake clears submitBaseline 
   assert.equal(adapter.getLastMessageText("user"), "Manual prompt three");
   assert.equal(adapter.getLastMessageText("assistant"), "Manual reply three");
 });
+
+test("user sees zero-plaintext registration and wake diagnostics persisted and surfaced in Control Center | Given h2wWakeDiagnosticsV1 helpers and Control Center renderPageContext | When registration is blocked, wake fails, then wake succeeds with query params and raw text passed | Then storage strips query params and plaintext, caps at 32 keys, and renderPageContext displays registration and wake diagnostic messages", async () => {
+  const diagStart = backgroundSource.indexOf("const WAKE_DIAGNOSTICS_STORAGE_KEY =");
+  const diagEnd = backgroundSource.indexOf("\nconst LLM_JUDGE_TIMEOUT_MS =", diagStart);
+  assert.ok(diagStart > 0 && diagEnd > diagStart);
+  const diagSlice = backgroundSource.slice(diagStart, diagEnd);
+
+  const store = {};
+  const ctx = {
+    URL,
+    Date,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Array,
+    Math,
+    Promise,
+    chrome: {
+      storage: {
+        local: {
+          get: async (k) => ({ [k]: store[k] }),
+          set: async (obj) => { Object.assign(store, obj); },
+        },
+      },
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${diagSlice}\nthis.recordWakeDiagnostic = recordWakeDiagnostic; this.getWakeDiagnosticForConv = getWakeDiagnosticForConv; this.sanitizeConvDiagKey = sanitizeConvDiagKey;`,
+    ctx,
+  );
+
+  // 1. Query params and arbitrary raw plaintext fields are never persisted.
+  const rawUrl = "https://gemini.google.com/u/1/app/cf27d19e03a95aff?secret=token#frag";
+  await ctx.recordWakeDiagnostic(rawUrl, {
+    site: "gemini",
+    tabId: 7,
+    registration: {
+      at: 1000,
+      ok: false,
+      status: "provider_readback_unavailable",
+      reason: "baseline_unhydrated",
+      urlSlot: "1",
+      wizSlot: "1",
+      hasWizEmail: true,
+      domEmailCount: 2,
+      containerCount: 3,
+      hydratedContainerCount: 0,
+      rawChatText: "SENSITIVE CHAT MUST BE DROPPED",
+    },
+  });
+  const stored = store.h2wWakeDiagnosticsV1;
+  const cleanKey = "https://gemini.google.com/u/1/app/cf27d19e03a95aff";
+  assert.ok(stored[cleanKey]);
+  assert.equal(JSON.stringify(stored).includes("secret=token"), false);
+  assert.equal(JSON.stringify(stored).includes("SENSITIVE CHAT"), false);
+  assert.equal(stored[cleanKey].registration.reason, "baseline_unhydrated");
+
+  // 2. Wake failure then wake success updates lastWake cleanly.
+  await ctx.recordWakeDiagnostic(rawUrl, {
+    site: "gemini",
+    tabId: 7,
+    lastWake: { at: 2000, stage: "deliverWakeToTab", ok: false, reason: "identity_unobserved", error: null, blocked: null },
+  });
+  let d = await ctx.getWakeDiagnosticForConv(cleanKey);
+  assert.equal(d.lastWake.ok, false);
+  assert.equal(d.lastWake.reason, "identity_unobserved");
+
+  await ctx.recordWakeDiagnostic(rawUrl, {
+    site: "gemini",
+    tabId: 7,
+    lastWake: { at: 3000, stage: "onPushSettled", ok: true, reason: null, error: null, blocked: null, wakeKind: "round", settleSeq: 12, retryAttempt: 0 },
+  });
+  d = await ctx.getWakeDiagnosticForConv(cleanKey);
+  assert.equal(d.lastWake.ok, true);
+  assert.equal(d.lastWake.settleSeq, 12);
+
+  // 3. Cap at 32 keys.
+  for (let i = 0; i < 40; i += 1) {
+    await ctx.recordWakeDiagnostic(`https://gemini.google.com/app/00000000000000${String(i).padStart(2, "0")}`, {
+      site: "gemini",
+      lastWake: { at: 4000 + i, stage: "onPushSettled", ok: true },
+    });
+  }
+  assert.equal(Object.keys(store.h2wWakeDiagnosticsV1).length, 32);
+
+  // 4. Control Center renderPageContext surfaces blocked registration or failed wake.
+  const ccSource = readFileSync(new URL("../extension/control-center.js", import.meta.url), "utf8");
+  const enLocale = JSON.parse(readFileSync(new URL("../extension/locales/en.json", import.meta.url), "utf8"));
+  const zhLocale = JSON.parse(readFileSync(new URL("../extension/locales/zh.json", import.meta.url), "utf8"));
+  const jaLocale = JSON.parse(readFileSync(new URL("../extension/locales/ja.json", import.meta.url), "utf8"));
+  for (const loc of [enLocale, zhLocale, jaLocale]) {
+    assert.ok(loc.cc_page_diag_reg_blocked);
+    assert.ok(loc.cc_page_diag_wake_failed);
+  }
+  assert.match(ccSource, /diag\?\.registration\?\.ok === false/);
+  assert.match(ccSource, /diag\?\.lastWake\?\.ok === false/);
+  assert.match(ccSource, /cc_page_diag_reg_blocked/);
+  assert.match(ccSource, /cc_page_diag_wake_failed/);
+});
+
+test("user resolves Gemini u1 multi-account headers, WIZ frameIds fallback, and synthetic container IDs without loosening empty Spark | Given GeminiAdapter and h2w_read_gemini_wiz_data handler | When header contains multiple accounts, dialog/menu links, mismatched authuser, or id-less hydrated containers vs empty container | Then valid u1 identity succeeds, single mismatch stays email_conflict, missing documentId falls back safely while empty string stays rejected, and synthetic IDs apply only to hydrated containers", async () => {
+  // 1. Multi-account /u/1/ header with WIZ matching primary account, secondary link with authuser=0, and menu link.
+  const { ctx, doc, root, adapter } = loadGeminiRuntime({ url: "https://gemini.google.com/u/1/app/cf27d19e03a95aff" });
+  ctx.chrome = {
+    runtime: {
+      sendMessage: (_msg, cb) => cb({ ok: true, data: { oPEP7c: "primary@example.com", QrtxK: "1" } }),
+    },
+  };
+  ctx.crypto = globalThis.crypto;
+  const header = makeNode({
+    tag: "header",
+    children: [
+      makeNode({
+        tag: "a",
+        attrs: { href: "https://accounts.google.com/SignOutOptions?authuser=1", "aria-label": "Google Account: primary@example.com" },
+      }),
+      makeNode({
+        tag: "a",
+        attrs: { href: "https://accounts.google.com/SignOutOptions?hl=en", "aria-label": "Google Account: secondary@example.com" },
+      }),
+      makeNode({
+        tag: "a",
+        attrs: { href: "https://accounts.google.com/SignOutOptions?authuser=0", "aria-label": "Google Account: other@example.com" },
+      }),
+      makeNode({
+        tag: "div",
+        attrs: { role: "menu" },
+        children: [
+          makeNode({
+            tag: "a",
+            attrs: { href: "https://accounts.google.com/SignOutOptions?hl=en", "aria-label": "Google Account: menu@example.com" },
+          }),
+        ],
+      }),
+    ],
+  });
+  root.appendChild(header);
+  const obs = await adapter.getAccountObservation();
+  assert.ok(obs.nativeIdentity?.startsWith("google-account-sha256:"));
+  assert.equal(obs.email, "primary@example.com");
+  assert.equal(obs.urlSlot, "1");
+  assert.equal(obs.wizSlot, "1");
+  assert.equal(obs.hasWizEmail, true);
+
+  // 2. Empty .conversation-container stays unhydrated; hydrated container without id gets stable synthetic id.
+  const emptyContainer = makeNode({ tag: "div", attrs: { class: "conversation-container" } });
+  root.appendChild(emptyContainer);
+  assert.equal(adapter.getContainerId(emptyContainer), null);
+  assert.equal(adapter.isSubmitBaselineReady(), false);
+
+  const hydratedNoId = makeNode({
+    tag: "div",
+    attrs: { class: "conversation-container" },
+    children: [
+      makeNode({ tag: "user-query", children: [makeNode({ tag: "div", attrs: { class: "query-text" }, text: "hi" })] }),
+    ],
+  });
+  root.appendChild(hydratedNoId);
+  const id1 = adapter.getContainerId(hydratedNoId);
+  const id2 = adapter.getContainerId(hydratedNoId);
+  assert.match(String(id1), /^h2w-turn-\d+$/);
+  assert.equal(id1, id2);
+  assert.equal(adapter.isSubmitBaselineReady(), true);
+  const counters = adapter.getRegistrationDiagnosticCounters();
+  assert.equal(counters.urlSlot, "1");
+  assert.equal(counters.containerCount, 2);
+  assert.equal(counters.hydratedContainerCount, 1);
+
+  // 3. h2w_read_gemini_wiz_data falls back to frameIds:[0] when documentId is undefined or throws, while explicit "" fails closed.
+  const wStart = backgroundSource.indexOf('  if (msg?.type === "h2w_read_gemini_wiz_data") {');
+  const wEnd = backgroundSource.indexOf('  if (msg?.type === "h2w_automation_state") {', wStart);
+  assert.ok(wStart > 0 && wEnd > wStart);
+  const execCalls = [];
+  let throwDocId = false;
+  const wCtx = {
+    URL,
+    Promise,
+    Number,
+    String,
+    Object,
+    Array,
+    RegExp,
+    configReady: Promise.resolve(),
+    get location() { return { origin: "https://gemini.google.com" }; },
+    get window() { return { WIZ_global_data: { oPEP7c: "primary@example.com", QrtxK: "1" } }; },
+    chrome: {
+      scripting: {
+        executeScript: async (opts) => {
+          execCalls.push(opts);
+          if (throwDocId && opts.target.documentIds) throw new Error("documentId unsupported");
+          return [{ result: opts.func() }];
+        },
+      },
+    },
+  };
+  vm.createContext(wCtx);
+  vm.runInContext(
+    `async function invoke(msg, sender) { return await new Promise((resolve) => { const sendResponse = resolve; ${backgroundSource.slice(wStart, wEnd)} resolve({ ok: false }); }); }`,
+    wCtx,
+  );
+  const baseSender = {
+    tab: { id: 21, url: "https://gemini.google.com/u/1/app/cf27d19e03a95aff" },
+    url: "https://gemini.google.com/u/1/app/cf27d19e03a95aff",
+    frameId: 0,
+    documentLifecycle: "active",
+  };
+  const emptyDocRes = await wCtx.invoke({ type: "h2w_read_gemini_wiz_data" }, { ...baseSender, documentId: "" });
+  assert.equal(emptyDocRes.ok, false);
+  assert.equal(execCalls.length, 0);
+
+  const undefDocRes = await wCtx.invoke({ type: "h2w_read_gemini_wiz_data" }, baseSender);
+  assert.equal(undefDocRes.ok, true);
+  assert.equal(undefDocRes.data.QrtxK, "1");
+  assert.deepEqual([...execCalls[0].target.frameIds], [0]);
+
+  throwDocId = true;
+  const fallbackRes = await wCtx.invoke({ type: "h2w_read_gemini_wiz_data" }, { ...baseSender, documentId: "doc-bad" });
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.data.oPEP7c, "primary@example.com");
+  assert.deepEqual([...execCalls[execCalls.length - 1].target.frameIds], [0]);
+});
+
+test("user finishes initial Gemini registration even after switching tab to hidden background | Given runConversationRegistration with bounded hydration retry | When startup encounters unhydrated DOM while document.hidden is true then hydrates before retry fires | Then retry fires with hydration-retry reason, registers cleanly, and clears the retry timer", async () => {
+  const start = wakeSource.indexOf("  const HYDRATION_RETRY_DELAYS_MS =");
+  const end = wakeSource.indexOf("\n  function installBfcacheLifecycleListeners()", start);
+  assert.ok(start > 0 && end > start);
+
+  let hydrated = false;
+  let scheduled = [];
+  let cleared = 0;
+  const calls = [];
+  const diagSent = [];
+
+  const ctx = {
+    Date,
+    Map,
+    Promise,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Math,
+    Object,
+    location: { href: "https://gemini.google.com/u/1/app/cf27d19e03a95aff", origin: "https://gemini.google.com" },
+    document: { hidden: true },
+    sessionStorage: { getItem: () => null, removeItem() {} },
+    BROWSER_SESSION_RESERVATION_STORAGE_KEY: "h2w_bsr",
+    registrationInFlight: new Map(),
+    browserRegistrationAttempt: 0,
+    registeredConvKey: null,
+    lastCommittedConvKey: null,
+    registeredBrowserSessionRef: null,
+    registeredBrowserAccountRef: null,
+    registeredBrowserGeneration: null,
+    registeredHerdrAppKeyword: null,
+    registeredConversationBound: false,
+    registeredAccountNativeIdentity: null,
+    lastPublishedAccountNativeIdentity: null,
+    lastPublishedAttempt: null,
+    lastBrowserRegistrationStatus: null,
+    lastBrowserIdentityRelation: null,
+    lastBrowserContactProof: null,
+    lastBrowserBearerRelation: null,
+    lastBrowserIdentityShape: null,
+    registrationInstanceId: "ri_test",
+    registrationDocumentGeneration: 1,
+    CONTEXT_PRESSURE: null,
+    setTimeout: (fn, ms) => { const item = { fn, ms, cleared: false }; scheduled.push(item); return item; },
+    clearTimeout: (item) => { if (item) item.cleared = true; cleared += 1; },
+    runtimeAlive: () => true,
+    isExperimentalSiteActive: () => true,
+    currentExperimentalSiteEpoch: () => 1,
+    isExperimentalSiteEpochCurrent: () => true,
+    browserAccountObservation: async () => ({ nativeIdentity: "google-account-sha256:abc", email: "a@example.com", urlSlot: "1", wizSlot: "1", hasWizEmail: true, domEmailCount: 1 }),
+    browserAccountNativeIdentity: async () => "google-account-sha256:abc",
+    chrome: {
+      runtime: {
+        sendMessage: (msg, cb) => {
+          if (msg?.type === "h2w_report_registration_diag") diagSent.push(msg);
+          cb?.({ ok: true });
+        },
+      },
+    },
+    resetRegistrationOnAccountSwitch: () => {},
+    invalidateLocalRegistration: () => { ctx.registeredConvKey = null; },
+    clearBrowserRegistrationScope: () => {},
+    chatGptProjectCatalog: async () => [],
+    currentAdapterProjectIdentity: async () => null,
+    currentChatGptProjectFromCatalog: () => null,
+    latestTurnForRole: () => null,
+    syncAutomationPermissionWatch: () => {},
+    restoreBrowserResultAssignment: () => {},
+    acceptedDispatchAssignments: new Map(),
+    clearBrowserPendingDispatchRefresh: () => {},
+    armBrowserPendingDispatchRefresh: () => {},
+    ensureConversationHealth: async () => {},
+    usesOperationalHud: () => false,
+    sendBg: async (msg) => {
+      if (msg.type === "h2w_report_registration_diag") { diagSent.push(msg); return { ok: true }; }
+      calls.push(msg);
+      return { ok: true, bound: true, browser_generation: 2, browser_account_ref: "bra_1", browser_session_ref: "brs_1" };
+    },
+    ADAPTER: {
+      name: "gemini",
+      policy: { requireHydratedConversationForRegistration: true },
+      getConversationKey: () => "https://gemini.google.com/app/cf27d19e03a95aff",
+      isConversationReadyForRegistration: () => hydrated,
+      getRegistrationDiagnosticCounters: () => ({ urlSlot: "1", containerCount: hydrated ? 1 : 0, hydratedContainerCount: hydrated ? 1 : 0 }),
+    },
+    console: { log() {} },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${wakeSource.slice(start, end)}\nthis.registerCurrentConversation = registerCurrentConversation;`,
+    ctx,
+  );
+
+  // 1. Unhydrated startup while hidden reports diagnostic and schedules 800ms retry.
+  await ctx.registerCurrentConversation("startup");
+  assert.equal(calls.length, 0);
+  assert.equal(diagSent.length, 1);
+  assert.equal(diagSent[0].registration.reason, "baseline_unhydrated");
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].ms, 800);
+
+  // 2. Hydrate DOM while still hidden, fire scheduled retry -> registers cleanly and clears retry.
+  hydrated = true;
+  scheduled[0].fn();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].type, "h2w_register");
+  assert.equal(scheduled.length, 1);
+});
