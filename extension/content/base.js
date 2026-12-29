@@ -175,7 +175,7 @@ function registerH2WAdapter(adapter) {
 // outside the page DOM and cannot be automated by the extension.
 const H2W_PERMISSION_DIALOG_RE = /(允许|授权|权限|同意|allow|permission|grant|approve)/i;
 const H2W_ALLOW_BUTTON_RE = /^(ok|yes|continue)$/i;
-const H2W_PERSISTENT_ALLOW_BUTTON_RE = /^(始终允许|always allow)$/i;
+const H2W_PERSISTENT_ALLOW_BUTTON_RE = /^(?:始终允许|总是允许|always allow)(?:\s+.*)?$/i;
 const H2W_MMMUX_APP_RE = /(?:^|[^a-z0-9])(?:herdr|mmmux)(?:$|[^a-z0-9]|_[a-z0-9_]+)/i;
 const H2W_DENY_BUTTON_RE = /(拒绝|取消|不允许|cancel|don['’]t allow|do not allow|deny|decline|block|no\b)/i;
 function isPermissionDialogText(text) {
@@ -192,7 +192,8 @@ function isAllowButtonText(text) {
 }
 function isPersistentAllowButtonText(text) {
   const t = String(text || "").trim();
-  if (!t || t.length > 24) return false;
+  if (!t || t.length > 36) return false;
+  if (H2W_DENY_BUTTON_RE.test(t)) return false;
   return H2W_PERSISTENT_ALLOW_BUTTON_RE.test(t);
 }
 function isDenyButtonText(text) {

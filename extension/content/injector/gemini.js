@@ -524,7 +524,9 @@ class GeminiAdapter extends BaseAdapter {
       seen.add(candidate);
       matches.push(candidate);
     }
-    return matches;
+    // Collapse nested clickable wrappers (e.g. <mat-option><button>MMmux</button></mat-option>)
+    // to their outermost option element so a single menu row is not treated as ambiguous.
+    return matches.filter((el) => !matches.some((other) => other !== el && other.contains?.(el)));
   }
 
   getComposerAppSuggestionButtons(keyword) {

@@ -2590,9 +2590,15 @@ function normalizeHerdrMentionAlias(value) {
       }
     })();
   }
+  let permVisibilityHandler = null;
   function permissionStop() {
     if (permObs) { try { permObs.disconnect(); } catch (e) {} permObs = null; }
     if (permScheduler) { try { permScheduler.cancel(); } catch (_) {} permScheduler = null; }
+    if (permVisibilityHandler) {
+      try { document.removeEventListener("visibilitychange", permVisibilityHandler); } catch (_) {}
+      try { window.removeEventListener("focus", permVisibilityHandler); } catch (_) {}
+      permVisibilityHandler = null;
+    }
   }
   function startPermissionWatch(durationMs = 90000, options = null) {
     const persistent = !Number.isFinite(durationMs);
@@ -2621,6 +2627,13 @@ function normalizeHerdrMentionAlias(value) {
       if (permScheduler) permScheduler.schedule();
       else permissionTryClick();
     });
+    permVisibilityHandler = () => {
+      if (document.hidden) return;
+      if (permScheduler) permScheduler.schedule();
+      else permissionTryClick();
+    };
+    try { document.addEventListener("visibilitychange", permVisibilityHandler); } catch (_) {}
+    try { window.addEventListener("focus", permVisibilityHandler); } catch (_) {}
     // childList catches late mounts; attributes catches buttons that later become enabled.
     try {
       permObs.observe(document.body, {
@@ -10499,6 +10512,65 @@ function normalizeHerdrMentionAlias(value) {
     }, 5000);
   }
 
+  let autoMountMmmuxStarted = false;
+  let autoMountMmmuxInFlight = false;
+  const autoMountedTurnKeys = new Set();
+  function currentAutoMountTurnKey() {
+    const convKey = typeof ADAPTER.getConversationKey === "function"
+      ? (ADAPTER.getConversationKey() || location.pathname)
+      : location.pathname;
+    const turns = document.querySelectorAll(".conversation-container user-query, user-query").length;
+    return `${convKey}#${turns}`;
+  }
+  async function maybeAutoMountMmmuxInEmptyComposer() {
+    if (ADAPTER.name !== "gemini") return;
+    if (autoMountMmmuxInFlight || wakeInFlight) return;
+    if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
+    if (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus())) return;
+    if (typeof composerIsComposing === "boolean" && composerIsComposing) return;
+    if (typeof ADAPTER.getSelectedComposerApps !== "function"
+        || typeof ADAPTER.getComposerTextWithoutAppPills !== "function") return;
+    const input = typeof ADAPTER.getInputEl === "function" ? ADAPTER.getInputEl() : null;
+    if (!input) return;
+    const active = document.activeElement;
+    if (active !== input && !(typeof input.contains === "function" && input.contains(active))) return;
+    if (ADAPTER.getComposerTextWithoutAppPills() !== "") return;
+    const selected = ADAPTER.getSelectedComposerApps();
+    if (selected.includes("mmmux") || selected.includes("herdr")) return;
+    const turnKey = currentAutoMountTurnKey();
+    if (autoMountedTurnKeys.has(turnKey)) return;
+    autoMountedTurnKeys.add(turnKey);
+    if (autoMountedTurnKeys.size > 64) {
+      const oldest = autoMountedTurnKeys.values().next().value;
+      if (oldest) autoMountedTurnKeys.delete(oldest);
+    }
+    autoMountMmmuxInFlight = true;
+    try {
+      await ensureRequiredComposerApps(["mmmux"]);
+    } catch (_) {
+      // Non-fatal: leave composer clean if @MMmux is unavailable on this account.
+    } finally {
+      autoMountMmmuxInFlight = false;
+    }
+  }
+  function startAutoMountMmmuxWatch() {
+    if (autoMountMmmuxStarted || ADAPTER.name !== "gemini") return;
+    autoMountMmmuxStarted = true;
+    const schedule = () => {
+      setTimeout(() => { void maybeAutoMountMmmuxInEmptyComposer(); }, 120);
+    };
+    try {
+      document.addEventListener("focusin", (ev) => {
+        const input = typeof ADAPTER.getInputEl === "function" ? ADAPTER.getInputEl() : null;
+        if (!input) return;
+        if (ev?.target === input || (typeof input.contains === "function" && input.contains(ev?.target))) {
+          schedule();
+        }
+      }, true);
+    } catch (_) {}
+    schedule();
+  }
+
   function ensureWakeWatchersMounted() {
     if (wakeWatchersMounted) return;
     wakeWatchersMounted = true;
@@ -10512,6 +10584,7 @@ function normalizeHerdrMentionAlias(value) {
     }
     if (ADAPTER.name === "gemini") {
       startProviderTurnEndWatch();
+      startAutoMountMmmuxWatch();
     }
   }
 
