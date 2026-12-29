@@ -21,7 +21,8 @@
       "env": [
         "MMMUX_TRAY_SOCKET_DIR"
       ]
-    }
+    },
+    "windows": true
   },
   "entry": "Tray.tsx",
   "schemes": [
