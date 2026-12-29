@@ -9,6 +9,7 @@
     ],
     "application": true,
     "notifications": true,
+    "statusBar": true,
     "openUrl": {
       "schemes": [
         "https"
@@ -16,7 +17,8 @@
     },
     "process": {
       "execute": [
-        "asset:/@app/mmmux-bridge"
+        "asset:/@app/mmmux-bridge",
+        "mmmux"
       ],
       "env": [
         "MMMUX_TRAY_SOCKET_DIR"

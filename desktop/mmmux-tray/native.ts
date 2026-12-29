@@ -1,7 +1,9 @@
 import { openUrl } from "nsh";
 import { spawn } from "process";
 
-const executable = "asset:/@app/mmmux-bridge";
+const BUNDLED_EXECUTABLE = "asset:/@app/mmmux-bridge";
+const FALLBACK_EXECUTABLE = "mmmux";
+let preferredExecutable = BUNDLED_EXECUTABLE;
 
 export function streamBridge(
   operation: string,
@@ -10,35 +12,73 @@ export function streamBridge(
   onExit: (error: Error | null) => void,
   timeoutMs?: number,
 ): () => void {
-  const child = spawn(executable, ["__tray-bridge", operation], {
-    lines: true, stdin: input === undefined ? "null" : "pipe", timeoutMs,
-  });
   let stopped = false;
-  let error: Error | null = null;
-  child.on("stdout", (line) => {
-    if (stopped) return;
+  let activeKill: (() => void) | null = null;
+
+  const launch = (exe: string, allowFallback: boolean) => {
+    let sawOutput = false;
+    let error: Error | null = null;
+    let child: ReturnType<typeof spawn>;
     try {
-      const value = JSON.parse(line) as Record<string, unknown>;
-      if (value.event === "error") error = new Error(String(value.reason ?? "bridge_unavailable"));
-      else onValue(value);
-    } catch {
-      error = new Error("invalid_bridge_response");
-      child.kill();
+      child = spawn(exe, ["__tray-bridge", operation], {
+        lines: true,
+        stdin: input === undefined ? "null" : "pipe",
+        timeoutMs,
+      });
+    } catch (spawnErr) {
+      if (allowFallback && exe !== FALLBACK_EXECUTABLE && !stopped) {
+        preferredExecutable = FALLBACK_EXECUTABLE;
+        launch(FALLBACK_EXECUTABLE, false);
+        return;
+      }
+      if (!stopped) {
+        stopped = true;
+        onExit(spawnErr instanceof Error ? spawnErr : new Error("bridge_unavailable"));
+      }
+      return;
     }
-  });
-  child.on("exit", (result) => {
-    if (stopped) return;
-    stopped = true;
-    onExit(error ?? (result.code === 0 ? null : new Error(result.errorCode ?? "bridge_unavailable")));
-  });
-  if (input !== undefined) {
-    child.write(input);
-    child.end();
-  }
+
+    activeKill = () => {
+      try { child.kill(); } catch (_) {}
+    };
+
+    child.on("stdout", (line) => {
+      if (stopped) return;
+      sawOutput = true;
+      preferredExecutable = exe;
+      try {
+        const value = JSON.parse(line) as Record<string, unknown>;
+        if (value.event === "error") error = new Error(String(value.reason ?? "bridge_unavailable"));
+        else onValue(value);
+      } catch {
+        error = new Error("invalid_bridge_response");
+        child.kill();
+      }
+    });
+
+    child.on("exit", (result) => {
+      if (stopped) return;
+      if (allowFallback && !sawOutput && exe !== FALLBACK_EXECUTABLE && result.code !== 0) {
+        preferredExecutable = FALLBACK_EXECUTABLE;
+        launch(FALLBACK_EXECUTABLE, false);
+        return;
+      }
+      stopped = true;
+      onExit(error ?? (result.code === 0 ? null : new Error(result.errorCode ?? "bridge_unavailable")));
+    });
+
+    if (input !== undefined) {
+      child.write(input);
+      child.end();
+    }
+  };
+
+  launch(preferredExecutable, preferredExecutable === BUNDLED_EXECUTABLE);
+
   return () => {
     if (stopped) return;
     stopped = true;
-    child.kill();
+    activeKill?.();
   };
 }
 

@@ -84,16 +84,25 @@ export function createPreferencesStore(initial?: Partial<TrayPreferencesData>) {
   }
 
   async function hydrate() {
+    let hadLocal = false;
     try {
       const saved = await Storage.getItem(STORAGE_KEY);
-      if (saved) apply(JSON.parse(saved) as Partial<TrayPreferencesData>);
+      if (saved) {
+        apply(JSON.parse(saved) as Partial<TrayPreferencesData>);
+        hadLocal = true;
+      }
     } catch {
       // Ignore storage read failure in headless tests
     }
     try {
       const res = await callBridge("preferences-get");
       if (res && typeof res.preferences === "object" && res.preferences) {
-        apply(res.preferences as Partial<TrayPreferencesData>);
+        const remote = res.preferences as Partial<TrayPreferencesData>;
+        if (!hadLocal) {
+          apply(remote);
+        } else if (remote.onboarding_completed && !onboardingCompleted()) {
+          apply({ ...snapshot(), ...remote, language: language() });
+        }
       }
     } catch {
       // Ignore bridge failure when offline or in tests
