@@ -495,7 +495,11 @@ function renderPageContext(state) {
   }
 
   pageContextCard.hidden = false;
-  pageContextTitle.textContent = siteLabel(info.site);
+  const rawConvId = info.conversation_id
+    ? shortIdentity(info.conversation_id, 6)
+    : (info.project_id ? shortIdentity(String(info.project_id).replace(/^g-p-/, ""), 6) : "");
+  const shortConv = rawConvId ? `#${rawConvId}` : "";
+  pageContextTitle.textContent = shortConv ? `${siteLabel(info.site)} ${shortConv}` : siteLabel(info.site);
   const accountDisplay = typeof pageContext.response?.accountDisplay === "string"
     ? pageContext.response.accountDisplay
     : "";
@@ -508,6 +512,7 @@ function renderPageContext(state) {
   const identity = [];
   if (info.project_id) identity.push(t("cc_page_project_id", { value: shortIdentity(info.project_id, 48) }));
   if (info.conversation_id) identity.push(t("cc_page_conversation_id", { value: shortIdentity(info.conversation_id, 48) }));
+  pageContextTitle.title = identity.join(" · ");
   pageContextMeta.title = identity.join(" · ");
   pageContextHelp.hidden = !pageContext.error;
   pageContextHelp.textContent = pageContext.error || "";
@@ -558,7 +563,29 @@ function syncPinnedTargetForCurrentConversation(panes = store.get().panes || [])
     };
     return;
   }
-  pinnedTarget = convPinnedTargets[bindingKey] || null;
+  const savedConvTarget = convPinnedTargets[bindingKey] || null;
+  if (savedConvTarget?.workspace_id && pageContextBindingIds().has(String(savedConvTarget.workspace_id))) {
+    // Bound workspace has no pinned_pane_id (e.g. displaced by another conversation claiming it).
+    void persistConvPinnedTarget(bindingKey, null);
+    pinnedTarget = null;
+    return;
+  }
+  pinnedTarget = savedConvTarget;
+}
+
+async function resolveCurrentTargetTab() {
+  let localTabs = [];
+  try {
+    localTabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch (_) {}
+  const winId = Number.isInteger(localTabs[0]?.windowId) ? localTabs[0].windowId : null;
+  try {
+    const resolved = await bg({ type: "h2w_resolve_active_tab", windowId: winId });
+    if (resolved?.ok && resolved.tab?.id) {
+      return localTabs.find((tab) => tab.id === resolved.tab.id) || resolved.tab;
+    }
+  } catch (_) {}
+  return localTabs[0] || null;
 }
 
 async function persistConvPinnedTarget(bindingKey, target) {
@@ -578,15 +605,14 @@ async function persistConvPinnedTarget(bindingKey, target) {
 
 async function refreshPageContext() {
   const seq = ++pageContextRefreshSeq;
-  let tabs = [];
-  try { tabs = await chrome.tabs.query({ active: true, currentWindow: true }); }
+  let tab = null;
+  try { tab = await resolveCurrentTargetTab(); }
   catch (error) {
     if (seq !== pageContextRefreshSeq) return;
     pageContext = { loading: false, tabId: null, windowId: null, response: null, error: String(error?.message || error) };
     renderAll();
     return;
   }
-  const tab = tabs[0] || null;
   if (seq !== pageContextRefreshSeq) return;
   if (!tab?.id) {
     pageContext = { loading: false, tabId: null, windowId: tab?.windowId || null, response: null, error: null };
@@ -1076,6 +1102,9 @@ try {
   chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
     if (tab?.active && (changeInfo?.url || changeInfo?.status === "complete")) void refreshPageContext();
   });
+  chrome.windows?.onFocusChanged?.addListener((windowId) => {
+    if (windowId !== chrome.windows?.WINDOW_ID_NONE) void refreshPageContext();
+  });
 } catch (_) {}
 
 function tierDisplayLabel(tier) {
@@ -1283,6 +1312,10 @@ function handleControlMessage(message, portGen = activePortGen) {
     renderUpgradeBanner();
   } else if (message?.type === "mmmux_control_binding_changed") {
     void refreshPageContext();
+  } else if (message?.type === "mmmux_control_active_tab_changed") {
+    if (Number.isInteger(message.tabId) && message.tabId !== pageContext.tabId) {
+      void refreshPageContext();
+    }
   } else if (message?.type === "mmmux_control_runtime") {
     eventStreamHealthy = message.healthy === true;
     if (message.healthy === true) runtimeHealthy = true;
@@ -1638,7 +1671,7 @@ wakeTabBindSwitch?.addEventListener("click", async () => {
     return;
   }
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const tab = await resolveCurrentTargetTab();
     if (!tab?.id || !tab.url) {
       if (statusEl) statusEl.textContent = t("cc_wake_no_active_tab");
       return;

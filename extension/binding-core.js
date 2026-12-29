@@ -364,6 +364,68 @@ export function selectBindingsForPaneEvent(workspaceBindingEntries, paneId, work
   return exactMatches.length > 0 ? exactMatches : unpinnedWildcards;
 }
 
+export function transferExclusivePanePinInWorkspace(
+  bindingsMap,
+  targetStoreKey,
+  workspaceId,
+  nextPinnedPaneId,
+  wsAgents = [],
+  recomputeBindingScopeFn = null,
+) {
+  const nextPin = normalizePinnedPaneId(nextPinnedPaneId);
+  const ws = String(workspaceId || "").trim();
+  if (!bindingsMap || typeof bindingsMap !== "object" || !ws || !nextPin) return [];
+  const displacedStoreKeys = [];
+  for (const [otherKey, other] of Object.entries(bindingsMap)) {
+    if (otherKey === targetStoreKey || !other || typeof other !== "object") continue;
+    const otherWs = String(other.workspace_id || "").trim();
+    if (otherWs !== ws) continue;
+    if (normalizePinnedPaneId(other.pinned_pane_id) !== nextPin) continue;
+    const updated = { ...other, pinned_pane_id: null };
+    if (typeof recomputeBindingScopeFn === "function") {
+      recomputeBindingScopeFn(updated, wsAgents);
+    } else {
+      const scope = filterScopeAgentsForBinding(updated, wsAgents);
+      const nextWp = {};
+      for (const a of scope) {
+        const pid = normalizePinnedPaneId(a?.pane || a?.pane_id || a?.id);
+        if (a?.status === "working" && pid) nextWp[pid] = true;
+      }
+      updated.workingPanes = nextWp;
+      if (Object.keys(nextWp).length > 0) updated.status = "working";
+      else if (scope.some((a) => a?.status === "blocked")) updated.status = "blocked";
+      else if (scope.some((a) => a?.status === "done")) updated.status = "done";
+      else if (scope.length > 0) updated.status = "idle";
+      else updated.status = "unknown";
+      updated.revision = bindingRevision(updated);
+    }
+    bindingsMap[otherKey] = updated;
+    displacedStoreKeys.push(otherKey);
+  }
+  return displacedStoreKeys;
+}
+
+export function pickPreferredActiveTab(
+  tabs,
+  { windowInteractedTabId = null, globalInteractedTabId = null, isSupportedUrl = null } = {},
+) {
+  if (!Array.isArray(tabs) || tabs.length === 0) return null;
+  if (tabs.length === 1) return tabs[0];
+  if (Number.isInteger(windowInteractedTabId)) {
+    const winMatch = tabs.find((t) => t?.id === windowInteractedTabId);
+    if (winMatch) return winMatch;
+  }
+  if (Number.isInteger(globalInteractedTabId)) {
+    const globalMatch = tabs.find((t) => t?.id === globalInteractedTabId);
+    if (globalMatch) return globalMatch;
+  }
+  if (typeof isSupportedUrl === "function") {
+    const webMatch = tabs.find((t) => Boolean(isSupportedUrl(t?.url)));
+    if (webMatch) return webMatch;
+  }
+  return tabs[0];
+}
+
 export function decideWorkspaceWake(prev, kind, data, scopeAgents) {
   const status = prev?.status ?? null;
   const lastSettle = prev?.lastSettle ?? null;

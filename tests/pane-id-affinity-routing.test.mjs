@@ -10,8 +10,10 @@ import {
   formatWorkspaceRoster,
   isIdleNudgeText,
   normalizePinnedPaneId,
+  pickPreferredActiveTab,
   reconcileWorkspaceWakeKind,
   selectBindingsForPaneEvent,
+  transferExclusivePanePinInWorkspace,
 } from "../extension/binding-core.js";
 
 const backgroundSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
@@ -370,4 +372,56 @@ test("user mounts @MMmux on Gemini even when the browser window is unfocused and
   assert.ok(startupAnchor > 0);
   const geminiBranch = wakeSource.slice(startupAnchor, startupAnchor + 900);
   assert.match(geminiBranch, /else if \(ADAPTER\.name === "gemini"\)\s*\{[^}]*startProviderTurnEndWatch\(\);[^}]*startAutoMountMmmuxWatch\(\);/s);
+});
+
+test("user resolves the most recently interacted split-view tab instead of tabs[0] | Given two simultaneously active Gemini tabs #0ef742 and #cf27d1 in the same window | When pickPreferredActiveTab runs with window, global, or URL preference | Then #cf27d1 wins over tabs[0]", () => {
+  const tabs = [
+    { id: 1313314139, windowId: 7, active: true, url: "https://gemini.google.com/app/0ef74230fb2c1a3a" },
+    { id: 1313314140, windowId: 7, active: true, url: "https://gemini.google.com/app/cf27d19e03a95aff" },
+  ];
+  assert.equal(pickPreferredActiveTab(tabs, { windowInteractedTabId: 1313314140 })?.id, 1313314140);
+  assert.equal(pickPreferredActiveTab(tabs, { globalInteractedTabId: 1313314140 })?.id, 1313314140);
+  const mixed = [
+    { id: 1, windowId: 7, active: true, url: "https://example.com/" },
+    { id: 2, windowId: 7, active: true, url: "https://gemini.google.com/app/cf27d19e03a95aff" },
+  ];
+  assert.equal(pickPreferredActiveTab(mixed, { isSupportedUrl: (u) => String(u).includes("gemini.google.com") })?.id, 2);
+});
+
+test("user hands off pinned_pane_id exclusively within the same workspace without old tab stealing wakes | Given 0ef74230fb2c1a3a::ws_a94d7500 holds pinned_pane_id t2m2 | When cf27d19e03a95aff::ws_a94d7500 claims t2m2 via transferExclusivePanePinInWorkspace | Then the old binding clears pinned_pane_id to null and t2m2 events route exclusively to cf27d19e03a95aff", () => {
+  const ws = "ws_a94d7500";
+  const oldKey = "https://gemini.google.com/app/0ef74230fb2c1a3a::ws_a94d7500";
+  const newKey = "https://gemini.google.com/app/cf27d19e03a95aff::ws_a94d7500";
+  const bindingsMap = {
+    [oldKey]: { workspace_id: ws, pinned_pane_id: "t2m2", status: "working", workingPanes: { t2m2: true } },
+    [newKey]: { workspace_id: ws, pinned_pane_id: "t2m2", status: "working", workingPanes: { t2m2: true } },
+  };
+  const wsAgents = [
+    { pane: "t2m2", workspace: ws, status: "done" },
+    { pane: "t2m8", workspace: ws, status: "idle" },
+  ];
+  const displaced = transferExclusivePanePinInWorkspace(bindingsMap, newKey, ws, "t2m2", wsAgents);
+  assert.deepEqual(displaced, [oldKey]);
+  assert.equal(bindingsMap[oldKey].pinned_pane_id, null);
+  assert.equal(bindingsMap[oldKey].status, "done");
+  assert.equal(bindingsMap[newKey].pinned_pane_id, "t2m2");
+
+  const routed = selectBindingsForPaneEvent(Object.entries(bindingsMap), "t2m2", wsAgents);
+  assert.deepEqual(routed.map(([k]) => k), [newKey]);
+});
+
+test("user sees short 6-char conversation ID in Control Center and live split-view focus wiring without extra timers | Given control-center.js and wake.js | When inspecting pageContextTitle rendering, resolveCurrentTargetTab usage, focus listeners, and interaction tracker | Then short #<6-char> ID renders on title, active-tab broadcast and window focus trigger refresh, and wake.js uses passive events with zero new setInterval", () => {
+  const ccSource = readFileSync(new URL("../extension/control-center.js", import.meta.url), "utf8");
+  const wakeSource = readFileSync(new URL("../extension/content/wake.js", import.meta.url), "utf8");
+  assert.match(ccSource, /pageContextTitle\.textContent\s*=\s*shortConv\s*\?\s*`\$\{siteLabel\(info\.site\)\}\s+\$\{shortConv\}`\s*:\s*siteLabel\(info\.site\)/);
+  assert.match(ccSource, /message\?\.type === "mmmux_control_active_tab_changed"/);
+  assert.match(ccSource, /chrome\.windows\?\.onFocusChanged\?\.addListener/);
+  assert.ok((ccSource.match(/await resolveCurrentTargetTab\(\)/g) || []).length >= 2);
+  const trackerStart = wakeSource.indexOf("function installActiveTabInteractionTracker()");
+  const trackerEnd = wakeSource.indexOf("function ensureWakeWatchersMounted()", trackerStart);
+  assert.ok(trackerStart > 0 && trackerEnd > trackerStart);
+  const trackerBody = wakeSource.slice(trackerStart, trackerEnd);
+  assert.match(trackerBody, /pointerdown/);
+  assert.match(trackerBody, /h2w_tab_interacted/);
+  assert.doesNotMatch(trackerBody, /setInterval/);
 });
