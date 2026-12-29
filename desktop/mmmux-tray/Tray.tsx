@@ -124,16 +124,40 @@ function showGuard(id: string) {
   Window.get("mmmux")?.focus();
 }
 
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+let reconnectDelayMs = 2000;
+
+function clearReconnectTimer() {
+  if (reconnectTimer !== undefined) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+  }
+}
+
+function scheduleReconnect(generation: number) {
+  clearReconnectTimer();
+  const delay = reconnectDelayMs;
+  reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15000);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = undefined;
+    if (generation !== streamGeneration) return;
+    void connect(false).catch(() => {});
+  }, delay);
+}
+
 function connect(startService = false): Promise<void> {
   const generation = ++streamGeneration;
+  clearReconnectTimer();
   stopStream?.();
   connected.set(false);
   return new Promise((resolve, reject) => {
+    let settled = false;
     try {
       stopStream = streamBridge(startService ? "watch-or-serve" : "watch", undefined, (message) => {
         if (generation !== streamGeneration) return;
         const snapshot = message.result as TraySnapshot | undefined;
         if (!snapshot?.status || !Array.isArray(snapshot.pending)) return;
+        const wasConnected = connected();
         if (daemonInstance !== snapshot.status.daemon_instance_id) {
           daemonInstance = snapshot.status.daemon_instance_id;
           notices.reset();
@@ -147,16 +171,30 @@ function connect(startService = false): Promise<void> {
         }
         store.applyTraySnapshot(snapshot);
         connected.set(true);
-        resolve();
+        reconnectDelayMs = 2000;
+        if (!wasConnected) {
+          void refreshCloudSnapshot();
+        }
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
         notices.update(store.approvalQueue(), queueGroups(store.trayTasks()).done, machine);
       }, (error) => {
         if (generation !== streamGeneration) return;
         connected.set(false);
         store.trayDisconnected();
         notices.update([], [], machine);
-        reject(error ?? new Error("daemon_unreachable"));
+        scheduleReconnect(generation);
+        if (!settled) {
+          settled = true;
+          reject(error ?? new Error("daemon_unreachable"));
+        }
       });
-    } catch (error) { reject(error); }
+    } catch (error) {
+      scheduleReconnect(generation);
+      reject(error);
+    }
   });
 }
 
@@ -717,7 +755,6 @@ function GuardView() {
             }, () => notificationHelp.set(t("notifyUnavailable")));
           }}
         />
-        {!connected() ? <ActionButton label={t("reconnect")} compact press={() => { void connect(true).catch(() => {}); }} /> : null}
       </View>
       {notificationHelp() ? <Text class="text-xs" style={{ color: c.muted }}>{notificationHelp()}</Text> : null}
 
@@ -734,7 +771,13 @@ function GuardView() {
         decide={(decision, id) => { void store.submitDecisionViaIpc(decision, id); }}
         revoke={() => { void store.revokeAllTrust(); }}
       />
-      {store.ipcErrorMessage() ? <Text class="text-xs" style={{ color: c.alert }}>{store.ipcErrorMessage()}</Text> : null}
+      {store.ipcErrorMessage() ? (
+        <Text class="text-xs" style={{ color: c.alert }}>
+          {store.ipcErrorMessage() === "Local service disconnected" || store.ipcErrorMessage() === "daemon_unreachable"
+            ? t("statusDisconnected")
+            : store.ipcErrorMessage()}
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -967,7 +1010,13 @@ function SettingsView() {
         />
       </View>
 
-      <Text class="text-xs" style={{ color: c.muted }}>{t("versionLabel")} v26.1228.13</Text>
+      <Text class="text-xs" style={{ color: c.muted }}>
+        {t("versionLabel")} {(() => {
+          const snap = cloudSnapshot();
+          const cur = snap?.devices?.find((d) => d.id === snap.device_id);
+          return cur?.client_version ? `v${cur.client_version}` : "—";
+        })()}
+      </Text>
     </View>
   );
 }
@@ -1019,7 +1068,12 @@ export function TrayApp() {
         activeTab.set("guard");
       }
     });
-    return () => { stopOpen(); stopNotice(); streamGeneration++; stopStream?.(); flow.cancel(); notices.reset(); };
+    const cloudTimer = setInterval(() => {
+      if (flow.result()?.paired) {
+        void refreshCloudSnapshot();
+      }
+    }, 30000);
+    return () => { clearInterval(cloudTimer); clearReconnectTimer(); stopOpen(); stopNotice(); streamGeneration++; stopStream?.(); flow.cancel(); notices.reset(); };
   });
 
   effect(() => {
