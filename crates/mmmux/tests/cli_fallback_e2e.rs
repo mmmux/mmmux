@@ -490,3 +490,89 @@ async fn zero_mux_session_orchestration_ls_spawn_send_wait_graph_stop() {
     assert_eq!(stop["ok"], true);
     assert_eq!(stop["state"], "killed");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn m2c_offline_cli_discovers_and_spawns_tmux_and_rex_sessions() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = TempFixture::new("m2c_offline_kernels");
+    let bin_dir = fx.root.join("mock-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let mk_bin = |name: &str, body: &str| {
+        let p = bin_dir.join(name);
+        fs::write(&p, body).unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+    };
+    mk_bin(
+        "tmux",
+        r#"#!/bin/sh
+case "$1" in
+  -V) echo "tmux 3.6b" ;;
+  set-option) exit 0 ;;
+  set-environment) exit 0 ;;
+  list-panes) printf "%%3\tdev\t0\t/tmp\tsh\t0\ttmux-off\n" ;;
+  new-session) echo "%12" ;;
+  *) exit 0 ;;
+esac
+"#,
+    );
+    mk_bin(
+        "rex",
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo "rex 1.0" ;;
+  ls) echo '[{"id":"rx_5","title":"rex-off","status":"idle"}]' ;;
+  spawn) echo '{"id":"rx_9","title":"rex-new","status":"working"}' ;;
+  *) exit 0 ;;
+esac
+"#,
+    );
+    let ctx = CliContext {
+        home_dir: fx.home.clone(),
+        config_dir: fx.config.clone(),
+        socket_path: fx.socket.clone(),
+        path_dirs: vec![bin_dir],
+        os: std::env::consts::OS.to_owned(),
+        is_tty: false,
+        confirm_fn: None,
+    };
+
+    let ls_out = run_fallback_cli_with_ctx(&argv(&["ls", "--json"]), &ctx)
+        .await
+        .unwrap();
+    let ls: Value = serde_json::from_str(&ls_out).unwrap();
+    let sids: Vec<&str> = ls["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["session_id"].as_str())
+        .collect();
+    assert!(sids.contains(&"tmux:%3"), "sids={sids:?}");
+    assert!(sids.contains(&"rex:rx_5"), "sids={sids:?}");
+
+    let tmux_spawn = run_fallback_cli_with_ctx(
+        &argv(&[
+            "spawn", "--kernel", "tmux", "--name", "t-new", "--json", "--", "/bin/sh",
+        ]),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let ts: Value = serde_json::from_str(&tmux_spawn).unwrap();
+    assert_eq!(ts["session_id"], "tmux:%12");
+    assert_eq!(ts["kernel"], "tmux");
+
+    let rex_spawn = run_fallback_cli_with_ctx(
+        &argv(&[
+            "spawn", "--kernel", "rex", "--name", "r-new", "--json", "--", "/bin/sh",
+        ]),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let rs: Value = serde_json::from_str(&rex_spawn).unwrap();
+    assert_eq!(rs["session_id"], "rex:rx_9");
+    assert_eq!(rs["kernel"], "rex");
+}

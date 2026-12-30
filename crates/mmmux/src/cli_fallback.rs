@@ -2162,6 +2162,83 @@ fn list_all_sessions(ctx: &CliContext) -> Vec<Value> {
             }
         }
     }
+    // 3. Discover external tmux panes when tmux binary is available
+    if let Some(tmux_bin) = ctx.find_bin("tmux") {
+        let out = Command::new(&tmux_bin)
+            .args([
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_id}\t#{session_name}\t#{window_name}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_dead}\t#{pane_title}",
+            ])
+            .output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if parts.len() < 7 {
+                    continue;
+                }
+                let pane_id = parts[0].trim();
+                if pane_id.is_empty() {
+                    continue;
+                }
+                let sess = parts[1].trim();
+                let win = parts[2].trim();
+                let cwd = parts[3].trim();
+                let is_dead = parts[5].trim() == "1";
+                let title = parts[6].trim();
+                rows.push(json!({
+                    "session_id": format!("tmux:{pane_id}"),
+                    "kernel": "tmux",
+                    "native_id": pane_id,
+                    "name": if title.is_empty() { format!("{sess}:{win}") } else { title.to_owned() },
+                    "parent_session_id": Value::Null,
+                    "state": if is_dead { "done" } else { "active" },
+                    "workspace": (!cwd.is_empty()).then_some(cwd),
+                }));
+            }
+        }
+    }
+    // 4. Discover external rex sessions when rex binary is available
+    if let Some(rex_bin) = ctx.find_bin("rex") {
+        let out = Command::new(&rex_bin).args(["ls", "--json"]).output();
+        if let Ok(o) = out
+            && o.status.success()
+            && let Ok(val) = serde_json::from_slice::<Value>(&o.stdout)
+        {
+            let arr = val
+                .get("sessions")
+                .or_else(|| val.get("panes"))
+                .or_else(|| val.get("blocks"))
+                .and_then(Value::as_array)
+                .or_else(|| val.as_array());
+            if let Some(items) = arr {
+                for item in items {
+                    let Some(nid) = item
+                        .get("id")
+                        .or_else(|| item.get("session_id"))
+                        .or_else(|| item.get("block_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    rows.push(json!({
+                        "session_id": format!("rex:{nid}"),
+                        "kernel": "rex",
+                        "native_id": nid,
+                        "name": item.get("title").or_else(|| item.get("name")).and_then(Value::as_str),
+                        "parent_session_id": item.get("parent_session_id").or_else(|| item.get("parent")).and_then(Value::as_str),
+                        "state": item.get("status").and_then(Value::as_str).unwrap_or("active"),
+                        "workspace": item.get("cwd").and_then(Value::as_str),
+                    }));
+                }
+            }
+        }
+    }
     rows.sort_by(|a, b| {
         a["session_id"]
             .as_str()
@@ -2353,7 +2430,10 @@ async fn run_session_spawn(args: &[String], ctx: &CliContext) -> Result<String, 
 
     // Prefer mmmuxd's live SessionKernelRegistry when daemon socket is online.
     if let Some(mut client) = connect_daemon_if_running(ctx).await
-        && matches!(selected_kernel.as_str(), "hc" | "mm_native")
+        && matches!(
+            selected_kernel.as_str(),
+            "hc" | "rex" | "tmux" | "mm_native"
+        )
     {
         let resp = client
             .sessions_spawn(json!({
@@ -2395,6 +2475,79 @@ async fn run_session_spawn(args: &[String], ctx: &CliContext) -> Result<String, 
             "state": info.status.unwrap_or_else(|| "working".to_owned()),
         });
         return format_output(json_mode, &val, session_id);
+    }
+    if !use_native && selected_kernel == "tmux" {
+        let tmux_bin = ctx.find_bin("tmux").expect("checked above");
+        let parent_id = parent
+            .as_deref()
+            .and_then(|p| mmmux_core::session_kernel::CanonicalSessionId::parse(p).ok());
+        let tmux_kernel = mmmux_core::session_kernel::TmuxControlKernel::new(
+            "dev_local",
+            Some(tmux_bin.display().to_string()),
+            ctx.socket_path.clone(),
+            None,
+        );
+        let req = mmmux_core::session_kernel::SpawnSessionRequest {
+            command: cmd_parts,
+            cwd,
+            parent_session_id: parent_id,
+            title: name,
+            agent_kind: None,
+            cols: 80,
+            rows: 24,
+            extra_env: BTreeMap::new(),
+        };
+        use mmmux_core::session_kernel::SessionKernel as _;
+        let snap = tmux_kernel
+            .spawn(req)
+            .await
+            .map_err(|e| FallbackCliError::runtime(format!("tmux spawn failed: {e}")))?;
+        let val = json!({
+            "session_id": snap.session_id.as_str(),
+            "kernel": "tmux",
+            "native_id": snap.native_id,
+            "parent_session_id": snap.parent_session_id.as_ref().map(|p| p.as_str()),
+            "name": snap.title,
+            "state": snap.exec_status,
+        });
+        return format_output(json_mode, &val, snap.session_id.to_string());
+    }
+    if !use_native && selected_kernel == "rex" {
+        let rex_bin = ctx.find_bin("rex").expect("checked above");
+        let parent_id = parent
+            .as_deref()
+            .and_then(|p| mmmux_core::session_kernel::CanonicalSessionId::parse(p).ok());
+        let rex_kernel = mmmux_core::session_kernel::RexKernel::new(
+            "dev_local",
+            mmmux_core::session_kernel::discover_rex_socket(),
+            Some(rex_bin.display().to_string()),
+            ctx.socket_path.clone(),
+            None,
+        );
+        let req = mmmux_core::session_kernel::SpawnSessionRequest {
+            command: cmd_parts,
+            cwd,
+            parent_session_id: parent_id,
+            title: name,
+            agent_kind: None,
+            cols: 80,
+            rows: 24,
+            extra_env: BTreeMap::new(),
+        };
+        use mmmux_core::session_kernel::SessionKernel as _;
+        let snap = rex_kernel
+            .spawn(req)
+            .await
+            .map_err(|e| FallbackCliError::runtime(format!("rex spawn failed: {e}")))?;
+        let val = json!({
+            "session_id": snap.session_id.as_str(),
+            "kernel": "rex",
+            "native_id": snap.native_id,
+            "parent_session_id": snap.parent_session_id.as_ref().map(|p| p.as_str()),
+            "name": snap.title,
+            "state": snap.exec_status,
+        });
+        return format_output(json_mode, &val, snap.session_id.to_string());
     }
 
     let native_id = format!("pty_{}", generate_uuid_v7(now_ms()));
