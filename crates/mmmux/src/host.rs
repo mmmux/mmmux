@@ -52,8 +52,10 @@ use mmmux_proto::entitlement::{
     Capability, EntitlementKeyring, EntitlementTicket, PlanTier, verify_ticket,
 };
 use mmmux_proto::frames::{
-    ApprovalHoldV2, ConnectMode, ControlFrameV2, HelloV2, MAX_FRAME_BYTES, P2pSignalV2,
-    PROTOCOL_VERSION_V2, decode_frame, encode_frame,
+    ApprovalHoldV2, ConnectMode, ControlFrameV2, HelloV2, MAX_FRAME_BYTES,
+    MAX_SUPERVISOR_SUMMARY_BYTES, P2pSignalV2, PROTOCOL_VERSION_V2, SupervisorActionDispatchV2,
+    SupervisorActionKind, SupervisorActionOutcome, SupervisorActionReceiptV2, decode_frame,
+    encode_frame,
 };
 use mmmux_proto::pty_attach::PTY_MAX_RESIZE_DIM;
 #[cfg(unix)]
@@ -1504,6 +1506,53 @@ impl LocalPtySession {
         self.alive.load(Ordering::Acquire)
     }
 
+    pub fn write_raw_input(&self, data: &[u8]) -> Result<(), String> {
+        if !self.is_alive() {
+            return Err("terminal session is not alive".to_owned());
+        }
+        #[cfg(not(any(unix, test)))]
+        let _ = data;
+        #[cfg(test)]
+        {
+            let mut guard = self
+                .written_inputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.extend_from_slice(data);
+        }
+        #[cfg(unix)]
+        if let Ok(guard) = self.pty_master.lock()
+            && let Some(ref fd) = *guard
+        {
+            use std::os::fd::AsRawFd as _;
+            let mut off = 0usize;
+            while off < data.len() {
+                let rc = unsafe {
+                    libc::write(
+                        fd.as_raw_fd(),
+                        data[off..].as_ptr().cast::<libc::c_void>(),
+                        data.len() - off,
+                    )
+                };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(format!("pty write failed: {err}"));
+                }
+                off += rc as usize;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stop_session(&self) {
+        let _ = self.write_raw_input(b"\x03");
+        self.alive.store(false, Ordering::Release);
+        self.mark_output_eof();
+    }
+
     #[cfg(test)]
     pub fn take_written_input(&self) -> Vec<u8> {
         let mut guard = self
@@ -1553,45 +1602,7 @@ impl PtyTerminalHandle for LocalPtySessionHandle {
     }
 
     fn write_input(&self, data: &[u8]) -> Result<(), String> {
-        if !self.session.is_alive() {
-            return Err("terminal session is not alive".to_owned());
-        }
-        #[cfg(not(any(unix, test)))]
-        let _ = data;
-        #[cfg(test)]
-        {
-            let mut guard = self
-                .session
-                .written_inputs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.extend_from_slice(data);
-        }
-        #[cfg(unix)]
-        if let Ok(guard) = self.session.pty_master.lock()
-            && let Some(ref fd) = *guard
-        {
-            use std::os::fd::AsRawFd as _;
-            let mut off = 0usize;
-            while off < data.len() {
-                let rc = unsafe {
-                    libc::write(
-                        fd.as_raw_fd(),
-                        data[off..].as_ptr().cast::<libc::c_void>(),
-                        data.len() - off,
-                    )
-                };
-                if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(format!("pty write failed: {err}"));
-                }
-                off += rc as usize;
-            }
-        }
-        Ok(())
+        self.session.write_raw_input(data)
     }
 
     fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
@@ -1656,6 +1667,15 @@ impl LocalPtySessionRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .get(terminal_id)
             .cloned()
+    }
+
+    pub fn list_session_ids(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
 
     #[cfg(unix)]
@@ -1808,6 +1828,7 @@ pub struct HostV2Runtime {
     pub completed_bg_commands: Mutex<BTreeMap<String, CompletedBackgroundCommand>>,
     pub hc_monitor: Mutex<TransitionMonitor>,
     pub hc_bin_override: RwLock<Option<String>>,
+    pub supervisor_auto_continue: Mutex<BTreeMap<String, bool>>,
     #[cfg(unix)]
     active_exec_commands: Arc<Mutex<BTreeMap<u64, ActiveExecHandle>>>,
     #[cfg(target_os = "macos")]
@@ -1893,6 +1914,7 @@ impl HostV2Runtime {
             completed_bg_commands: Mutex::new(BTreeMap::new()),
             hc_monitor,
             hc_bin_override: RwLock::new(None),
+            supervisor_auto_continue: Mutex::new(BTreeMap::new()),
             #[cfg(unix)]
             active_exec_commands: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(target_os = "macos")]
@@ -5273,6 +5295,772 @@ const EMBEDDED_SKILL_REF_PROTOCOL: &str =
 const EMBEDDED_SKILL_REF_CLIENTS: &str =
     include_str!("../../../assets/mmmux-skill/references/upper-clients-and-mcp.md");
 
+pub(crate) fn embedded_skill_files() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("SKILL.md", EMBEDDED_SKILL_MD),
+        ("manifest.json", EMBEDDED_SKILL_MANIFEST),
+        (
+            "references/bootstrap-and-self-optimization.md",
+            EMBEDDED_SKILL_REF_BOOTSTRAP,
+        ),
+        (
+            "references/middleware-backends.md",
+            EMBEDDED_SKILL_REF_BACKENDS,
+        ),
+        (
+            "references/orchestration-protocol.md",
+            EMBEDDED_SKILL_REF_PROTOCOL,
+        ),
+        (
+            "references/upper-clients-and-mcp.md",
+            EMBEDDED_SKILL_REF_CLIENTS,
+        ),
+    ]
+}
+
+fn sha256_lower_hex(bytes: &[u8]) -> String {
+    let digest = mmmux_core::sha256_digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn hmac_sha256_bytes(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner_buf = Vec::with_capacity(64 + data.len());
+    inner_buf.extend_from_slice(&ipad);
+    inner_buf.extend_from_slice(data);
+    let inner_digest = mmmux_core::sha256_digest(&inner_buf);
+
+    let mut outer_buf = [0u8; 96];
+    outer_buf[..64].copy_from_slice(&opad);
+    outer_buf[64..].copy_from_slice(&inner_digest);
+    mmmux_core::sha256_digest(&outer_buf)
+}
+
+/// Byte-for-byte parity with `mmmux-relayd::derive_supervisor_session_key`.
+pub fn derive_supervisor_session_key(
+    tenant_id: &str,
+    device_id: &str,
+    conn_epoch: u64,
+    auth_nonce: &[u8; 32],
+    signature_b64: &str,
+    pubkey_ed25519: &str,
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(
+        26 + tenant_id.len()
+            + device_id.len()
+            + 8
+            + 32
+            + signature_b64.len()
+            + pubkey_ed25519.len()
+            + 6,
+    );
+    buf.extend_from_slice(b"mmmux-supervisor-steer-v1\0");
+    buf.extend_from_slice(tenant_id.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(device_id.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&conn_epoch.to_be_bytes());
+    buf.push(0);
+    buf.extend_from_slice(auth_nonce);
+    buf.push(0);
+    buf.extend_from_slice(signature_b64.trim().as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(pubkey_ed25519.trim().as_bytes());
+    mmmux_core::sha256_digest(&buf)
+}
+
+fn supervisor_steer_keystream_block(session_key: &[u8; 32], iv: &[u8; 16], ctr: u32) -> [u8; 32] {
+    let mut buf = [0u8; 19 + 32 + 16 + 4];
+    buf[..19].copy_from_slice(b"mmmux-steer-ctr-v1\0");
+    buf[19..51].copy_from_slice(session_key);
+    buf[51..67].copy_from_slice(iv);
+    buf[67..71].copy_from_slice(&ctr.to_be_bytes());
+    mmmux_core::sha256_digest(&buf)
+}
+
+fn supervisor_steer_mac_tag(
+    session_key: &[u8; 32],
+    iv: &[u8; 16],
+    action_id: &str,
+    idempotency_key: &str,
+    target_session_id: &str,
+    ciphertext: &[u8],
+) -> [u8; 32] {
+    let mut mk_buf = [0u8; 19 + 32 + 16];
+    mk_buf[..19].copy_from_slice(b"mmmux-steer-mac-v1\0");
+    mk_buf[19..51].copy_from_slice(session_key);
+    mk_buf[51..67].copy_from_slice(iv);
+    let mac_key = mmmux_core::sha256_digest(&mk_buf);
+
+    let mut aad =
+        Vec::with_capacity(action_id.len() + idempotency_key.len() + target_session_id.len() + 2);
+    aad.extend_from_slice(action_id.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(idempotency_key.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(target_session_id.as_bytes());
+
+    let mut mac_input = Vec::with_capacity(1 + 16 + 8 + aad.len() + 8 + ciphertext.len());
+    mac_input.push(0x01u8);
+    mac_input.extend_from_slice(iv);
+    mac_input.extend_from_slice(&(aad.len() as u64).to_be_bytes());
+    mac_input.extend_from_slice(&aad);
+    mac_input.extend_from_slice(&(ciphertext.len() as u64).to_be_bytes());
+    mac_input.extend_from_slice(ciphertext);
+    hmac_sha256_bytes(&mac_key, &mac_input)
+}
+
+/// Seal a `Steer` instruction blob (byte-for-byte parity with `mmmux-relayd`).
+pub fn seal_supervisor_steer_instruction(
+    session_key: &[u8; 32],
+    action_id: &str,
+    idempotency_key: &str,
+    target_session_id: &str,
+    plaintext: &[u8],
+) -> Result<String, String> {
+    use base64::engine::general_purpose::STANDARD;
+    let mut iv = [0u8; 16];
+    getrandom::fill(&mut iv).map_err(|e| format!("generate steer iv: {e}"))?;
+    let mut ct = Vec::with_capacity(plaintext.len());
+    for (block_idx, chunk) in plaintext.chunks(32).enumerate() {
+        let block = supervisor_steer_keystream_block(session_key, &iv, block_idx as u32);
+        for (i, &b) in chunk.iter().enumerate() {
+            ct.push(b ^ block[i]);
+        }
+    }
+    let tag = supervisor_steer_mac_tag(
+        session_key,
+        &iv,
+        action_id,
+        idempotency_key,
+        target_session_id,
+        &ct,
+    );
+    let mut envelope = Vec::with_capacity(1 + 16 + ct.len() + 32);
+    envelope.push(0x01u8);
+    envelope.extend_from_slice(&iv);
+    envelope.extend_from_slice(&ct);
+    envelope.extend_from_slice(&tag);
+    Ok(STANDARD.encode(&envelope))
+}
+
+/// Unseal and authenticate a `Steer` instruction blob (constant-time MAC verification).
+pub fn unseal_supervisor_steer_instruction(
+    session_key: &[u8; 32],
+    action_id: &str,
+    idempotency_key: &str,
+    target_session_id: &str,
+    sealed_b64: &str,
+) -> Result<Vec<u8>, String> {
+    use base64::engine::general_purpose::STANDARD;
+    let raw = STANDARD
+        .decode(sealed_b64.as_bytes())
+        .map_err(|e| format!("decode steer envelope: {e}"))?;
+    if raw.len() < 1 + 16 + 32 || raw[0] != 0x01 {
+        return Err("invalid steer envelope header or length".to_owned());
+    }
+    let iv: [u8; 16] = raw[1..17]
+        .try_into()
+        .map_err(|_| "invalid steer iv".to_owned())?;
+    let ct_end = raw.len() - 32;
+    let ct = &raw[17..ct_end];
+    let tag = &raw[ct_end..];
+    let expected = supervisor_steer_mac_tag(
+        session_key,
+        &iv,
+        action_id,
+        idempotency_key,
+        target_session_id,
+        ct,
+    );
+    if !constant_time_eq_bytes(tag, &expected) {
+        return Err("steer envelope authentication failed".to_owned());
+    }
+    let mut pt = Vec::with_capacity(ct.len());
+    for (block_idx, chunk) in ct.chunks(32).enumerate() {
+        let block = supervisor_steer_keystream_block(session_key, &iv, block_idx as u32);
+        for (i, &b) in chunk.iter().enumerate() {
+            pt.push(b ^ block[i]);
+        }
+    }
+    Ok(pt)
+}
+
+fn sanitize_supervisor_summary(raw: &str) -> Option<String> {
+    let (redacted, _) = mmmux_core::secret_redactor::redact_and_truncate_summary(raw);
+    let cleaned: String = redacted
+        .chars()
+        .map(|c| {
+            let b = c as u32;
+            if b < 0x20 || b == 0x7f { ' ' } else { c }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut end = trimmed.len().min(MAX_SUPERVISOR_SUMMARY_BYTES);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = trimmed[..end].trim();
+    if slice.is_empty() {
+        None
+    } else {
+        Some(slice.to_owned())
+    }
+}
+
+fn strip_kernel_prefix(target: &str) -> &str {
+    for prefix in ["mm_native:", "hc:", "tmux:", "rex:", "exec:"] {
+        if let Some(rest) = target.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return rest;
+        }
+    }
+    target
+}
+
+impl HostV2Runtime {
+    fn resolve_pty_session(&self, target: &str) -> Option<(String, Arc<LocalPtySession>)> {
+        if let Some(s) = self.pty_backend.get_session(target) {
+            return Some((target.to_owned(), s));
+        }
+        let stripped = strip_kernel_prefix(target);
+        if stripped != target
+            && let Some(s) = self.pty_backend.get_session(stripped)
+        {
+            return Some((stripped.to_owned(), s));
+        }
+        None
+    }
+
+    fn resolve_hc_adapter_opt(&self) -> Option<HcCliAdapter> {
+        if let Ok(g) = self.hc_bin_override.read()
+            && let Some(ref explicit) = *g
+        {
+            return Some(HcCliAdapter {
+                binary: explicit.clone(),
+            });
+        }
+        HcCliAdapter::with_discovered().ok()
+    }
+
+    fn build_supervisor_receipt(
+        &self,
+        dispatch: &SupervisorActionDispatchV2,
+        outcome: SupervisorActionOutcome,
+        error_code: Option<&str>,
+        summary: Option<&str>,
+        executed_at_unix: u64,
+    ) -> SupervisorActionReceiptV2 {
+        let receipt = SupervisorActionReceiptV2 {
+            protocol_version: PROTOCOL_VERSION_V2,
+            action_id: dispatch.action_id.clone(),
+            idempotency_key: dispatch.idempotency_key.clone(),
+            device_id: dispatch.device_id.clone(),
+            target_session_id: dispatch.target_session_id.clone(),
+            outcome,
+            executed_at_unix: executed_at_unix.max(1),
+            error_code: error_code.map(str::to_owned),
+            compact_summary: summary.and_then(sanitize_supervisor_summary),
+        };
+        let outcome_audit = match outcome {
+            SupervisorActionOutcome::Executed => "executed",
+            SupervisorActionOutcome::DuplicateIgnored => "duplicate_ignored",
+            SupervisorActionOutcome::RejectedKillSwitch => "rejected_kill_switch",
+            SupervisorActionOutcome::RejectedExpired => "rejected_expired",
+            SupervisorActionOutcome::RejectedSessionNotFound => "rejected_session_not_found",
+            SupervisorActionOutcome::RejectedLeaseConflict => "rejected_lease_conflict",
+            SupervisorActionOutcome::ExecutionFailed => "execution_failed",
+        };
+        self.ipc_state
+            .push_local_audit_event(mmmux_proto::orchestration::LocalAuditEventV2 {
+                event_id: format!("sup_{}", dispatch.action_id),
+                created_at_unix: receipt.executed_at_unix,
+                tool_name: "supervisor.action".to_owned(),
+                route: "SupervisorWSS".to_owned(),
+                outcome: outcome_audit.to_owned(),
+                latency_ms: 1,
+                path_hash: format!(
+                    "sha256:{}",
+                    dispatch
+                        .instruction_sha256
+                        .strip_prefix("sha256:")
+                        .unwrap_or(&dispatch.instruction_sha256)
+                        .chars()
+                        .take(16)
+                        .collect::<String>()
+                ),
+                bytes_meta: 0,
+                caller: "cloud:supervisor".to_owned(),
+                sub_action: None,
+                error_code: receipt.error_code.clone(),
+                error_detail: None,
+            });
+        receipt
+    }
+
+    /// Execute a [`SupervisorActionDispatchV2`] frame locally with TTL check,
+    /// local Kill Switch + epoch check, cross-transport `idempotency_key` deduplication,
+    /// session routing, and redacted (`<= 280B`) receipt generation.
+    pub fn handle_supervisor_action_dispatch(
+        &self,
+        dispatch: SupervisorActionDispatchV2,
+        session_key: &[u8; 32],
+        now_unix: u64,
+    ) -> SupervisorActionReceiptV2 {
+        if dispatch.validate().is_err() {
+            return self.build_supervisor_receipt(
+                &dispatch,
+                SupervisorActionOutcome::ExecutionFailed,
+                Some("invalid_dispatch_frame"),
+                Some("invalid supervisor action dispatch frame"),
+                now_unix,
+            );
+        }
+        if let Some(ref local_id) = self.local_device_id
+            && !local_id.is_empty()
+            && local_id != &dispatch.device_id
+        {
+            return self.build_supervisor_receipt(
+                &dispatch,
+                SupervisorActionOutcome::ExecutionFailed,
+                Some("device_id_mismatch"),
+                Some("dispatch device_id does not match local daemon"),
+                now_unix,
+            );
+        }
+        if dispatch.is_expired_at(now_unix) {
+            return self.build_supervisor_receipt(
+                &dispatch,
+                SupervisorActionOutcome::RejectedExpired,
+                Some("action_expired"),
+                Some("supervisor action expired before execution"),
+                now_unix,
+            );
+        }
+
+        let (ks_engaged, local_ks_epoch) = self.guard.kill_switch.snapshot();
+        if !dispatch.is_allowed_under_kill_switch() {
+            if ks_engaged {
+                return self.build_supervisor_receipt(
+                    &dispatch,
+                    SupervisorActionOutcome::RejectedKillSwitch,
+                    Some("kill_switch_engaged"),
+                    Some("blocked by local kill switch"),
+                    now_unix,
+                );
+            }
+            if dispatch.is_stale_kill_switch_epoch(local_ks_epoch) {
+                return self.build_supervisor_receipt(
+                    &dispatch,
+                    SupervisorActionOutcome::RejectedKillSwitch,
+                    Some("stale_kill_switch_epoch"),
+                    Some("blocked by newer local kill switch epoch"),
+                    now_unix,
+                );
+            }
+        }
+
+        let dedupe_key = match SharedDedupeKey::try_new(
+            &dispatch.tenant_id,
+            "supervisor_action_v2",
+            &dispatch.device_id,
+            "supervisor_action_v2",
+            &dispatch.idempotency_key,
+        ) {
+            Ok(k) => k,
+            Err(_) => {
+                return self.build_supervisor_receipt(
+                    &dispatch,
+                    SupervisorActionOutcome::ExecutionFailed,
+                    Some("invalid_idempotency_key"),
+                    Some("invalid idempotency key"),
+                    now_unix,
+                );
+            }
+        };
+        let dedupe_digest = format!(
+            "{}:{:?}:{}",
+            dispatch.target_session_id, dispatch.action_kind, dispatch.instruction_sha256
+        );
+        let mut dedupe_guard =
+            match self
+                .mutation_dedupe
+                .begin_or_lookup_key(&dedupe_key, &dedupe_digest, now_unix)
+            {
+                SharedDedupeLookup::Proceed => {
+                    OwnedInFlightDedupeGuard::new(Arc::clone(&self.mutation_dedupe), dedupe_key)
+                }
+                SharedDedupeLookup::ReplayCached(_)
+                | SharedDedupeLookup::InFlightDuplicate
+                | SharedDedupeLookup::UnknownPostSend(_) => {
+                    return self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::DuplicateIgnored,
+                        None,
+                        Some("duplicate idempotency_key ignored"),
+                        now_unix,
+                    );
+                }
+                SharedDedupeLookup::Conflict(_) => {
+                    return self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::ExecutionFailed,
+                        Some("idempotency_conflict"),
+                        Some("idempotency_key reused with different payload"),
+                        now_unix,
+                    );
+                }
+                SharedDedupeLookup::CapacityExhausted => {
+                    return self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::ExecutionFailed,
+                        Some("dedupe_capacity_exhausted"),
+                        Some("dedupe table exhausted"),
+                        now_unix,
+                    );
+                }
+            };
+
+        let target = dispatch.target_session_id.as_str();
+        let receipt = match dispatch.action_kind {
+            SupervisorActionKind::Steer => {
+                let sealed = dispatch.encrypted_instruction_b64.as_deref().unwrap_or("");
+                let mut pt_bytes = match unseal_supervisor_steer_instruction(
+                    session_key,
+                    &dispatch.action_id,
+                    &dispatch.idempotency_key,
+                    target,
+                    sealed,
+                ) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        dedupe_guard.abort_pre_send();
+                        return self.build_supervisor_receipt(
+                            &dispatch,
+                            SupervisorActionOutcome::ExecutionFailed,
+                            Some("decrypt_failed"),
+                            Some("failed to decrypt steer instruction"),
+                            now_unix,
+                        );
+                    }
+                };
+                let pt_res = String::from_utf8(pt_bytes.clone());
+                pt_bytes.fill(0);
+                let mut pt = match pt_res {
+                    Ok(s) => s,
+                    Err(_) => {
+                        dedupe_guard.abort_pre_send();
+                        return self.build_supervisor_receipt(
+                            &dispatch,
+                            SupervisorActionOutcome::ExecutionFailed,
+                            Some("invalid_utf8_instruction"),
+                            Some("steer instruction is not valid UTF-8"),
+                            now_unix,
+                        );
+                    }
+                };
+                let trimmed = pt.trim();
+                let expected_hex = dispatch
+                    .instruction_sha256
+                    .strip_prefix("sha256:")
+                    .unwrap_or(&dispatch.instruction_sha256);
+                if sha256_lower_hex(trimmed.as_bytes()) != expected_hex {
+                    unsafe {
+                        pt.as_bytes_mut().fill(0);
+                    }
+                    drop(pt);
+                    dedupe_guard.abort_pre_send();
+                    return self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::ExecutionFailed,
+                        Some("instruction_digest_mismatch"),
+                        Some("instruction_sha256 verification failed"),
+                        now_unix,
+                    );
+                }
+
+                let send_res = if let Some((_tid, pty)) = self.resolve_pty_session(target) {
+                    dedupe_guard.mark_side_effect_started();
+                    let mut line = String::with_capacity(trimmed.len() + 1);
+                    line.push_str(trimmed);
+                    line.push('\n');
+                    let r = pty.write_raw_input(line.as_bytes());
+                    unsafe {
+                        line.as_bytes_mut().fill(0);
+                    }
+                    r.map(|()| format!("steered {target}"))
+                } else if let Some(hc) = self.resolve_hc_adapter_opt() {
+                    let addr = strip_kernel_prefix(target);
+                    dedupe_guard.mark_side_effect_started();
+                    hc.dispatch(addr, trimmed)
+                        .map(|()| format!("steered {target}"))
+                } else {
+                    dedupe_guard.abort_pre_send();
+                    unsafe {
+                        pt.as_bytes_mut().fill(0);
+                    }
+                    drop(pt);
+                    return self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::RejectedSessionNotFound,
+                        Some("session_not_found"),
+                        Some("target session not found"),
+                        now_unix,
+                    );
+                };
+                unsafe {
+                    pt.as_bytes_mut().fill(0);
+                }
+                drop(pt);
+                match send_res {
+                    Ok(summary) => self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::Executed,
+                        None,
+                        Some(&summary),
+                        now_unix,
+                    ),
+                    Err(err) => self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::ExecutionFailed,
+                        Some("steer_dispatch_failed"),
+                        Some(&err),
+                        now_unix,
+                    ),
+                }
+            }
+            SupervisorActionKind::SelectOption => {
+                let idx = dispatch.option_index.unwrap_or(0);
+                let payload = format!("{idx}");
+                let res = if let Some((_tid, pty)) = self.resolve_pty_session(target) {
+                    dedupe_guard.mark_side_effect_started();
+                    pty.write_raw_input(format!("{payload}\n").as_bytes())
+                        .map(|()| format!("selected option {idx} on {target}"))
+                } else if let Some(hc) = self.resolve_hc_adapter_opt() {
+                    dedupe_guard.mark_side_effect_started();
+                    hc.dispatch(strip_kernel_prefix(target), &payload)
+                        .map(|()| format!("selected option {idx} on {target}"))
+                } else {
+                    dedupe_guard.abort_pre_send();
+                    return self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::RejectedSessionNotFound,
+                        Some("session_not_found"),
+                        Some("target session not found"),
+                        now_unix,
+                    );
+                };
+                match res {
+                    Ok(summary) => self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::Executed,
+                        None,
+                        Some(&summary),
+                        now_unix,
+                    ),
+                    Err(err) => self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::ExecutionFailed,
+                        Some("select_option_failed"),
+                        Some(&err),
+                        now_unix,
+                    ),
+                }
+            }
+            SupervisorActionKind::Interrupt => {
+                let res = if let Some((_tid, pty)) = self.resolve_pty_session(target) {
+                    dedupe_guard.mark_side_effect_started();
+                    pty.write_raw_input(b"\x03")
+                        .map(|()| format!("interrupted {target}"))
+                } else if let Some(hc) = self.resolve_hc_adapter_opt() {
+                    dedupe_guard.mark_side_effect_started();
+                    hc.interrupt(strip_kernel_prefix(target))
+                        .map(|()| format!("interrupted {target}"))
+                } else {
+                    dedupe_guard.abort_pre_send();
+                    return self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::RejectedSessionNotFound,
+                        Some("session_not_found"),
+                        Some("target session not found"),
+                        now_unix,
+                    );
+                };
+                match res {
+                    Ok(summary) => self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::Executed,
+                        None,
+                        Some(&summary),
+                        now_unix,
+                    ),
+                    Err(err) => self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::ExecutionFailed,
+                        Some("interrupt_failed"),
+                        Some(&err),
+                        now_unix,
+                    ),
+                }
+            }
+            SupervisorActionKind::Stop => {
+                if let Some((_tid, pty)) = self.resolve_pty_session(target) {
+                    dedupe_guard.mark_side_effect_started();
+                    pty.stop_session();
+                    self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::Executed,
+                        None,
+                        Some(&format!("stopped {target}")),
+                        now_unix,
+                    )
+                } else if let Some(entry) = self.bg_commands.lock().ok().and_then(|mut m| {
+                    m.remove(target)
+                        .or_else(|| m.remove(strip_kernel_prefix(target)))
+                }) {
+                    dedupe_guard.mark_side_effect_started();
+                    let _ = entry.cancel_tx.send(true);
+                    self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::Executed,
+                        None,
+                        Some(&format!("stopped background command {target}")),
+                        now_unix,
+                    )
+                } else if let Some(hc) = self.resolve_hc_adapter_opt() {
+                    dedupe_guard.mark_side_effect_started();
+                    match hc.interrupt(strip_kernel_prefix(target)) {
+                        Ok(()) => self.build_supervisor_receipt(
+                            &dispatch,
+                            SupervisorActionOutcome::Executed,
+                            None,
+                            Some(&format!("stopped {target}")),
+                            now_unix,
+                        ),
+                        Err(err) => self.build_supervisor_receipt(
+                            &dispatch,
+                            SupervisorActionOutcome::ExecutionFailed,
+                            Some("stop_failed"),
+                            Some(&err),
+                            now_unix,
+                        ),
+                    }
+                } else {
+                    dedupe_guard.abort_pre_send();
+                    return self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::RejectedSessionNotFound,
+                        Some("session_not_found"),
+                        Some("target session not found"),
+                        now_unix,
+                    );
+                }
+            }
+            SupervisorActionKind::Approve | SupervisorActionKind::Deny => {
+                let approval_id = dispatch.approval_id.as_deref().unwrap_or("");
+                let decision = if dispatch.action_kind == SupervisorActionKind::Approve {
+                    ApprovalDecision::AllowOnce
+                } else {
+                    ApprovalDecision::Deny
+                };
+                dedupe_guard.mark_side_effect_started();
+                match self
+                    .guard
+                    .tier3
+                    .submit_decision(approval_id, decision, now_unix)
+                {
+                    Ok(()) => self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::Executed,
+                        None,
+                        Some(&format!("approval {approval_id} resolved")),
+                        now_unix,
+                    ),
+                    Err(err) if err.contains("expired") => self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::RejectedExpired,
+                        Some("approval_expired"),
+                        Some(&err),
+                        now_unix,
+                    ),
+                    Err(err) if err.contains("already decided") => self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::DuplicateIgnored,
+                        None,
+                        Some("approval already decided"),
+                        now_unix,
+                    ),
+                    Err(err) if err.contains("unknown approval_id") => {
+                        dedupe_guard.abort_pre_send();
+                        return self.build_supervisor_receipt(
+                            &dispatch,
+                            SupervisorActionOutcome::RejectedSessionNotFound,
+                            Some("approval_not_found"),
+                            Some(&err),
+                            now_unix,
+                        );
+                    }
+                    Err(err) => self.build_supervisor_receipt(
+                        &dispatch,
+                        SupervisorActionOutcome::ExecutionFailed,
+                        Some("approval_decision_failed"),
+                        Some(&err),
+                        now_unix,
+                    ),
+                }
+            }
+            SupervisorActionKind::SetAutoContinue => {
+                let enabled = dispatch.auto_continue.unwrap_or(false);
+                dedupe_guard.mark_side_effect_started();
+                if let Ok(mut map) = self.supervisor_auto_continue.lock() {
+                    map.insert(target.to_owned(), enabled);
+                }
+                self.build_supervisor_receipt(
+                    &dispatch,
+                    SupervisorActionOutcome::Executed,
+                    None,
+                    Some(&format!("auto_continue={enabled} on {target}")),
+                    now_unix,
+                )
+            }
+        };
+
+        dedupe_guard.complete(
+            json!({
+                "action_id": receipt.action_id,
+                "outcome": format!("{:?}", receipt.outcome),
+            }),
+            now_unix,
+        );
+        receipt
+    }
+}
+
 fn discover_hc_adapter(runtime: &HostV2Runtime) -> Result<HcCliAdapter, String> {
     if let Ok(g) = runtime.hc_bin_override.read()
         && let Some(ref explicit) = *g
@@ -8645,9 +9433,10 @@ where
     let nonce_bytes = URL_SAFE_NO_PAD
         .decode(nonce_b64.as_bytes())
         .map_err(|e| format!("decode nonce_b64: {e}"))?;
-    if nonce_bytes.len() != 32 {
-        return Err("relay challenge nonce must contain 32 bytes".to_owned());
-    }
+    let nonce_arr: [u8; 32] = nonce_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "relay challenge nonce must contain 32 bytes".to_owned())?;
 
     let mut sig_input = Vec::with_capacity(nonce_bytes.len() + cfg.device_id.len());
     sig_input.extend_from_slice(&nonce_bytes);
@@ -8663,7 +9452,7 @@ where
     let hello = HelloV2 {
         protocol_version: PROTOCOL_VERSION_V2,
         device_id: cfg.device_id.clone(),
-        pubkey_ed25519: pub_b64,
+        pubkey_ed25519: pub_b64.clone(),
         client_version: env!("CARGO_PKG_VERSION").to_owned(),
         os_arch: cfg.os_arch.clone(),
         connect_mode: ConnectMode::ManagedCloud,
@@ -8774,6 +9563,14 @@ where
     });
 
     let session_epoch = v2_runtime.next_session_epoch();
+    let supervisor_session_key = derive_supervisor_session_key(
+        &cfg.tenant_id,
+        &cfg.device_id,
+        conn_epoch,
+        &nonce_arr,
+        &sig_b64,
+        &pub_b64,
+    );
     v2_runtime
         .pty_attach
         .set_active_hosted_session_epoch(session_epoch);
@@ -10051,6 +10848,23 @@ where
                                 pty_out_tx.clone(),
                                 session_alive_rx.clone(),
                             );
+                        }
+                        ControlFrameV2::SupervisorActionDispatchV2(dispatch) => {
+                            let rt_sup = Arc::clone(&v2_runtime);
+                            let out_tx_sup = out_tx.clone();
+                            let sup_key = supervisor_session_key;
+                            tool_tasks.spawn(async move {
+                                let receipt = rt_sup.handle_supervisor_action_dispatch(
+                                    dispatch,
+                                    &sup_key,
+                                    unix_now(),
+                                );
+                                if let Ok(frame_val) = serde_json::to_value(
+                                    ControlFrameV2::SupervisorActionReceiptV2(receipt),
+                                ) {
+                                    let _ = out_tx_sup.send(frame_val).await;
+                                }
+                            });
                         }
                         _ => {}
                     }
@@ -16750,5 +17564,364 @@ esac
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn supervisor_action_dispatch_handles_ttl_kill_switch_dedupe_redaction_and_all_kinds() {
+        let rt = HostV2Runtime::new(
+            Arc::new(RwLock::new(None)),
+            Some("dev_sup_local".to_owned()),
+        );
+        let pty = rt.pty_backend.register_session("pty_sup_1");
+        let now = unix_now();
+        let key = derive_supervisor_session_key(
+            "ten_sup",
+            "dev_sup_local",
+            7,
+            &[0x55; 32],
+            "sig_abc",
+            "pk_xyz",
+        );
+
+        let make_dispatch = |id: &str,
+                             idem: &str,
+                             target: &str,
+                             kind: SupervisorActionKind,
+                             ks_hint: u64,
+                             exp: u64,
+                             sha: String| {
+            SupervisorActionDispatchV2 {
+                protocol_version: PROTOCOL_VERSION_V2,
+                action_id: id.to_owned(),
+                idempotency_key: idem.to_owned(),
+                tenant_id: "ten_sup".to_owned(),
+                device_id: "dev_sup_local".to_owned(),
+                target_session_id: target.to_owned(),
+                action_kind: kind,
+                kill_switch_epoch_hint: ks_hint,
+                option_index: None,
+                approval_id: None,
+                auto_continue: None,
+                encrypted_instruction_b64: None,
+                instruction_sha256: sha,
+                expires_at_unix: exp,
+            }
+        };
+
+        // 1. Steer with session-key seal/unseal + sha256 verification.
+        let secret_note = "focus on tests sk-1234567890abcdef1234567890";
+        let sha = sha256_lower_hex(secret_note.as_bytes());
+        let mut steer = make_dispatch(
+            "act_1",
+            "idem_1",
+            "mm_native:pty_sup_1",
+            SupervisorActionKind::Steer,
+            0,
+            now + 30,
+            sha,
+        );
+        steer.encrypted_instruction_b64 = Some(
+            seal_supervisor_steer_instruction(
+                &key,
+                &steer.action_id,
+                &steer.idempotency_key,
+                &steer.target_session_id,
+                secret_note.as_bytes(),
+            )
+            .unwrap(),
+        );
+        let r1 = rt.handle_supervisor_action_dispatch(steer.clone(), &key, now);
+        assert!(r1.validate().is_ok());
+        assert_eq!(r1.outcome, SupervisorActionOutcome::Executed);
+        assert_eq!(
+            String::from_utf8(pty.take_written_input()).unwrap(),
+            format!("{secret_note}\n")
+        );
+
+        // 2. Duplicate idempotency_key returns DuplicateIgnored without re-writing PTY.
+        let r1_dup = rt.handle_supervisor_action_dispatch(steer, &key, now);
+        assert!(r1_dup.validate().is_ok());
+        assert_eq!(r1_dup.outcome, SupervisorActionOutcome::DuplicateIgnored);
+        assert!(pty.take_written_input().is_empty());
+
+        // 3. Expired TTL rejected.
+        let expired = make_dispatch(
+            "act_exp",
+            "idem_exp",
+            "mm_native:pty_sup_1",
+            SupervisorActionKind::Interrupt,
+            0,
+            now.saturating_sub(1),
+            sha256_lower_hex(b"exp"),
+        );
+        let rexp = rt.handle_supervisor_action_dispatch(expired, &key, now);
+        assert!(rexp.validate().is_ok());
+        assert_eq!(rexp.outcome, SupervisorActionOutcome::RejectedExpired);
+
+        // 4. SelectOption, Interrupt, SetAutoContinue succeed while KS is off.
+        let mut sel = make_dispatch(
+            "act_sel",
+            "idem_sel",
+            "mm_native:pty_sup_1",
+            SupervisorActionKind::SelectOption,
+            0,
+            now + 30,
+            sha256_lower_hex(b"sel"),
+        );
+        sel.option_index = Some(3);
+        let rsel = rt.handle_supervisor_action_dispatch(sel, &key, now);
+        assert_eq!(rsel.outcome, SupervisorActionOutcome::Executed);
+        assert_eq!(pty.take_written_input(), b"3\n");
+
+        let intr = make_dispatch(
+            "act_int",
+            "idem_int",
+            "mm_native:pty_sup_1",
+            SupervisorActionKind::Interrupt,
+            0,
+            now + 30,
+            sha256_lower_hex(b"int"),
+        );
+        assert_eq!(
+            rt.handle_supervisor_action_dispatch(intr, &key, now)
+                .outcome,
+            SupervisorActionOutcome::Executed
+        );
+        assert_eq!(pty.take_written_input(), b"\x03");
+
+        let mut auto = make_dispatch(
+            "act_auto",
+            "idem_auto",
+            "mm_native:pty_sup_1",
+            SupervisorActionKind::SetAutoContinue,
+            0,
+            now + 30,
+            sha256_lower_hex(b"auto"),
+        );
+        auto.auto_continue = Some(true);
+        assert_eq!(
+            rt.handle_supervisor_action_dispatch(auto, &key, now)
+                .outcome,
+            SupervisorActionOutcome::Executed
+        );
+        assert_eq!(
+            rt.supervisor_auto_continue
+                .lock()
+                .unwrap()
+                .get("mm_native:pty_sup_1")
+                .copied(),
+            Some(true)
+        );
+
+        // 5. Local Kill Switch blocks Interrupt/Steer/SelectOption/SetAutoContinue/Approve
+        //    but permits Stop and Deny.
+        let (_engaged, ks_epoch) = rt.guard.kill_switch.set(true);
+        let blocked_int = make_dispatch(
+            "act_ks_blk",
+            "idem_ks_blk",
+            "mm_native:pty_sup_1",
+            SupervisorActionKind::Interrupt,
+            ks_epoch,
+            now + 30,
+            sha256_lower_hex(b"blk"),
+        );
+        let rblk = rt.handle_supervisor_action_dispatch(blocked_int, &key, now);
+        assert_eq!(rblk.outcome, SupervisorActionOutcome::RejectedKillSwitch);
+
+        let mut deny_missing = make_dispatch(
+            "act_deny",
+            "idem_deny",
+            "mm_native:pty_sup_1",
+            SupervisorActionKind::Deny,
+            ks_epoch,
+            now + 30,
+            sha256_lower_hex(b"deny"),
+        );
+        deny_missing.approval_id = Some("apr_missing".to_owned());
+        // Not blocked by kill switch — reaches approval resolver and reports not found.
+        let rdeny = rt.handle_supervisor_action_dispatch(deny_missing, &key, now);
+        assert_eq!(
+            rdeny.outcome,
+            SupervisorActionOutcome::RejectedSessionNotFound
+        );
+
+        let stop = make_dispatch(
+            "act_stop",
+            "idem_stop",
+            "mm_native:pty_sup_1",
+            SupervisorActionKind::Stop,
+            ks_epoch,
+            now + 30,
+            sha256_lower_hex(b"stop"),
+        );
+        let rstop = rt.handle_supervisor_action_dispatch(stop, &key, now);
+        assert!(rstop.validate().is_ok());
+        assert_eq!(rstop.outcome, SupervisorActionOutcome::Executed);
+        assert!(!pty.is_alive());
+
+        // 6. Stale kill_switch_epoch_hint rejected even after resume.
+        rt.guard.kill_switch.resume();
+        let stale = make_dispatch(
+            "act_stale",
+            "idem_stale",
+            "mm_native:pty_sup_1",
+            SupervisorActionKind::Interrupt,
+            0,
+            now + 30,
+            sha256_lower_hex(b"stale"),
+        );
+        assert_eq!(
+            rt.handle_supervisor_action_dispatch(stale, &key, now)
+                .outcome,
+            SupervisorActionOutcome::RejectedKillSwitch
+        );
+
+        // 7. Summary redaction & <= 280B guarantee.
+        let long_secret = format!("error Bearer supersecretvalue123456 {}", "x".repeat(400));
+        let clean = sanitize_supervisor_summary(&long_secret).unwrap();
+        assert!(clean.len() <= MAX_SUPERVISOR_SUMMARY_BYTES);
+        assert!(!clean.contains("supersecretvalue123456"));
+    }
+
+    #[tokio::test]
+    async fn wss_loop_receives_supervisor_dispatch_and_emits_validated_receipt() {
+        let rt = Arc::new(HostV2Runtime::new(
+            Arc::new(RwLock::new(None)),
+            Some("dev_ws_sup".to_owned()),
+        ));
+        let _pty = rt.pty_backend.register_session("pane_ws_sup");
+        let hub_sk = SigningKey::from_bytes(&[0x77; 32]);
+        let dev_sk = SigningKey::from_bytes(&[0x66; 32]);
+        let mut keyring = EntitlementKeyring::default();
+        keyring
+            .insert("ed25519:sup_test".to_owned(), hub_sk.verifying_key())
+            .unwrap();
+        let now = unix_now();
+        let ticket = EntitlementTicket {
+            v: 1,
+            kid: "ed25519:sup_test".to_owned(),
+            jti: "ent_ws_sup".to_owned(),
+            iss: "https://app.mmmux.com".to_owned(),
+            tenant_id: "ten_ws_sup".to_owned(),
+            tier: PlanTier::Pro,
+            max_devices: 5,
+            device_rank: 1,
+            capabilities: EntitlementTicket::pro_capabilities(),
+            iat: now,
+            exp: now + 3600,
+            offline_grace_until: now + 3600,
+        };
+        let env = mmmux_proto::entitlement::sign_ticket(&ticket, &hub_sk).unwrap();
+
+        let (app_tx, mut app_rx) = mpsc::channel::<Value>(4);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/v2/ws");
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut sock = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let nonce = [0x99u8; 32];
+            let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
+            sock.send(Message::Text(
+                json!({"kind":"auth_challenge_v2","nonce_b64":nonce_b64})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let hello_raw = match sock.next().await.unwrap().unwrap() {
+                Message::Text(t) => t,
+                other => panic!("unexpected {other:?}"),
+            };
+            let hello_v: Value = serde_json::from_str(&hello_raw).unwrap();
+            let sig_b64 = hello_v["signature_b64"].as_str().unwrap();
+            let pk_b64 = hello_v["hello"]["pubkey_ed25519"].as_str().unwrap();
+            sock.send(Message::Text(
+                json!({
+                    "kind": "hello_ack_v2",
+                    "protocol_version": 2,
+                    "tenant_id": "ten_ws_sup",
+                    "device_id": "dev_ws_sup",
+                    "conn_epoch": 1,
+                    "entitlement_envelope": env
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let key = derive_supervisor_session_key(
+                "ten_ws_sup",
+                "dev_ws_sup",
+                1,
+                &nonce,
+                sig_b64,
+                pk_b64,
+            );
+            let msg = "live wss steer";
+            let sealed = seal_supervisor_steer_instruction(
+                &key,
+                "act_live_1",
+                "idem_live_1",
+                "mm_native:pane_ws_sup",
+                msg.as_bytes(),
+            )
+            .unwrap();
+            let frame = ControlFrameV2::SupervisorActionDispatchV2(SupervisorActionDispatchV2 {
+                protocol_version: PROTOCOL_VERSION_V2,
+                action_id: "act_live_1".to_owned(),
+                idempotency_key: "idem_live_1".to_owned(),
+                tenant_id: "ten_ws_sup".to_owned(),
+                device_id: "dev_ws_sup".to_owned(),
+                target_session_id: "mm_native:pane_ws_sup".to_owned(),
+                action_kind: SupervisorActionKind::Steer,
+                kill_switch_epoch_hint: 0,
+                option_index: None,
+                approval_id: None,
+                auto_continue: None,
+                encrypted_instruction_b64: Some(sealed),
+                instruction_sha256: sha256_lower_hex(msg.as_bytes()),
+                expires_at_unix: unix_now() + 30,
+            });
+            let enc = encode_frame(&frame, ConnectMode::ManagedCloud).unwrap();
+            sock.send(Message::Text(enc.into())).await.unwrap();
+
+            while let Some(Ok(Message::Text(t))) = sock.next().await {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["kind"] == "supervisor_action_receipt_v2" {
+                    let _ = app_tx.send(v).await;
+                    break;
+                }
+            }
+        });
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut cfg = ManagedCloudV2ClientConfig::new(
+            ws_url,
+            "dev_ws_sup".to_owned(),
+            "ten_ws_sup".to_owned(),
+            dev_sk,
+            keyring,
+            "macos-arm64".to_owned(),
+        );
+        cfg.paired = true;
+        cfg.approval_hold_timeout = Duration::from_millis(50);
+        let rt_c = Arc::clone(&rt);
+        let client_task = tokio::spawn(async move {
+            let _ =
+                run_managed_cloud_v2_session(&cfg, rt_c, stop_rx, |_| async { json!({}) }).await;
+        });
+
+        let receipt_val = tokio::time::timeout(Duration::from_secs(5), app_rx.recv())
+            .await
+            .expect("receipt timeout")
+            .expect("receipt dropped");
+        assert_eq!(receipt_val["outcome"], "executed");
+        assert_eq!(receipt_val["action_id"], "act_live_1");
+
+        let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+        srv.abort();
     }
 }
