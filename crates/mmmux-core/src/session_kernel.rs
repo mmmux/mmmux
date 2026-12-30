@@ -620,7 +620,7 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn snapshot_to_node_record(device_id: &str, snap: &KernelSessionSnapshot) -> SessionNodeRecord {
+pub fn snapshot_to_node_record(device_id: &str, snap: &KernelSessionSnapshot) -> SessionNodeRecord {
     SessionNodeRecord {
         session_id: snap.session_id.to_string(),
         device_id: device_id.to_owned(),
@@ -728,8 +728,36 @@ fn map_hc_terminal_snapshot(info: &HcTerminalInfo, updated_at_ms: u64) -> Kernel
     }
 }
 
-/// Herdr Core (`hc`) kernel adapter: prefers direct Unix socket RPC and smoothly
-/// falls back to the `hc` CLI binary when the socket is unreachable.
+/// Resolve the default `herdr-core` socket path inside a given home directory.
+pub fn discover_herdr_core_socket_from_home(home: &Path) -> Option<PathBuf> {
+    let candidate = home
+        .join(".local")
+        .join("state")
+        .join("herdr-core")
+        .join("default")
+        .join("default.sock");
+    candidate.exists().then_some(candidate)
+}
+
+/// Auto-discover `herdr-core` socket from `HC_SOCKET` or `~/.local/state/herdr-core/default/default.sock`.
+pub fn discover_herdr_core_socket() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("HC_SOCKET").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        discover_herdr_core_socket_from_home(Path::new(&home))
+    }
+}
+
+/// Herdr Core (`hc`) kernel adapter: prefers direct Unix socket RPC (verified
+/// OpenRPC singular `terminal.*` schema with legacy `terminals.*` fallback) and
+/// smoothly falls back to the `hc` CLI binary when the socket is unreachable.
 pub struct HerdrCoreKernel {
     device_id: String,
     socket_path: Option<PathBuf>,
@@ -746,8 +774,7 @@ impl HerdrCoreKernel {
         ledger: Option<Arc<Mutex<SqliteEventLedger>>>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(256);
-        let resolved_socket =
-            socket_path.or_else(|| std::env::var_os("HC_SOCKET").map(PathBuf::from));
+        let resolved_socket = socket_path.or_else(discover_herdr_core_socket);
         let resolved_cli = cli_binary.or_else(discover_hc_binary);
         Self {
             device_id: device_id.into(),
@@ -755,6 +782,29 @@ impl HerdrCoreKernel {
             cli_binary: resolved_cli,
             ledger,
             events_tx,
+        }
+    }
+
+    pub fn socket_path(&self) -> Option<&Path> {
+        self.socket_path.as_deref()
+    }
+
+    async fn socket_rpc_try_methods(
+        &self,
+        primary: (&str, Value),
+        legacy: Option<(&str, Value)>,
+    ) -> Result<Value, KernelError> {
+        match self.socket_rpc(primary.0, primary.1).await {
+            Ok(v) => Ok(v),
+            Err(primary_err) => {
+                if let Some((legacy_method, legacy_params)) = legacy {
+                    self.socket_rpc(legacy_method, legacy_params)
+                        .await
+                        .or(Err(primary_err))
+                } else {
+                    Err(primary_err)
+                }
+            }
         }
     }
 
@@ -872,7 +922,10 @@ impl SessionKernel for HerdrCoreKernel {
 
     fn health_check(&self) -> KernelFuture<'_, Result<KernelHealth, KernelError>> {
         Box::pin(async move {
-            if let Ok(val) = self.socket_rpc("health", json!({})).await {
+            if let Ok(val) = self
+                .socket_rpc_try_methods(("machine.list", json!({})), Some(("health", json!({}))))
+                .await
+            {
                 return Ok(KernelHealth {
                     kernel: KernelKind::HerdrCore,
                     available: true,
@@ -885,7 +938,11 @@ impl SessionKernel for HerdrCoreKernel {
                 });
             }
             if let Ok(cli) = self.cli_adapter()
-                && cli.ls_json().is_ok()
+                && tokio::task::spawn_blocking(move || cli.ls_json())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some()
             {
                 return Ok(KernelHealth {
                     kernel: KernelKind::HerdrCore,
@@ -907,7 +964,13 @@ impl SessionKernel for HerdrCoreKernel {
 
     fn list_sessions(&self) -> KernelFuture<'_, Result<Vec<KernelSessionSnapshot>, KernelError>> {
         Box::pin(async move {
-            let list = match self.socket_rpc("terminals.list", json!({})).await {
+            let list = match self
+                .socket_rpc_try_methods(
+                    ("terminal.list", json!({})),
+                    Some(("terminals.list", json!({}))),
+                )
+                .await
+            {
                 Ok(val) => self.parse_hc_list_value(&val),
                 Err(_) => {
                     let cli = self.cli_adapter()?;
@@ -937,19 +1000,59 @@ impl SessionKernel for HerdrCoreKernel {
         req: SpawnSessionRequest,
     ) -> KernelFuture<'_, Result<KernelSessionSnapshot, KernelError>> {
         Box::pin(async move {
-            let params = json!({
+            let cwd_str = req.cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let parent_native = req
+                .parent_session_id
+                .as_ref()
+                .map(|p| p.native_id().to_owned());
+            let primary_params = json!({
+                "argv": req.command,
+                "cwd": cwd_str,
+                "parent": parent_native,
+                "name": req.title,
+                "wait": false,
+            });
+            let legacy_params = json!({
                 "command": req.command,
-                "cwd": req.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                "parent": req.parent_session_id.as_ref().map(|p| p.native_id()),
+                "cwd": cwd_str,
+                "parent": parent_native,
                 "name": req.title,
                 "agent": req.agent_kind,
                 "cols": req.cols,
                 "rows": req.rows,
             });
-            let res = self.socket_rpc("terminals.spawn", params).await?;
-            let term_val = res.get("terminal").unwrap_or(&res);
-            let info: HcTerminalInfo = serde_json::from_value(term_val.clone())
-                .map_err(|e| KernelError::Internal(format!("parse spawned hc terminal: {e}")))?;
+            let info: HcTerminalInfo = match self
+                .socket_rpc_try_methods(
+                    ("terminal.run", primary_params),
+                    Some(("terminals.spawn", legacy_params)),
+                )
+                .await
+            {
+                Ok(res) => {
+                    let term_val = res.get("terminal").unwrap_or(&res);
+                    serde_json::from_value(term_val.clone()).map_err(|e| {
+                        KernelError::Internal(format!("parse spawned hc terminal: {e}"))
+                    })?
+                }
+                Err(_) => {
+                    let cli = self.cli_adapter()?;
+                    let command = req.command.clone();
+                    let name = req.title.clone();
+                    let cwd = req.cwd.clone();
+                    let parent = parent_native.clone();
+                    tokio::task::spawn_blocking(move || {
+                        cli.run_bg_json(
+                            &command,
+                            name.as_deref(),
+                            cwd.as_deref(),
+                            parent.as_deref(),
+                        )
+                    })
+                    .await
+                    .map_err(|e| KernelError::Internal(e.to_string()))?
+                    .map_err(KernelError::Io)?
+                }
+            };
             let mut snap = map_hc_terminal_snapshot(&info, now_ms());
             if snap.parent_session_id.is_none() {
                 snap.parent_session_id = req.parent_session_id.clone();
@@ -977,20 +1080,51 @@ impl SessionKernel for HerdrCoreKernel {
     ) -> KernelFuture<'_, Result<KernelSessionSnapshot, KernelError>> {
         let parent_clone = parent.clone();
         Box::pin(async move {
-            let params = json!({
+            let cwd_str = req.cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let primary_params = json!({
+                "argv": req.command,
+                "cwd": cwd_str,
+                "parent": parent_clone.native_id(),
+                "name": req.title,
+                "wait": false,
+            });
+            let legacy_params = json!({
                 "parent": parent_clone.native_id(),
                 "direction": req.direction,
                 "command": req.command,
-                "cwd": req.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "cwd": cwd_str,
                 "name": req.title,
                 "agent": req.agent_kind,
                 "cols": req.cols,
                 "rows": req.rows,
             });
-            let res = self.socket_rpc("terminals.split", params).await?;
-            let term_val = res.get("terminal").unwrap_or(&res);
-            let info: HcTerminalInfo = serde_json::from_value(term_val.clone())
-                .map_err(|e| KernelError::Internal(format!("parse split hc terminal: {e}")))?;
+            let info: HcTerminalInfo = match self
+                .socket_rpc_try_methods(
+                    ("terminal.run", primary_params),
+                    Some(("terminals.split", legacy_params)),
+                )
+                .await
+            {
+                Ok(res) => {
+                    let term_val = res.get("terminal").unwrap_or(&res);
+                    serde_json::from_value(term_val.clone()).map_err(|e| {
+                        KernelError::Internal(format!("parse split hc terminal: {e}"))
+                    })?
+                }
+                Err(_) => {
+                    let cli = self.cli_adapter()?;
+                    let command = req.command.clone();
+                    let name = req.title.clone();
+                    let cwd = req.cwd.clone();
+                    let p_native = parent_clone.native_id().to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        cli.run_bg_json(&command, name.as_deref(), cwd.as_deref(), Some(&p_native))
+                    })
+                    .await
+                    .map_err(|e| KernelError::Internal(e.to_string()))?
+                    .map_err(KernelError::Io)?
+                }
+            };
             let mut snap = map_hc_terminal_snapshot(&info, now_ms());
             snap.parent_session_id = Some(parent_clone.clone());
             record_snapshot_in_ledger(&self.ledger, &self.device_id, &snap);
@@ -1015,11 +1149,23 @@ impl SessionKernel for HerdrCoreKernel {
         let target = id.native_id().to_owned();
         let id_clone = id.clone();
         Box::pin(async move {
-            self.socket_rpc(
-                "terminals.kill",
-                json!({ "terminal": target, "force": force }),
-            )
-            .await?;
+            let sock_res = self
+                .socket_rpc_try_methods(
+                    ("terminal.kill", json!({ "terminal": target })),
+                    Some((
+                        "terminals.kill",
+                        json!({ "terminal": target, "force": force }),
+                    )),
+                )
+                .await;
+            if sock_res.is_err() {
+                let cli = self.cli_adapter()?;
+                let t = target.clone();
+                tokio::task::spawn_blocking(move || cli.kill(&t))
+                    .await
+                    .map_err(|e| KernelError::Internal(e.to_string()))?
+                    .map_err(KernelError::Io)?;
+            }
             let _ = self.events_tx.send(KernelEvent::SessionEnded {
                 session_id: id_clone,
                 at_ms: now_ms(),
@@ -1036,9 +1182,15 @@ impl SessionKernel for HerdrCoreKernel {
     ) -> KernelFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             if self
-                .socket_rpc(
-                    "terminals.send",
-                    json!({ "terminal": id.native_id(), "text": text, "submit": submit }),
+                .socket_rpc_try_methods(
+                    (
+                        "terminal.send",
+                        json!({ "terminal": id.native_id(), "text": text }),
+                    ),
+                    Some((
+                        "terminals.send",
+                        json!({ "terminal": id.native_id(), "text": text, "submit": submit }),
+                    )),
                 )
                 .await
                 .is_ok()
@@ -1065,10 +1217,17 @@ impl SessionKernel for HerdrCoreKernel {
     ) -> KernelFuture<'a, Result<(), KernelError>> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         let encoded = STANDARD.encode(bytes);
+        let keys_text = String::from_utf8_lossy(bytes).into_owned();
         Box::pin(async move {
-            self.socket_rpc(
-                "terminals.input",
-                json!({ "terminal": id.native_id(), "data_b64": encoded }),
+            self.socket_rpc_try_methods(
+                (
+                    "terminal.keys",
+                    json!({ "terminal": id.native_id(), "keys": keys_text }),
+                ),
+                Some((
+                    "terminals.input",
+                    json!({ "terminal": id.native_id(), "data_b64": encoded }),
+                )),
             )
             .await
             .map(|_| ())
@@ -1079,7 +1238,10 @@ impl SessionKernel for HerdrCoreKernel {
         let target = id.native_id().to_owned();
         Box::pin(async move {
             if self
-                .socket_rpc("terminals.interrupt", json!({ "terminal": target }))
+                .socket_rpc_try_methods(
+                    ("terminal.interrupt", json!({ "terminal": target })),
+                    Some(("terminals.interrupt", json!({ "terminal": target }))),
+                )
                 .await
                 .is_ok()
             {
@@ -1118,9 +1280,15 @@ impl SessionKernel for HerdrCoreKernel {
         let target = id.native_id().to_owned();
         Box::pin(async move {
             if let Ok(val) = self
-                .socket_rpc(
-                    "terminals.read",
-                    json!({ "terminal": target, "lines": lines.clamp(1, 500) }),
+                .socket_rpc_try_methods(
+                    (
+                        "terminal.read",
+                        json!({ "terminal": target, "lines": lines.clamp(1, 500) }),
+                    ),
+                    Some((
+                        "terminals.read",
+                        json!({ "terminal": target, "lines": lines.clamp(1, 500) }),
+                    )),
                 )
                 .await
                 && let Some(text) = val
@@ -1482,10 +1650,10 @@ impl PtyTerminalHandle for MmNativePtyHandle {
 /// `PtyTerminalBackend` compatibility for [`crate::pty_attach_host::PtyAttachHostManager`].
 pub struct MmNativeKernel {
     device_id: String,
-    socket_path: PathBuf,
-    tmp_root: PathBuf,
+    socket_path: Mutex<PathBuf>,
+    tmp_root: Mutex<PathBuf>,
     sessions: Mutex<BTreeMap<String, Arc<MmNativeSession>>>,
-    ledger: Option<Arc<Mutex<SqliteEventLedger>>>,
+    ledger: Mutex<Option<Arc<Mutex<SqliteEventLedger>>>>,
     events_tx: broadcast::Sender<KernelEvent>,
 }
 
@@ -1499,12 +1667,97 @@ impl MmNativeKernel {
         let (events_tx, _) = broadcast::channel(256);
         Self {
             device_id: device_id.into(),
-            socket_path,
-            tmp_root,
+            socket_path: Mutex::new(socket_path),
+            tmp_root: Mutex::new(tmp_root),
             sessions: Mutex::new(BTreeMap::new()),
-            ledger,
+            ledger: Mutex::new(ledger),
             events_tx,
         }
+    }
+
+    pub fn set_socket_path(&self, path: PathBuf) {
+        if let Ok(mut g) = self.socket_path.lock() {
+            *g = path;
+        }
+    }
+
+    pub fn set_tmp_root(&self, root: PathBuf) {
+        if let Ok(mut g) = self.tmp_root.lock() {
+            *g = root;
+        }
+    }
+
+    pub fn set_ledger(&self, ledger: Option<Arc<Mutex<SqliteEventLedger>>>) {
+        if let Ok(mut g) = self.ledger.lock() {
+            *g = ledger;
+        }
+    }
+
+    fn current_socket_path(&self) -> PathBuf {
+        self.socket_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn current_tmp_root(&self) -> PathBuf {
+        self.tmp_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn current_ledger(&self) -> Option<Arc<Mutex<SqliteEventLedger>>> {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn has_session(&self, id: &CanonicalSessionId) -> bool {
+        self.lookup_session(id).is_ok()
+    }
+
+    pub fn get_snapshot(&self, id: &CanonicalSessionId) -> Option<KernelSessionSnapshot> {
+        self.lookup_session(id).ok().map(|s| s.snapshot())
+    }
+
+    pub fn send_text_sync(
+        &self,
+        id: &CanonicalSessionId,
+        text: &str,
+        submit: bool,
+    ) -> Result<(), KernelError> {
+        let s = self.lookup_session(id)?;
+        let mut payload = text.as_bytes().to_vec();
+        if submit {
+            payload.push(b'\r');
+        }
+        s.write_raw(&payload)
+    }
+
+    pub fn interrupt_sync(&self, id: &CanonicalSessionId) -> Result<(), KernelError> {
+        self.lookup_session(id)?.write_raw(&[0x03])
+    }
+
+    pub fn kill_sync(&self, id: &CanonicalSessionId, force: bool) -> Result<(), KernelError> {
+        let session = self.lookup_session(id)?;
+        #[cfg(unix)]
+        {
+            let pgid = session.child_pgid.load(Ordering::Acquire);
+            if pgid > 0 {
+                let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+                unsafe {
+                    libc::kill(-pgid, sig);
+                }
+            }
+        }
+        let _ = force;
+        session.mark_eof(&self.events_tx);
+        session.cleanup_tmp_dir();
+        let snap = session.snapshot();
+        record_snapshot_in_ledger(&self.current_ledger(), &self.device_id, &snap);
+        Ok(())
     }
 
     /// Return the isolated `0700` temp directory created for a live session.
@@ -1525,7 +1778,7 @@ impl MmNativeKernel {
     }
 
     fn create_isolated_tmp_dir(&self, native_id: &str) -> Result<PathBuf, KernelError> {
-        let dir = self.tmp_root.join(native_id);
+        let dir = self.current_tmp_root().join(native_id);
         std::fs::create_dir_all(&dir)
             .map_err(|e| KernelError::Io(format!("create session tmp dir: {e}")))?;
         #[cfg(unix)]
@@ -1609,11 +1862,12 @@ impl MmNativeKernel {
         if let Some(ref cwd) = req.cwd {
             cmd.current_dir(cwd);
         }
+        let sock_path = self.current_socket_path();
         apply_sanitized_session_env(
             &mut cmd,
             &session_id,
             req.parent_session_id.as_ref(),
-            &self.socket_path,
+            &sock_path,
             &isolated_tmp_dir,
             &req.extra_env,
         );
@@ -1675,11 +1929,12 @@ impl MmNativeKernel {
         if let Ok(mut g) = session.pty_master.lock() {
             *g = Some(master_fd);
         }
+        let ledger_snapshot = self.current_ledger();
         if read_raw >= 0 {
             let read_fd = unsafe { OwnedFd::from_raw_fd(read_raw) };
             let s_clone = Arc::clone(&session);
             let dev_clone = self.device_id.clone();
-            let ledger_clone = self.ledger.clone();
+            let ledger_clone = ledger_snapshot.clone();
             let tx_clone = self.events_tx.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
@@ -1720,7 +1975,7 @@ impl MmNativeKernel {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(native_id, session);
-        record_snapshot_in_ledger(&self.ledger, &self.device_id, &snap);
+        record_snapshot_in_ledger(&ledger_snapshot, &self.device_id, &snap);
         if let Some(ref parent) = req.parent_session_id {
             let _ = self.events_tx.send(KernelEvent::EdgeUpserted {
                 from_node_id: parent.to_string(),
@@ -1835,23 +2090,7 @@ impl SessionKernel for MmNativeKernel {
         id: &CanonicalSessionId,
         force: bool,
     ) -> KernelFuture<'_, Result<(), KernelError>> {
-        let res = self.lookup_session(id).map(|session| {
-            #[cfg(unix)]
-            {
-                let pgid = session.child_pgid.load(Ordering::Acquire);
-                if pgid > 0 {
-                    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-                    unsafe {
-                        libc::kill(-pgid, sig);
-                    }
-                }
-            }
-            let _ = force;
-            session.mark_eof(&self.events_tx);
-            session.cleanup_tmp_dir();
-            let snap = session.snapshot();
-            record_snapshot_in_ledger(&self.ledger, &self.device_id, &snap);
-        });
+        let res = self.kill_sync(id, force);
         Box::pin(async move { res })
     }
 
@@ -1921,5 +2160,179 @@ impl SessionKernel for MmNativeKernel {
     ) -> KernelFuture<'_, Result<broadcast::Receiver<KernelEvent>, KernelError>> {
         let rx = self.events_tx.subscribe();
         Box::pin(async move { Ok(rx) })
+    }
+}
+
+/// Unified daemon registry owning the live `HerdrCoreKernel` and in-process `MmNativeKernel`.
+pub struct SessionKernelRegistry {
+    device_id: String,
+    herdr: std::sync::RwLock<Arc<HerdrCoreKernel>>,
+    mm_native: Arc<MmNativeKernel>,
+    ledger: std::sync::RwLock<Option<Arc<Mutex<SqliteEventLedger>>>>,
+}
+
+impl SessionKernelRegistry {
+    pub fn new(
+        device_id: impl Into<String>,
+        socket_path: PathBuf,
+        tmp_root: PathBuf,
+        hc_socket: Option<PathBuf>,
+        hc_bin: Option<String>,
+        ledger: Option<Arc<Mutex<SqliteEventLedger>>>,
+    ) -> Self {
+        let dev = device_id.into();
+        let herdr = Arc::new(HerdrCoreKernel::new(
+            dev.clone(),
+            hc_socket,
+            hc_bin,
+            ledger.clone(),
+        ));
+        let mm_native = Arc::new(MmNativeKernel::new(
+            dev.clone(),
+            socket_path,
+            tmp_root,
+            ledger.clone(),
+        ));
+        Self {
+            device_id: dev,
+            herdr: std::sync::RwLock::new(herdr),
+            mm_native,
+            ledger: std::sync::RwLock::new(ledger),
+        }
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn herdr(&self) -> Arc<HerdrCoreKernel> {
+        self.herdr.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn mm_native(&self) -> Arc<MmNativeKernel> {
+        Arc::clone(&self.mm_native)
+    }
+
+    pub fn reconfigure_herdr(&self, hc_socket: Option<PathBuf>, hc_bin: Option<String>) {
+        let ledger = self
+            .ledger
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let next = Arc::new(HerdrCoreKernel::new(
+            self.device_id.clone(),
+            hc_socket,
+            hc_bin,
+            ledger,
+        ));
+        if let Ok(mut g) = self.herdr.write() {
+            *g = next;
+        }
+    }
+
+    pub fn set_ledger(&self, ledger: Option<Arc<Mutex<SqliteEventLedger>>>) {
+        self.mm_native.set_ledger(ledger.clone());
+        if let Ok(mut g) = self.ledger.write() {
+            *g = ledger;
+        }
+        let h = self.herdr();
+        self.reconfigure_herdr(h.socket_path().map(Path::to_path_buf), h.cli_binary.clone());
+    }
+
+    pub async fn list_all_sessions(&self) -> Vec<KernelSessionSnapshot> {
+        let mut all = self.mm_native.list_sessions().await.unwrap_or_default();
+        let herdr = self.herdr();
+        if let Ok(mut hc_list) = herdr.list_sessions().await {
+            all.append(&mut hc_list);
+        }
+        all.sort_by(|a, b| a.session_id.as_str().cmp(b.session_id.as_str()));
+        all
+    }
+
+    pub async fn spawn(
+        &self,
+        kernel: Option<KernelKind>,
+        req: SpawnSessionRequest,
+    ) -> Result<KernelSessionSnapshot, KernelError> {
+        let selected = match kernel {
+            Some(k) => k,
+            None => {
+                let herdr = self.herdr();
+                if herdr.health_check().await.is_ok_and(|h| h.available) {
+                    KernelKind::HerdrCore
+                } else {
+                    KernelKind::MmNative
+                }
+            }
+        };
+        match selected {
+            KernelKind::HerdrCore => self.herdr().spawn(req).await,
+            KernelKind::MmNative => self.mm_native.spawn(req).await,
+            other => Err(KernelError::Unsupported(format!(
+                "kernel '{other}' is not enabled in M1d registry"
+            ))),
+        }
+    }
+
+    pub async fn get_session(&self, id: &CanonicalSessionId) -> Option<KernelSessionSnapshot> {
+        match id.kernel() {
+            Some(KernelKind::MmNative) => self.mm_native.get_snapshot(id),
+            Some(KernelKind::HerdrCore) => self
+                .herdr()
+                .list_sessions()
+                .await
+                .ok()
+                .and_then(|list| list.into_iter().find(|s| &s.session_id == id)),
+            _ => None,
+        }
+    }
+
+    pub async fn send_text(
+        &self,
+        id: &CanonicalSessionId,
+        text: &str,
+        submit: bool,
+    ) -> Result<(), KernelError> {
+        match id.kernel() {
+            Some(KernelKind::MmNative) => self.mm_native.send_text(id, text, submit).await,
+            Some(KernelKind::HerdrCore) => self.herdr().send_text(id, text, submit).await,
+            _ => Err(KernelError::Unsupported(format!(
+                "unsupported session kernel for '{id}'"
+            ))),
+        }
+    }
+
+    pub async fn interrupt(&self, id: &CanonicalSessionId) -> Result<(), KernelError> {
+        match id.kernel() {
+            Some(KernelKind::MmNative) => self.mm_native.interrupt(id).await,
+            Some(KernelKind::HerdrCore) => self.herdr().interrupt(id).await,
+            _ => Err(KernelError::Unsupported(format!(
+                "unsupported session kernel for '{id}'"
+            ))),
+        }
+    }
+
+    pub async fn kill(&self, id: &CanonicalSessionId, force: bool) -> Result<(), KernelError> {
+        match id.kernel() {
+            Some(KernelKind::MmNative) => self.mm_native.kill(id, force).await,
+            Some(KernelKind::HerdrCore) => self.herdr().kill(id, force).await,
+            _ => Err(KernelError::Unsupported(format!(
+                "unsupported session kernel for '{id}'"
+            ))),
+        }
+    }
+
+    pub async fn read_tail(
+        &self,
+        id: &CanonicalSessionId,
+        lines: usize,
+    ) -> Result<String, KernelError> {
+        match id.kernel() {
+            Some(KernelKind::MmNative) => self.mm_native.read_tail(id, lines).await,
+            Some(KernelKind::HerdrCore) => self.herdr().read_tail(id, lines).await,
+            _ => Err(KernelError::Unsupported(format!(
+                "unsupported session kernel for '{id}'"
+            ))),
+        }
     }
 }

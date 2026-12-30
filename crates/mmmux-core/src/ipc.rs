@@ -8,12 +8,16 @@ use crate::direct_pool_port::{
     canonicalize_dispatch_safety, dispatch_request_digest_b64, dispatch_with_authority,
 };
 use crate::event_ledger::{
-    SessionCommRecord, SessionEdgeRecord, SessionGraphSnapshot, SessionNodeRecord,
-    SqliteEventLedger,
+    SessionCommRecord, SessionEdgeKind, SessionEdgeRecord, SessionGraphSnapshot, SessionNodeKind,
+    SessionNodeRecord, SqliteEventLedger, generate_uuid_v7,
 };
 use crate::guard::{ApprovalDecision, LocalGuardPipeline};
 use crate::p2p_mesh::P2pMeshState;
 use crate::pty_attach_host::PtyAttachHostManager;
+use crate::session_kernel::{
+    CanonicalSessionId, KernelKind, KernelSessionSnapshot, SessionKernelRegistry,
+    SpawnSessionRequest, snapshot_to_node_record,
+};
 use mmmux_proto::authz::IngressAuthority;
 use mmmux_proto::entitlement::EntitlementTicket;
 use mmmux_proto::frames::{
@@ -252,6 +256,7 @@ pub struct DaemonIpcState {
     last_relay_rtt_ms: std::sync::atomic::AtomicU64,
     pub workspace_revocation_handler: RwLock<Option<WorkspaceRevocationHandler>>,
     pub session_action_handler: RwLock<Option<SessionActionHandler>>,
+    pub session_registry: RwLock<Option<Arc<SessionKernelRegistry>>>,
     graph_nodes_fallback: RwLock<std::collections::BTreeMap<String, SessionNodeRecord>>,
     graph_edges_fallback: RwLock<Vec<SessionEdgeRecord>>,
     session_action_dedupe: std::sync::Mutex<(
@@ -375,6 +380,7 @@ impl DaemonIpcState {
             pty_attach: RwLock::new(None),
             workspace_revocation_handler: RwLock::new(None),
             session_action_handler: RwLock::new(None),
+            session_registry: RwLock::new(None),
             graph_nodes_fallback: RwLock::new(std::collections::BTreeMap::new()),
             graph_edges_fallback: RwLock::new(Vec::new()),
             session_action_dedupe: std::sync::Mutex::new((
@@ -420,6 +426,462 @@ impl DaemonIpcState {
         if let Ok(mut g) = self.session_action_handler.write() {
             *g = handler;
         }
+    }
+
+    pub fn set_session_registry(&self, registry: Option<Arc<SessionKernelRegistry>>) {
+        if let Ok(mut g) = self.session_registry.write() {
+            *g = registry;
+        }
+    }
+
+    pub fn session_registry(&self) -> Option<Arc<SessionKernelRegistry>> {
+        self.session_registry.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Sync all live sessions discovered by the mounted [`SessionKernelRegistry`]
+    /// into `session_nodes` and `session_edges` (SQLite WAL or fallback map).
+    pub async fn sync_session_registry_to_graph(&self) -> Vec<KernelSessionSnapshot> {
+        let Some(reg) = self.session_registry() else {
+            return Vec::new();
+        };
+        let list = reg.list_all_sessions().await;
+        let device_id = reg.device_id().to_owned();
+        for snap in &list {
+            let node = snapshot_to_node_record(&device_id, snap);
+            let _ = self.upsert_graph_node(node);
+            if let Some(ref parent) = snap.parent_session_id {
+                let edge = SessionEdgeRecord {
+                    edge_id: generate_uuid_v7(snap.updated_at_ms),
+                    from_node_id: parent.to_string(),
+                    from_node_kind: SessionNodeKind::Session,
+                    to_node_id: snap.session_id.to_string(),
+                    to_node_kind: SessionNodeKind::Session,
+                    edge_kind: SessionEdgeKind::SpawnedBy,
+                    metadata_json: None,
+                    created_at_ms: snap.updated_at_ms,
+                    last_active_at_ms: snap.updated_at_ms,
+                };
+                let _ = self.upsert_graph_edge(edge);
+            }
+        }
+        list
+    }
+
+    async fn handle_graph_snapshot_async(&self, id: Value) -> JsonRpcResponse {
+        if self.session_registry().is_some() {
+            let _ = self.sync_session_registry_to_graph().await;
+        }
+        self.handle_graph_snapshot(id)
+    }
+
+    async fn handle_sessions_list_async(&self, id: Value, params: Value) -> JsonRpcResponse {
+        let kernel_filter = params
+            .get("kernel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let state_filter = params
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sessions = self.sync_session_registry_to_graph().await;
+        let out: Vec<Value> = sessions
+            .into_iter()
+            .filter(|s| kernel_filter.is_none_or(|k| s.kernel.as_str() == k))
+            .filter(|s| {
+                let Some(sf) = state_filter else {
+                    return true;
+                };
+                if sf == "needs-input" {
+                    matches!(
+                        s.exec_status.as_str(),
+                        "blocked" | "needs_input" | "waiting_approval"
+                    )
+                } else {
+                    s.exec_status == sf || s.lifecycle_state == sf
+                }
+            })
+            .map(|s| {
+                json!({
+                    "session_id": s.session_id.as_str(),
+                    "kernel": s.kernel.as_str(),
+                    "native_id": s.native_id,
+                    "enrollment_mode": s.enrollment_mode.as_str(),
+                    "remote_machine": s.remote_machine,
+                    "name": s.title,
+                    "parent_session_id": s.parent_session_id.map(|p| p.to_string()),
+                    "state": s.exec_status,
+                    "lifecycle_state": s.lifecycle_state,
+                    "workspace": s.cwd,
+                    "agent": s.agent_kind,
+                    "updated_at_ms": s.updated_at_ms,
+                })
+            })
+            .collect();
+        JsonRpcResponse::ok(id, json!({ "sessions": out }))
+    }
+
+    async fn handle_sessions_spawn_async(&self, id: Value, params: Value) -> JsonRpcResponse {
+        if self.guard.kill_switch.is_engaged() {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_KILL_SWITCH_ENGAGED,
+                    "kill switch engaged: refusing sessions.spawn",
+                ),
+            );
+        }
+        let Some(reg) = self.session_registry() else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INTERNAL, "session registry not configured"),
+            );
+        };
+        #[derive(Deserialize)]
+        struct SpawnParams {
+            #[serde(default)]
+            kernel: Option<String>,
+            command: Vec<String>,
+            #[serde(default)]
+            cwd: Option<String>,
+            #[serde(default)]
+            parent_session_id: Option<String>,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            agent_kind: Option<String>,
+            #[serde(default)]
+            cols: Option<u16>,
+            #[serde(default)]
+            rows: Option<u16>,
+        }
+        let Ok(parsed) = serde_json::from_value::<SpawnParams>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "expected { command: string[], kernel?, cwd?, parent_session_id?, name? }",
+                ),
+            );
+        };
+        if parsed.command.is_empty() {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "command must not be empty"),
+            );
+        }
+        let requested_kernel = match parsed.kernel.as_deref().map(str::trim) {
+            None | Some("") | Some("auto") => None,
+            Some(raw) => match KernelKind::parse(raw) {
+                Some(k) => Some(k),
+                None => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::new(
+                            ERR_INVALID_PARAMS,
+                            format!("unsupported kernel '{raw}'"),
+                        ),
+                    );
+                }
+            },
+        };
+        let parent_session_id = parsed
+            .parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| CanonicalSessionId::parse(s).ok());
+        let req = SpawnSessionRequest {
+            command: parsed.command,
+            cwd: parsed.cwd.map(PathBuf::from),
+            parent_session_id,
+            title: parsed.name,
+            agent_kind: parsed.agent_kind,
+            cols: parsed.cols.unwrap_or(80),
+            rows: parsed.rows.unwrap_or(24),
+            extra_env: std::collections::BTreeMap::new(),
+        };
+        match reg.spawn(requested_kernel, req).await {
+            Ok(snap) => {
+                let node = snapshot_to_node_record(reg.device_id(), &snap);
+                let _ = self.upsert_graph_node(node);
+                if let Some(ref parent) = snap.parent_session_id {
+                    let edge = SessionEdgeRecord {
+                        edge_id: generate_uuid_v7(snap.updated_at_ms),
+                        from_node_id: parent.to_string(),
+                        from_node_kind: SessionNodeKind::Session,
+                        to_node_id: snap.session_id.to_string(),
+                        to_node_kind: SessionNodeKind::Session,
+                        edge_kind: SessionEdgeKind::SpawnedBy,
+                        metadata_json: None,
+                        created_at_ms: snap.updated_at_ms,
+                        last_active_at_ms: snap.updated_at_ms,
+                    };
+                    let _ = self.upsert_graph_edge(edge);
+                }
+                JsonRpcResponse::ok(
+                    id,
+                    json!({
+                        "session_id": snap.session_id.as_str(),
+                        "kernel": snap.kernel.as_str(),
+                        "native_id": snap.native_id,
+                        "enrollment_mode": snap.enrollment_mode.as_str(),
+                        "parent_session_id": snap.parent_session_id.map(|p| p.to_string()),
+                        "name": snap.title,
+                        "state": snap.exec_status,
+                    }),
+                )
+            }
+            Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err.to_string())),
+        }
+    }
+
+    async fn handle_sessions_send_async(&self, id: Value, params: Value) -> JsonRpcResponse {
+        if self.guard.kill_switch.is_engaged() {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_KILL_SWITCH_ENGAGED,
+                    "kill switch engaged: refusing sessions.send",
+                ),
+            );
+        }
+        let Some(reg) = self.session_registry() else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INTERNAL, "session registry not configured"),
+            );
+        };
+        #[derive(Deserialize)]
+        struct SendParams {
+            session_id: String,
+            text: String,
+            #[serde(default = "default_true_bool")]
+            submit: bool,
+            #[serde(default)]
+            idempotency_key: Option<String>,
+        }
+        let Ok(parsed) = serde_json::from_value::<SendParams>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "expected { session_id, text, submit?, idempotency_key? }",
+                ),
+            );
+        };
+        let Ok(cid) = CanonicalSessionId::parse(&parsed.session_id) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "invalid session_id"),
+            );
+        };
+        if let Some(ref key) = parsed
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Ok(guard) = self.session_action_dedupe.lock()
+            && guard.0.contains_key(*key)
+        {
+            return JsonRpcResponse::ok(
+                id,
+                json!({
+                    "ok": true,
+                    "session_id": cid.as_str(),
+                    "duplicate_ignored": true,
+                    "idempotency_key": key,
+                }),
+            );
+        }
+        match reg.send_text(&cid, &parsed.text, parsed.submit).await {
+            Ok(()) => {
+                let (redacted, sha) =
+                    crate::secret_redactor::redact_and_truncate_summary(&parsed.text);
+                let now = now_unix_ms();
+                let seq = self.next_graph_cursor();
+                let _ = self.record_session_comm(SessionCommRecord {
+                    comm_id: generate_uuid_v7(now),
+                    local_seq: seq,
+                    from_node_id: "cli:mm".to_owned(),
+                    to_session_id: cid.to_string(),
+                    reply_to_comm_id: None,
+                    delivery_status: "delivered".to_owned(),
+                    excerpt_redacted: (!redacted.is_empty()).then_some(redacted),
+                    payload_sha256: sha.clone(),
+                    created_at_ms: now,
+                });
+                if let Some(key) = parsed
+                    .idempotency_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.cache_session_act_receipt(SessionActReceipt {
+                        session_id: cid.to_string(),
+                        idempotency_key: key.to_owned(),
+                        action: "steer".to_owned(),
+                        outcome: "executed".to_owned(),
+                        detail: None,
+                        executed_at_ms: now,
+                    });
+                }
+                JsonRpcResponse::ok(
+                    id,
+                    json!({
+                        "ok": true,
+                        "session_id": cid.as_str(),
+                        "duplicate_ignored": false,
+                        "submitted": parsed.submit,
+                        "payload_sha256": sha,
+                    }),
+                )
+            }
+            Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err.to_string())),
+        }
+    }
+
+    async fn handle_sessions_stop_async(&self, id: Value, params: Value) -> JsonRpcResponse {
+        let Some(reg) = self.session_registry() else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INTERNAL, "session registry not configured"),
+            );
+        };
+        #[derive(Deserialize)]
+        struct StopParams {
+            session_id: String,
+            #[serde(default)]
+            force: bool,
+        }
+        let Ok(parsed) = serde_json::from_value::<StopParams>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "expected { session_id, force? }"),
+            );
+        };
+        let Ok(cid) = CanonicalSessionId::parse(&parsed.session_id) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "invalid session_id"),
+            );
+        };
+        let res = if parsed.force || cid.kernel() == Some(KernelKind::MmNative) {
+            reg.kill(&cid, parsed.force).await
+        } else {
+            reg.interrupt(&cid).await
+        };
+        match res {
+            Ok(()) => {
+                let state = if parsed.force {
+                    "killed"
+                } else if cid.kernel() == Some(KernelKind::MmNative) {
+                    "ended"
+                } else {
+                    "interrupted"
+                };
+                if let Some(snap) = reg.get_session(&cid).await {
+                    let _ = self.upsert_graph_node(snapshot_to_node_record(reg.device_id(), &snap));
+                }
+                JsonRpcResponse::ok(
+                    id,
+                    json!({
+                        "ok": true,
+                        "session_id": cid.as_str(),
+                        "force": parsed.force,
+                        "state": state,
+                    }),
+                )
+            }
+            Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err.to_string())),
+        }
+    }
+
+    async fn handle_sessions_wait_async(&self, id: Value, params: Value) -> JsonRpcResponse {
+        let Some(reg) = self.session_registry() else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INTERNAL, "session registry not configured"),
+            );
+        };
+        #[derive(Deserialize)]
+        struct WaitParams {
+            session_id: String,
+            #[serde(default = "default_wait_until")]
+            until: String,
+            #[serde(default = "default_wait_timeout_sec")]
+            timeout_sec: u64,
+        }
+        let Ok(parsed) = serde_json::from_value::<WaitParams>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "expected { session_id, until?, timeout_sec? }",
+                ),
+            );
+        };
+        let Ok(cid) = CanonicalSessionId::parse(&parsed.session_id) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(ERR_INVALID_PARAMS, "invalid session_id"),
+            );
+        };
+        let deadline =
+            Instant::now() + std::time::Duration::from_secs(parsed.timeout_sec.clamp(1, 300));
+        let mut timed_out = false;
+        let final_state = loop {
+            let state = match reg.get_session(&cid).await {
+                Some(snap) => {
+                    if snap.lifecycle_state == "ended" {
+                        "done".to_owned()
+                    } else {
+                        snap.exec_status
+                    }
+                }
+                None => "not_found".to_owned(),
+            };
+            let matched = match parsed.until.as_str() {
+                "done" => matches!(
+                    state.as_str(),
+                    "done" | "ended" | "killed" | "failed" | "not_found"
+                ),
+                "blocked" => matches!(
+                    state.as_str(),
+                    "blocked" | "needs_input" | "waiting_approval"
+                ),
+                "any" => matches!(
+                    state.as_str(),
+                    "done"
+                        | "ended"
+                        | "killed"
+                        | "failed"
+                        | "blocked"
+                        | "needs_input"
+                        | "waiting_approval"
+                        | "not_found"
+                ),
+                _ => false,
+            };
+            if matched {
+                break state;
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                break state;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        };
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "session_id": cid.as_str(),
+                "state": final_state,
+                "until": parsed.until,
+                "timed_out": timed_out,
+            }),
+        )
     }
 
     pub fn subscribe_graph_events(&self) -> tokio::sync::broadcast::Receiver<GraphPushEvent> {
@@ -719,29 +1181,79 @@ impl DaemonIpcState {
             .read()
             .ok()
             .and_then(|g| g.clone());
-        let Some(handler) = handler else {
-            return JsonRpcResponse::err(
-                id,
-                JsonRpcError::new(
-                    ERR_INTERNAL,
-                    "session action handler is not configured".to_owned(),
-                ),
-            );
-        };
-        match handler(SessionActRequest {
-            session_id: req.session_id,
-            idempotency_key: req.idempotency_key,
-            action,
-            payload: req.payload,
-        })
-        .await
-        {
-            Ok(receipt) => {
-                self.cache_session_act_receipt(receipt.clone());
-                JsonRpcResponse::ok(id, serde_json::to_value(receipt).unwrap_or(Value::Null))
-            }
-            Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
+        if let Some(handler) = handler {
+            return match handler(SessionActRequest {
+                session_id: req.session_id,
+                idempotency_key: req.idempotency_key,
+                action,
+                payload: req.payload,
+            })
+            .await
+            {
+                Ok(receipt) => {
+                    self.cache_session_act_receipt(receipt.clone());
+                    JsonRpcResponse::ok(id, serde_json::to_value(receipt).unwrap_or(Value::Null))
+                }
+                Err(err) => {
+                    JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err.to_string()))
+                }
+            };
         }
+        if let Some(reg) = self.session_registry() {
+            let Ok(cid) = CanonicalSessionId::parse(&req.session_id) else {
+                return JsonRpcResponse::err(
+                    id,
+                    JsonRpcError::new(ERR_INVALID_PARAMS, "invalid session_id"),
+                );
+            };
+            let op_res = match action.as_str() {
+                "steer" => {
+                    let text = req
+                        .payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    reg.send_text(&cid, text, true).await
+                }
+                "select_option" => {
+                    let idx = req
+                        .payload
+                        .get("option_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    reg.send_text(&cid, &idx.to_string(), true).await
+                }
+                "interrupt" => reg.interrupt(&cid).await,
+                "stop" => reg.kill(&cid, false).await,
+                _ => Err(crate::session_kernel::KernelError::Unsupported(format!(
+                    "action '{action}' requires approval_id or custom handler"
+                ))),
+            };
+            return match op_res {
+                Ok(()) => {
+                    let receipt = SessionActReceipt {
+                        session_id: cid.to_string(),
+                        idempotency_key: req.idempotency_key,
+                        action,
+                        outcome: "executed".to_owned(),
+                        detail: Some("dispatched via session_registry".to_owned()),
+                        executed_at_ms: now_unix_ms(),
+                    };
+                    self.cache_session_act_receipt(receipt.clone());
+                    JsonRpcResponse::ok(id, serde_json::to_value(receipt).unwrap_or(Value::Null))
+                }
+                Err(err) => {
+                    JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err.to_string()))
+                }
+            };
+        }
+        JsonRpcResponse::err(
+            id,
+            JsonRpcError::new(
+                ERR_INTERNAL,
+                "session action handler is not configured".to_owned(),
+            ),
+        )
     }
 
     /// Record a [`TaskStatusEvent`] into the local SQLite ledger (if configured)
@@ -1028,11 +1540,18 @@ impl DaemonIpcState {
                 ),
             );
         }
-        if req.method == "workspaces.revoke" {
-            return self.handle_workspaces_revoke_async(id, req.params).await;
-        }
-        if req.method == "session.act" {
-            return self.handle_session_act_async(id, req.params).await;
+        match req.method.as_str() {
+            "workspaces.revoke" => {
+                return self.handle_workspaces_revoke_async(id, req.params).await;
+            }
+            "session.act" => return self.handle_session_act_async(id, req.params).await,
+            "graph.snapshot" => return self.handle_graph_snapshot_async(id).await,
+            "sessions.list" => return self.handle_sessions_list_async(id, req.params).await,
+            "sessions.spawn" => return self.handle_sessions_spawn_async(id, req.params).await,
+            "sessions.send" => return self.handle_sessions_send_async(id, req.params).await,
+            "sessions.stop" => return self.handle_sessions_stop_async(id, req.params).await,
+            "sessions.wait" => return self.handle_sessions_wait_async(id, req.params).await,
+            _ => {}
         }
         self.handle_request_with_context(req, peer_ctx)
     }
@@ -1088,11 +1607,15 @@ impl DaemonIpcState {
             "guard.list_pending" => self.handle_guard_list_pending(id, req.params),
             "guard.list_trusted" => match self.guard.trusted_folders() {
                 Ok(folders) => JsonRpcResponse::ok(id, json!({ "folders": folders })),
-                Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
+                Err(err) => {
+                    JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err.to_string()))
+                }
             },
             "guard.revoke_all_trust" => match self.guard.revoke_all_trust() {
                 Ok(()) => JsonRpcResponse::ok(id, json!({ "folders": [] })),
-                Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
+                Err(err) => {
+                    JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err.to_string()))
+                }
             },
             "guard.submit_decision" => self.handle_guard_submit_decision(id, req.params),
             "guard.set_kill_switch" => self.handle_guard_set_kill_switch(id, req.params),
@@ -1840,7 +2363,9 @@ impl DaemonIpcState {
                 Ok(acked) => {
                     JsonRpcResponse::ok(id, json!({ "acked": acked, "event_id": event_id }))
                 }
-                Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
+                Err(err) => {
+                    JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err.to_string()))
+                }
             };
         }
         let ok = if let Ok(mut acked) = self.acked_task_event_ids.write() {
@@ -2726,4 +3251,62 @@ impl IpcClient {
             .map_err(|e| JsonRpcError::new(ERR_INTERNAL, e.to_string()))?;
         self.call("session.act", params).await
     }
+
+    pub async fn sessions_list(
+        &mut self,
+        kernel: Option<&str>,
+        state: Option<&str>,
+    ) -> Result<Value, JsonRpcError> {
+        self.call("sessions.list", json!({ "kernel": kernel, "state": state }))
+            .await
+    }
+
+    pub async fn sessions_spawn(&mut self, params: Value) -> Result<Value, JsonRpcError> {
+        self.call("sessions.spawn", params).await
+    }
+
+    pub async fn sessions_send(&mut self, params: Value) -> Result<Value, JsonRpcError> {
+        self.call("sessions.send", params).await
+    }
+
+    pub async fn sessions_stop(
+        &mut self,
+        session_id: &str,
+        force: bool,
+    ) -> Result<Value, JsonRpcError> {
+        self.call(
+            "sessions.stop",
+            json!({ "session_id": session_id, "force": force }),
+        )
+        .await
+    }
+
+    pub async fn sessions_wait(
+        &mut self,
+        session_id: &str,
+        until: &str,
+        timeout_sec: u64,
+    ) -> Result<Value, JsonRpcError> {
+        self.call(
+            "sessions.wait",
+            json!({
+                "session_id": session_id,
+                "until": until,
+                "timeout_sec": timeout_sec,
+            }),
+        )
+        .await
+    }
+}
+
+const fn default_true_bool() -> bool {
+    true
+}
+
+fn default_wait_until() -> String {
+    "done".to_owned()
+}
+
+const fn default_wait_timeout_sec() -> u64 {
+    30
 }

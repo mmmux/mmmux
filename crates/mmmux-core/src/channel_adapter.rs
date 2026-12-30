@@ -372,6 +372,102 @@ impl HcCliAdapter {
         run_cli_argv_with_env(&self.binary, &["interrupt", target], &[]).map(|_| ())
     }
 
+    pub fn kill(&self, target: &str) -> Result<(), String> {
+        if run_cli_argv_with_env(&self.binary, &["kill", "--json", target], &[]).is_ok() {
+            return Ok(());
+        }
+        run_cli_argv_with_env(&self.binary, &["kill", target], &[]).map(|_| ())
+    }
+
+    pub fn run_bg_json(
+        &self,
+        command: &[String],
+        name: Option<&str>,
+        cwd: Option<&std::path::Path>,
+        parent: Option<&str>,
+    ) -> Result<HcTerminalInfo, String> {
+        self.run_bg_json_with_env(command, name, cwd, parent, &[])
+    }
+
+    pub fn run_bg_json_with_env(
+        &self,
+        command: &[String],
+        name: Option<&str>,
+        cwd: Option<&std::path::Path>,
+        parent: Option<&str>,
+        extra_env: &[(&str, &str)],
+    ) -> Result<HcTerminalInfo, String> {
+        if command.is_empty() {
+            return Err("hc run requires a non-empty command".to_owned());
+        }
+        let mut owned: Vec<String> = vec!["run".to_owned(), "--bg".to_owned(), "--json".to_owned()];
+        if let Some(lbl) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            owned.push("--name".to_owned());
+            owned.push(lbl.to_owned());
+        }
+        if let Some(dir) = cwd {
+            owned.push("--cwd".to_owned());
+            owned.push(dir.to_string_lossy().into_owned());
+        }
+        if let Some(p) = parent.map(str::trim).filter(|s| !s.is_empty()) {
+            owned.push("--parent".to_owned());
+            owned.push(p.to_owned());
+        }
+        owned.push("--".to_owned());
+        owned.extend(command.iter().cloned());
+        let argv_refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut env_vec: Vec<(&str, &str)> = vec![("HC_TERMINAL_ID", "mmmux")];
+        env_vec.extend_from_slice(extra_env);
+        let raw = run_cli_argv_with_env(&self.binary, &argv_refs, &env_vec)?;
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(info) = parse_hc_get_json(trimmed) {
+                return Ok(info);
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+                && let Some(addr) = val
+                    .get("address")
+                    .or_else(|| val.get("terminal").and_then(|t| t.get("address")))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return Ok(HcTerminalInfo {
+                    address: addr.to_owned(),
+                    agent: None,
+                    name: name.map(str::to_owned),
+                    parent: parent.map(str::to_owned),
+                    cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
+                    state: Some("running".to_owned()),
+                    status: Some("working".to_owned()),
+                    status_app: None,
+                    status_title: None,
+                    status_msg: None,
+                    turn: None,
+                    where_label: None,
+                });
+            }
+        }
+        let first_line = trimmed.lines().next().unwrap_or("").trim();
+        if !first_line.is_empty() && !first_line.contains(' ') {
+            return Ok(HcTerminalInfo {
+                address: first_line.to_owned(),
+                agent: None,
+                name: name.map(str::to_owned),
+                parent: parent.map(str::to_owned),
+                cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
+                state: Some("running".to_owned()),
+                status: Some("working".to_owned()),
+                status_app: None,
+                status_title: None,
+                status_msg: None,
+                turn: None,
+                where_label: None,
+            });
+        }
+        Err(format!("parse hc run --bg --json output: {trimmed}"))
+    }
+
     pub fn map_status(raw: Option<&str>) -> (TaskExecutionStatus, StatusConfidence) {
         match raw.map(str::trim) {
             Some("working") | Some("running") => {
