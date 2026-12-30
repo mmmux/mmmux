@@ -7,6 +7,82 @@ export type RadarBucket = "needs_input" | "working" | "done" | "idle";
 export type CenterMode = "graph" | "approvals" | "terminal";
 export type EnrollmentMode = "direct_enrolled" | "bridged_via_hc";
 
+export type MmmuxDeepLinkRoute =
+  | { kind: "guard"; approvalId: string }
+  | { kind: "workbench"; sessionId: string | null };
+
+const CANONICAL_SESSION_ID_RE = /^(hc|tmux|mm_native|rex):[^\s\x00-\x1f]{1,240}$/;
+
+/** Parse `mmmux://guard?approval_id=...` and `mmmux://workbench?session_id=...` deep links. */
+export function parseMmmuxDeepLink(rawUrl: string): MmmuxDeepLinkRoute | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith("mmmux://")) return null;
+
+  const guardMatch = /^mmmux:\/\/guard\?approval_id=(apr_[1-9][0-9]{0,19})$/.exec(trimmed);
+  if (guardMatch) {
+    return { kind: "guard", approvalId: guardMatch[1] };
+  }
+
+  const withoutScheme = trimmed.slice("mmmux://".length);
+  const queryIdx = withoutScheme.indexOf("?");
+  const authorityAndPath = (queryIdx >= 0 ? withoutScheme.slice(0, queryIdx) : withoutScheme).replace(/\/+$/, "");
+  if (authorityAndPath !== "workbench") {
+    return null;
+  }
+
+  if (queryIdx < 0) {
+    return { kind: "workbench", sessionId: null };
+  }
+
+  const query = withoutScheme.slice(queryIdx + 1);
+  if (!query) {
+    return { kind: "workbench", sessionId: null };
+  }
+
+  let sawSessionIdParam = false;
+  let decodedSessionId: string | null = null;
+  for (const part of query.split("&")) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    const rawKey = eq >= 0 ? part.slice(0, eq) : part;
+    const rawVal = eq >= 0 ? part.slice(eq + 1) : "";
+    if (rawKey !== "session_id") continue;
+    sawSessionIdParam = true;
+    try {
+      decodedSessionId = decodeURIComponent(rawVal.replace(/\+/g, "%20")).trim();
+    } catch {
+      return null;
+    }
+    break;
+  }
+
+  if (!sawSessionIdParam) {
+    return { kind: "workbench", sessionId: null };
+  }
+  if (!decodedSessionId || !CANONICAL_SESSION_ID_RE.test(decodedSessionId)) {
+    return null;
+  }
+  return { kind: "workbench", sessionId: decodedSessionId };
+}
+
+export function dispatchMmmuxDeepLink(
+  rawUrl: string,
+  handlers: {
+    onGuard(approvalId: string): void;
+    onWorkbench(sessionId: string | null): void;
+  },
+): MmmuxDeepLinkRoute | null {
+  const route = parseMmmuxDeepLink(rawUrl);
+  if (!route) return null;
+  if (route.kind === "guard") {
+    handlers.onGuard(route.approvalId);
+  } else {
+    handlers.onWorkbench(route.sessionId);
+  }
+  return route;
+}
+
 export interface SessionNodeRecord {
   session_id: string;
   device_id: string;
@@ -765,6 +841,15 @@ export function createWorkbenchStore(port: WorkbenchPort = createNativeWorkbench
     }
   }
 
+  function openSessionDeepLink(sessionId: string) {
+    deviceFilter.set("all");
+    kernelFilter.set("all");
+    selectedSessionId.set(sessionId);
+    centerMode.set("terminal");
+    attachTerminal(sessionId, true);
+    void refresh();
+  }
+
   function openExternalTerminal(node?: SessionNodeRecord | null) {
     const target = node ?? selectedSession();
     if (!target) return null;
@@ -805,6 +890,7 @@ export function createWorkbenchStore(port: WorkbenchPort = createNativeWorkbench
     sendTerminalInput,
     resizeTerminal,
     detachTerminal,
+    openSessionDeepLink,
     openExternalTerminal,
   };
 }

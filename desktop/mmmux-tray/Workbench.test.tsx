@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { drawTerminalCanvas } from "./components/TerminalCanvas";
+import { classifyTransportPath } from "./state";
 import { neutralTokens } from "./ui/tokens";
 import {
   applyDirtyRowPatch,
@@ -8,9 +9,11 @@ import {
   createEmptyTerminalBuffer,
   createInMemoryWorkbenchPort,
   createWorkbenchStore,
+  dispatchMmmuxDeepLink,
   encodeKeyEventToTerminalBytes,
   groupRadarSessions,
   isDetachShortcut,
+  parseMmmuxDeepLink,
   resolveVtColor,
   type SessionEdgeRecord,
   type SessionNodeRecord,
@@ -284,4 +287,108 @@ test("main workbench window renders radar, SessionGraph, approvals, and terminal
   expect(app.texts()).toContain("终端逃生舱");
   expect(app.texts()).toContain("外部原生终端");
   expect(app.texts()).toContain("获取写租约");
+  expect(app.texts()).toContain("Relay WSS");
+  expect(app.texts()).toContain("-- ms");
+});
+
+test("mmmux://workbench deep-link parsing decodes %2F, %3A, %25 across all 4 kernels and rejects malformed URLs", () => {
+  expect(parseMmmuxDeepLink("mmmux://workbench?session_id=hc%3Amacmini%2Ft143")).toEqual({
+    kind: "workbench",
+    sessionId: "hc:macmini/t143",
+  });
+  expect(parseMmmuxDeepLink("mmmux://workbench?session_id=tmux%3A%250")).toEqual({
+    kind: "workbench",
+    sessionId: "tmux:%0",
+  });
+  expect(parseMmmuxDeepLink("mmmux://workbench?session_id=mm_native%3Apty_42")).toEqual({
+    kind: "workbench",
+    sessionId: "mm_native:pty_42",
+  });
+  expect(parseMmmuxDeepLink("mmmux://workbench?session_id=rex%3Asess-9")).toEqual({
+    kind: "workbench",
+    sessionId: "rex:sess-9",
+  });
+  expect(parseMmmuxDeepLink("mmmux://workbench?session_id=hc:macmini/t143")).toEqual({
+    kind: "workbench",
+    sessionId: "hc:macmini/t143",
+  });
+  expect(parseMmmuxDeepLink("mmmux://workbench")).toEqual({
+    kind: "workbench",
+    sessionId: null,
+  });
+  expect(parseMmmuxDeepLink("mmmux://guard?approval_id=apr_99")).toEqual({
+    kind: "guard",
+    approvalId: "apr_99",
+  });
+
+  // Malformed or disallowed URLs fail closed.
+  expect(parseMmmuxDeepLink("https://mmmux.com/workbench?session_id=hc:t1")).toBeNull();
+  expect(parseMmmuxDeepLink("mmmux://guard?approval_id=apr_99&action=allow")).toBeNull();
+  expect(parseMmmuxDeepLink("mmmux://workbench?session_id=%ZZ")).toBeNull();
+  expect(parseMmmuxDeepLink("mmmux://workbench?session_id=")).toBeNull();
+  expect(parseMmmuxDeepLink("mmmux://workbench?session_id=unknown:1")).toBeNull();
+  expect(parseMmmuxDeepLink("mmmux://other?session_id=hc:t1")).toBeNull();
+
+  const seen: string[] = [];
+  dispatchMmmuxDeepLink("mmmux://workbench?session_id=tmux%3A%250", {
+    onGuard: (id) => seen.push(`guard:${id}`),
+    onWorkbench: (sid) => seen.push(`wb:${sid}`),
+  });
+  dispatchMmmuxDeepLink("mmmux://guard?approval_id=apr_7", {
+    onGuard: (id) => seen.push(`guard:${id}`),
+    onWorkbench: (sid) => seen.push(`wb:${sid}`),
+  });
+  expect(seen).toEqual(["wb:tmux:%0", "guard:apr_7"]);
+});
+
+test("mmmux://workbench deep-link wakes main window, selects decoded session, and opens terminal view", async () => {
+  // Cold launch via urlScheme (delivered through nsh.json schemes -> UrlScheme.on("open")).
+  const app = await open("./Tray.tsx", {
+    width: 1200,
+    height: 780,
+    platform: "macos",
+    urlScheme: "mmmux://workbench?session_id=hc%3Amacmini%2Ft143",
+  });
+  expect(app.texts()).toContain("多内核工作台");
+  expect(app.texts()).toContain("终端逃生舱");
+  expect(app.texts()).toContain("hc:macmini/t143");
+
+  // Warm launch delivery while running (decodes %3A and %25 for tmux:%0).
+  await app.openWithUrl("mmmux://workbench?session_id=tmux%3A%250");
+  expect(app.texts()).toContain("终端逃生舱");
+  expect(app.texts()).toContain("tmux:%0");
+});
+
+test("classifyTransportPath distinguishes LAN Direct, P2P UDP, and Relay WSS with RTT formatting", () => {
+  expect(classifyTransportPath("direct_p2_p_promoted", 2.4, 48)).toEqual({
+    label: "LAN Direct",
+    rttMs: 2.4,
+    rttText: "2.4ms",
+    tone: "done",
+  });
+  expect(classifyTransportPath("direct_p2p_promoted", 18.2, 55)).toEqual({
+    label: "P2P UDP",
+    rttMs: 18.2,
+    rttText: "18ms",
+    tone: "done",
+  });
+  expect(classifyTransportPath("direct_p2p_promoted", 12, 55, "lan_private").label).toBe("LAN Direct");
+  expect(classifyTransportPath("relay_wss_active", null, 42)).toEqual({
+    label: "Relay WSS",
+    rttMs: 42,
+    rttText: "42ms",
+    tone: "neutral",
+  });
+  expect(classifyTransportPath("relay_wss_active", null, 380)).toEqual({
+    label: "Relay WSS",
+    rttMs: 380,
+    rttText: "380ms",
+    tone: "blocked",
+  });
+  expect(classifyTransportPath("parallel_direct_probe", null, null)).toEqual({
+    label: "Relay WSS",
+    rttMs: null,
+    rttText: "-- ms",
+    tone: "working",
+  });
 });

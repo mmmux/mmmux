@@ -6199,6 +6199,43 @@ impl HostV2Runtime {
         }
     }
 
+    fn resolve_registry_kernel_id(
+        &self,
+        target: &str,
+    ) -> Option<mmmux_core::session_kernel::CanonicalSessionId> {
+        let cid = mmmux_core::session_kernel::CanonicalSessionId::parse(target).ok()?;
+        match cid.kernel() {
+            Some(
+                mmmux_core::session_kernel::KernelKind::Tmux
+                | mmmux_core::session_kernel::KernelKind::Rex,
+            ) => Some(cid),
+            _ => None,
+        }
+    }
+
+    fn run_kernel_future<F, T>(fut: F) -> Result<T, String>
+    where
+        F: std::future::Future<Output = Result<T, mmmux_core::session_kernel::KernelError>>
+            + Send
+            + 'static,
+        T: Send + 'static,
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| handle.block_on(fut)).map_err(|e| e.to_string())
+            }
+            _ => std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("kernel dispatch runtime init: {e}"))?;
+                rt.block_on(fut).map_err(|e| e.to_string())
+            })
+            .join()
+            .map_err(|_| "kernel dispatch thread panicked".to_owned())?,
+        }
+    }
+
     fn resolve_hc_adapter_opt(&self) -> Option<HcCliAdapter> {
         if let Ok(g) = self.hc_bin_override.read()
             && let Some(ref explicit) = *g
@@ -6463,6 +6500,12 @@ impl HostV2Runtime {
                         .send_text_sync(&cid, trimmed, true)
                         .map(|()| format!("steered {target}"))
                         .map_err(|e| e.to_string())
+                } else if let Some(cid) = self.resolve_registry_kernel_id(target) {
+                    dedupe_guard.mark_side_effect_started();
+                    let reg = Arc::clone(&self.kernel_registry);
+                    let body = trimmed.to_owned();
+                    Self::run_kernel_future(async move { reg.send_text(&cid, &body, true).await })
+                        .map(|()| format!("steered {target}"))
                 } else if let Some(hc) = self.resolve_hc_adapter_opt() {
                     let addr = strip_kernel_prefix(target);
                     dedupe_guard.mark_side_effect_started();
@@ -6517,6 +6560,12 @@ impl HostV2Runtime {
                         .send_text_sync(&cid, &payload, true)
                         .map(|()| format!("selected option {idx} on {target}"))
                         .map_err(|e| e.to_string())
+                } else if let Some(cid) = self.resolve_registry_kernel_id(target) {
+                    dedupe_guard.mark_side_effect_started();
+                    let reg = Arc::clone(&self.kernel_registry);
+                    let body = payload.clone();
+                    Self::run_kernel_future(async move { reg.send_text(&cid, &body, true).await })
+                        .map(|()| format!("selected option {idx} on {target}"))
                 } else if let Some(hc) = self.resolve_hc_adapter_opt() {
                     dedupe_guard.mark_side_effect_started();
                     hc.dispatch(strip_kernel_prefix(target), &payload)
@@ -6560,6 +6609,11 @@ impl HostV2Runtime {
                         .interrupt_sync(&cid)
                         .map(|()| format!("interrupted {target}"))
                         .map_err(|e| e.to_string())
+                } else if let Some(cid) = self.resolve_registry_kernel_id(target) {
+                    dedupe_guard.mark_side_effect_started();
+                    let reg = Arc::clone(&self.kernel_registry);
+                    Self::run_kernel_future(async move { reg.interrupt(&cid).await })
+                        .map(|()| format!("interrupted {target}"))
                 } else if let Some(hc) = self.resolve_hc_adapter_opt() {
                     dedupe_guard.mark_side_effect_started();
                     hc.interrupt(strip_kernel_prefix(target))
@@ -6641,6 +6695,25 @@ impl HostV2Runtime {
                             SupervisorActionOutcome::ExecutionFailed,
                             Some("stop_failed"),
                             Some(&err.to_string()),
+                            now_unix,
+                        ),
+                    }
+                } else if let Some(cid) = self.resolve_registry_kernel_id(target) {
+                    dedupe_guard.mark_side_effect_started();
+                    let reg = Arc::clone(&self.kernel_registry);
+                    match Self::run_kernel_future(async move { reg.kill(&cid, false).await }) {
+                        Ok(()) => self.build_supervisor_receipt(
+                            &dispatch,
+                            SupervisorActionOutcome::Executed,
+                            None,
+                            Some(&format!("stopped {target}")),
+                            now_unix,
+                        ),
+                        Err(err) => self.build_supervisor_receipt(
+                            &dispatch,
+                            SupervisorActionOutcome::ExecutionFailed,
+                            Some("stop_failed"),
+                            Some(&err),
                             now_unix,
                         ),
                     }
@@ -13769,18 +13842,31 @@ pub async fn execute_public_v2_cli_command(cmd: PublicV2Command) -> Result<Strin
                 .daemon_status()
                 .await
                 .map_err(|e| format!("daemon.status failed ({}): {}", e.code, e.message))?;
-            let rtt_str = val["relay_rtt_ms"]
-                .as_u64()
-                .map_or_else(|| "--".to_owned(), |ms| ms.to_string());
+            let p2p_state = val["active_p2p_state"].as_str().unwrap_or("?");
+            let p2p_rtt = val["p2p_rtt_ms"].as_f64();
+            let peer_class = val["p2p_peer_class"].as_str();
+            let path_label =
+                crate::cli_fallback::classify_transport_path(p2p_state, p2p_rtt, peer_class)
+                    .as_str();
+            let rtt_str = match path_label {
+                "LAN Direct" | "P2P UDP" => p2p_rtt
+                    .map(|ms| format!("{}", ms.round().max(0.0) as u64))
+                    .or_else(|| val["relay_rtt_ms"].as_u64().map(|ms| ms.to_string()))
+                    .unwrap_or_else(|| "--".to_owned()),
+                _ => val["relay_rtt_ms"]
+                    .as_u64()
+                    .map_or_else(|| "--".to_owned(), |ms| ms.to_string()),
+            };
             let ver = val["version"].as_str().unwrap_or("?");
             let date_suffix = mmmux_core::brand::parse_calver_date(ver)
                 .map_or_else(String::new, |(y, m, d)| format!(" ({y:04}-{m:02}-{d:02})"));
             let human = format!(
-                "{} v{}{} | p2p={} | rtt={}ms | full_access={} | kill_switch={} | region={} | pending={} | workspaces={}",
+                "{} v{}{} | path={} | p2p={} | rtt={}ms | full_access={} | kill_switch={} | region={} | pending={} | workspaces={}",
                 val["daemon_name"].as_str().unwrap_or(BRAND_DAEMON),
                 ver,
                 date_suffix,
-                val["active_p2p_state"].as_str().unwrap_or("?"),
+                path_label,
+                p2p_state,
                 rtt_str,
                 val["full_access_enabled"].as_bool().unwrap_or(false),
                 val["kill_switch_engaged"].as_bool().unwrap_or(false),
@@ -19563,6 +19649,184 @@ esac
         let clean = sanitize_supervisor_summary(&long_secret).unwrap();
         assert!(clean.len() <= MAX_SUPERVISOR_SUMMARY_BYTES);
         assert!(!clean.contains("supersecretvalue123456"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_action_dispatch_routes_all_four_kernels_steer_and_interrupt() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "mmmux_sup_4kernel_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let write_fake_bin = |name: &str, log_path: &std::path::Path| -> String {
+            let bin_path = root.join(name);
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+                log_path.display()
+            );
+            std::fs::write(&bin_path, script).unwrap();
+            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin_path.display().to_string()
+        };
+
+        let hc_log = root.join("hc.log");
+        let tmux_log = root.join("tmux.log");
+        let rex_log = root.join("rex.log");
+        let fake_hc = write_fake_bin("fake-hc", &hc_log);
+        let fake_tmux = write_fake_bin("fake-tmux", &tmux_log);
+        let fake_rex = write_fake_bin("fake-rex", &rex_log);
+
+        let rt = HostV2Runtime::new(Arc::new(RwLock::new(None)), Some("dev_sup_4k".to_owned()));
+        *rt.hc_bin_override.write().unwrap() = Some(fake_hc);
+        rt.kernel_registry.reconfigure_tmux(Some(fake_tmux), None);
+        rt.kernel_registry.reconfigure_rex(None, Some(fake_rex));
+        let pty = rt.pty_backend.register_session("pty_k4");
+
+        let now = unix_now();
+        let key = derive_supervisor_session_key(
+            "ten_sup",
+            "dev_sup_4k",
+            1,
+            &[0x44; 32],
+            "sig_4k",
+            "pk_4k",
+        );
+
+        let make_steer = |id: &str, target: &str, msg: &str| {
+            let mut d = SupervisorActionDispatchV2 {
+                protocol_version: PROTOCOL_VERSION_V2,
+                action_id: id.to_owned(),
+                idempotency_key: format!("idem_{id}"),
+                tenant_id: "ten_sup".to_owned(),
+                device_id: "dev_sup_4k".to_owned(),
+                target_session_id: target.to_owned(),
+                action_kind: SupervisorActionKind::Steer,
+                kill_switch_epoch_hint: 0,
+                option_index: None,
+                approval_id: None,
+                auto_continue: None,
+                encrypted_instruction_b64: None,
+                instruction_sha256: sha256_lower_hex(msg.as_bytes()),
+                expires_at_unix: now + 60,
+            };
+            d.encrypted_instruction_b64 = Some(
+                seal_supervisor_steer_instruction(
+                    &key,
+                    &d.action_id,
+                    &d.idempotency_key,
+                    &d.target_session_id,
+                    msg.as_bytes(),
+                )
+                .unwrap(),
+            );
+            d
+        };
+
+        let make_interrupt = |id: &str, target: &str| SupervisorActionDispatchV2 {
+            protocol_version: PROTOCOL_VERSION_V2,
+            action_id: id.to_owned(),
+            idempotency_key: format!("idem_{id}"),
+            tenant_id: "ten_sup".to_owned(),
+            device_id: "dev_sup_4k".to_owned(),
+            target_session_id: target.to_owned(),
+            action_kind: SupervisorActionKind::Interrupt,
+            kill_switch_epoch_hint: 0,
+            option_index: None,
+            approval_id: None,
+            auto_continue: None,
+            encrypted_instruction_b64: None,
+            instruction_sha256: sha256_lower_hex(b"interrupt"),
+            expires_at_unix: now + 60,
+        };
+
+        // 1. tmux:%0 -> TmuxControlKernel via kernel_registry
+        let r_tmux_steer = rt.handle_supervisor_action_dispatch(
+            make_steer("act_ts", "tmux:%0", "run tests"),
+            &key,
+            now,
+        );
+        assert_eq!(r_tmux_steer.outcome, SupervisorActionOutcome::Executed);
+        let r_tmux_int =
+            rt.handle_supervisor_action_dispatch(make_interrupt("act_ti", "tmux:%0"), &key, now);
+        assert_eq!(r_tmux_int.outcome, SupervisorActionOutcome::Executed);
+        let tmux_calls = std::fs::read_to_string(&tmux_log).unwrap();
+        assert!(
+            tmux_calls.contains("send-keys -t %0 -l -- run tests"),
+            "tmux calls: {tmux_calls}"
+        );
+        assert!(
+            tmux_calls.contains("send-keys -t %0 Enter"),
+            "tmux calls: {tmux_calls}"
+        );
+        assert!(
+            tmux_calls.contains("send-keys -t %0 C-c"),
+            "tmux calls: {tmux_calls}"
+        );
+
+        // 2. rex:r1 -> RexKernel via kernel_registry
+        let r_rex_steer = rt.handle_supervisor_action_dispatch(
+            make_steer("act_rs", "rex:r1", "check build"),
+            &key,
+            now,
+        );
+        assert_eq!(r_rex_steer.outcome, SupervisorActionOutcome::Executed);
+        let r_rex_int =
+            rt.handle_supervisor_action_dispatch(make_interrupt("act_ri", "rex:r1"), &key, now);
+        assert_eq!(r_rex_int.outcome, SupervisorActionOutcome::Executed);
+        let rex_calls = std::fs::read_to_string(&rex_log).unwrap();
+        assert!(
+            rex_calls.contains("send r1 check build"),
+            "rex calls: {rex_calls}"
+        );
+        assert!(rex_calls.contains("interrupt r1"), "rex calls: {rex_calls}");
+
+        // 3. hc:macmini/t143 -> HcCliAdapter (and NOT invoked for tmux/rex above)
+        assert!(
+            !hc_log.exists(),
+            "hc must not be invoked for tmux/rex sessions"
+        );
+        let r_hc_steer = rt.handle_supervisor_action_dispatch(
+            make_steer("act_hs", "hc:macmini/t143", "continue"),
+            &key,
+            now,
+        );
+        assert_eq!(r_hc_steer.outcome, SupervisorActionOutcome::Executed);
+        let r_hc_int = rt.handle_supervisor_action_dispatch(
+            make_interrupt("act_hi", "hc:macmini/t143"),
+            &key,
+            now,
+        );
+        assert_eq!(r_hc_int.outcome, SupervisorActionOutcome::Executed);
+        let hc_calls = std::fs::read_to_string(&hc_log).unwrap();
+        assert!(hc_calls.contains("macmini/t143"), "hc calls: {hc_calls}");
+        assert!(hc_calls.contains("continue"), "hc calls: {hc_calls}");
+        assert!(hc_calls.contains("interrupt"), "hc calls: {hc_calls}");
+
+        // 4. mm_native:pty_k4 -> PTY / MmNative
+        let r_mm_steer = rt.handle_supervisor_action_dispatch(
+            make_steer("act_ms", "mm_native:pty_k4", "echo ok"),
+            &key,
+            now,
+        );
+        assert_eq!(r_mm_steer.outcome, SupervisorActionOutcome::Executed);
+        assert_eq!(
+            String::from_utf8(pty.take_written_input()).unwrap(),
+            "echo ok\n"
+        );
+        let r_mm_int = rt.handle_supervisor_action_dispatch(
+            make_interrupt("act_mi", "mm_native:pty_k4"),
+            &key,
+            now,
+        );
+        assert_eq!(r_mm_int.outcome, SupervisorActionOutcome::Executed);
+        assert_eq!(pty.take_written_input(), b"\x03");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
