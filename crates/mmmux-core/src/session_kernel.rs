@@ -5,6 +5,9 @@
 use crate::channel_adapter::{HcCliAdapter, HcTerminalInfo, discover_hc_binary};
 use crate::event_ledger::{SessionNodeRecord, SqliteEventLedger, generate_uuid_v7};
 use crate::pty_attach_host::{PtyOpenSpec, PtyReadOutcome, PtyTerminalBackend, PtyTerminalHandle};
+use crate::screen_rules::{
+    QuiescenceTracker, ScreenEvaluationInput, ScreenRuleSet, evaluate_dual_track_status,
+};
 use crate::secret_redactor::{redact_and_truncate_summary, strip_ansi_sequences};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -2163,10 +2166,14 @@ impl SessionKernel for MmNativeKernel {
     }
 }
 
-/// Unified daemon registry owning the live `HerdrCoreKernel` and in-process `MmNativeKernel`.
+/// Unified daemon registry owning `HerdrCoreKernel`, `RexKernel`,
+/// `TmuxControlKernel`, and in-process `MmNativeKernel`.
 pub struct SessionKernelRegistry {
     device_id: String,
+    socket_path: PathBuf,
     herdr: std::sync::RwLock<Arc<HerdrCoreKernel>>,
+    rex: std::sync::RwLock<Arc<RexKernel>>,
+    tmux: std::sync::RwLock<Arc<TmuxControlKernel>>,
     mm_native: Arc<MmNativeKernel>,
     ledger: std::sync::RwLock<Option<Arc<Mutex<SqliteEventLedger>>>>,
 }
@@ -2187,15 +2194,31 @@ impl SessionKernelRegistry {
             hc_bin,
             ledger.clone(),
         ));
+        let rex = Arc::new(RexKernel::new(
+            dev.clone(),
+            discover_rex_socket(),
+            discover_rex_binary(),
+            socket_path.clone(),
+            ledger.clone(),
+        ));
+        let tmux = Arc::new(TmuxControlKernel::new(
+            dev.clone(),
+            discover_tmux_binary(),
+            socket_path.clone(),
+            ledger.clone(),
+        ));
         let mm_native = Arc::new(MmNativeKernel::new(
             dev.clone(),
-            socket_path,
+            socket_path.clone(),
             tmp_root,
             ledger.clone(),
         ));
         Self {
             device_id: dev,
+            socket_path,
             herdr: std::sync::RwLock::new(herdr),
+            rex: std::sync::RwLock::new(rex),
+            tmux: std::sync::RwLock::new(tmux),
             mm_native,
             ledger: std::sync::RwLock::new(ledger),
         }
@@ -2207,6 +2230,14 @@ impl SessionKernelRegistry {
 
     pub fn herdr(&self) -> Arc<HerdrCoreKernel> {
         self.herdr.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn rex(&self) -> Arc<RexKernel> {
+        self.rex.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn tmux(&self) -> Arc<TmuxControlKernel> {
+        self.tmux.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn mm_native(&self) -> Arc<MmNativeKernel> {
@@ -2230,20 +2261,103 @@ impl SessionKernelRegistry {
         }
     }
 
+    pub fn reconfigure_rex(&self, rex_socket: Option<PathBuf>, rex_bin: Option<String>) {
+        let ledger = self
+            .ledger
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let next = Arc::new(RexKernel::new(
+            self.device_id.clone(),
+            rex_socket,
+            rex_bin,
+            self.socket_path.clone(),
+            ledger,
+        ));
+        if let Ok(mut g) = self.rex.write() {
+            *g = next;
+        }
+    }
+
+    pub fn reconfigure_tmux(&self, tmux_bin: Option<String>, server_name: Option<String>) {
+        let ledger = self
+            .ledger
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let rules = self.tmux().screen_rules();
+        let next = Arc::new(TmuxControlKernel::with_server_and_rules(
+            self.device_id.clone(),
+            tmux_bin,
+            server_name,
+            self.socket_path.clone(),
+            rules,
+            ledger,
+        ));
+        if let Ok(mut g) = self.tmux.write() {
+            *g = next;
+        }
+    }
+
     pub fn set_ledger(&self, ledger: Option<Arc<Mutex<SqliteEventLedger>>>) {
         self.mm_native.set_ledger(ledger.clone());
         if let Ok(mut g) = self.ledger.write() {
-            *g = ledger;
+            *g = ledger.clone();
         }
         let h = self.herdr();
         self.reconfigure_herdr(h.socket_path().map(Path::to_path_buf), h.cli_binary.clone());
+        self.rex().set_ledger(ledger.clone());
+        self.tmux().set_ledger(ledger);
+    }
+
+    pub async fn kernel_health_matrix(&self) -> Vec<KernelHealth> {
+        let herdr = self.herdr();
+        let rex = self.rex();
+        let tmux = self.tmux();
+        let (h_res, r_res, t_res, m_res) = tokio::join!(
+            herdr.health_check(),
+            rex.health_check(),
+            tmux.health_check(),
+            self.mm_native.health_check(),
+        );
+        [
+            (KernelKind::HerdrCore, h_res),
+            (KernelKind::Rex, r_res),
+            (KernelKind::Tmux, t_res),
+            (KernelKind::MmNative, m_res),
+        ]
+        .into_iter()
+        .map(|(kernel, res)| {
+            res.unwrap_or_else(|e| KernelHealth {
+                kernel,
+                available: false,
+                transport: "none".to_owned(),
+                version: None,
+                detail: Some(e.to_string()),
+            })
+        })
+        .collect()
     }
 
     pub async fn list_all_sessions(&self) -> Vec<KernelSessionSnapshot> {
-        let mut all = self.mm_native.list_sessions().await.unwrap_or_default();
         let herdr = self.herdr();
-        if let Ok(mut hc_list) = herdr.list_sessions().await {
-            all.append(&mut hc_list);
+        let rex = self.rex();
+        let tmux = self.tmux();
+        let (mm_res, hc_res, rex_res, tmux_res) = tokio::join!(
+            self.mm_native.list_sessions(),
+            herdr.list_sessions(),
+            rex.list_sessions(),
+            tmux.list_sessions(),
+        );
+        let mut all = mm_res.unwrap_or_default();
+        if let Ok(mut list) = hc_res {
+            all.append(&mut list);
+        }
+        if let Ok(mut list) = rex_res {
+            all.append(&mut list);
+        }
+        if let Ok(mut list) = tmux_res {
+            all.append(&mut list);
         }
         all.sort_by(|a, b| a.session_id.as_str().cmp(b.session_id.as_str()));
         all
@@ -2257,9 +2371,13 @@ impl SessionKernelRegistry {
         let selected = match kernel {
             Some(k) => k,
             None => {
-                let herdr = self.herdr();
-                if herdr.health_check().await.is_ok_and(|h| h.available) {
+                // Default 4-tier priority: hc -> rex -> tmux -> mm_native.
+                if self.herdr().health_check().await.is_ok_and(|h| h.available) {
                     KernelKind::HerdrCore
+                } else if self.rex().health_check().await.is_ok_and(|h| h.available) {
+                    KernelKind::Rex
+                } else if self.tmux().health_check().await.is_ok_and(|h| h.available) {
+                    KernelKind::Tmux
                 } else {
                     KernelKind::MmNative
                 }
@@ -2267,10 +2385,9 @@ impl SessionKernelRegistry {
         };
         match selected {
             KernelKind::HerdrCore => self.herdr().spawn(req).await,
+            KernelKind::Rex => self.rex().spawn(req).await,
+            KernelKind::Tmux => self.tmux().spawn(req).await,
             KernelKind::MmNative => self.mm_native.spawn(req).await,
-            other => Err(KernelError::Unsupported(format!(
-                "kernel '{other}' is not enabled in M1d registry"
-            ))),
         }
     }
 
@@ -2283,7 +2400,19 @@ impl SessionKernelRegistry {
                 .await
                 .ok()
                 .and_then(|list| list.into_iter().find(|s| &s.session_id == id)),
-            _ => None,
+            Some(KernelKind::Rex) => self
+                .rex()
+                .list_sessions()
+                .await
+                .ok()
+                .and_then(|list| list.into_iter().find(|s| &s.session_id == id)),
+            Some(KernelKind::Tmux) => self
+                .tmux()
+                .list_sessions()
+                .await
+                .ok()
+                .and_then(|list| list.into_iter().find(|s| &s.session_id == id)),
+            None => None,
         }
     }
 
@@ -2296,7 +2425,9 @@ impl SessionKernelRegistry {
         match id.kernel() {
             Some(KernelKind::MmNative) => self.mm_native.send_text(id, text, submit).await,
             Some(KernelKind::HerdrCore) => self.herdr().send_text(id, text, submit).await,
-            _ => Err(KernelError::Unsupported(format!(
+            Some(KernelKind::Rex) => self.rex().send_text(id, text, submit).await,
+            Some(KernelKind::Tmux) => self.tmux().send_text(id, text, submit).await,
+            None => Err(KernelError::Unsupported(format!(
                 "unsupported session kernel for '{id}'"
             ))),
         }
@@ -2306,7 +2437,9 @@ impl SessionKernelRegistry {
         match id.kernel() {
             Some(KernelKind::MmNative) => self.mm_native.interrupt(id).await,
             Some(KernelKind::HerdrCore) => self.herdr().interrupt(id).await,
-            _ => Err(KernelError::Unsupported(format!(
+            Some(KernelKind::Rex) => self.rex().interrupt(id).await,
+            Some(KernelKind::Tmux) => self.tmux().interrupt(id).await,
+            None => Err(KernelError::Unsupported(format!(
                 "unsupported session kernel for '{id}'"
             ))),
         }
@@ -2316,7 +2449,9 @@ impl SessionKernelRegistry {
         match id.kernel() {
             Some(KernelKind::MmNative) => self.mm_native.kill(id, force).await,
             Some(KernelKind::HerdrCore) => self.herdr().kill(id, force).await,
-            _ => Err(KernelError::Unsupported(format!(
+            Some(KernelKind::Rex) => self.rex().kill(id, force).await,
+            Some(KernelKind::Tmux) => self.tmux().kill(id, force).await,
+            None => Err(KernelError::Unsupported(format!(
                 "unsupported session kernel for '{id}'"
             ))),
         }
@@ -2330,9 +2465,2283 @@ impl SessionKernelRegistry {
         match id.kernel() {
             Some(KernelKind::MmNative) => self.mm_native.read_tail(id, lines).await,
             Some(KernelKind::HerdrCore) => self.herdr().read_tail(id, lines).await,
-            _ => Err(KernelError::Unsupported(format!(
+            Some(KernelKind::Rex) => self.rex().read_tail(id, lines).await,
+            Some(KernelKind::Tmux) => self.tmux().read_tail(id, lines).await,
+            None => Err(KernelError::Unsupported(format!(
                 "unsupported session kernel for '{id}'"
             ))),
         }
+    }
+}
+
+// ============================================================================
+// Discovery & Sanitized CLI Helpers for Rex / Tmux
+// ============================================================================
+
+#[cfg(not(test))]
+fn executable_exists(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(not(test))]
+fn find_binary_in_path_and_dirs(name: &str, extra_dirs: &[PathBuf]) -> Option<String> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if executable_exists(&candidate) {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for dir in extra_dirs {
+        let candidate = dir.join(name);
+        if executable_exists(&candidate) {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Auto-discover `rex` CLI binary (`REX_BIN`, `$PATH`, or standard install dirs).
+pub fn discover_rex_binary() -> Option<String> {
+    if let Some(explicit) = std::env::var_os("REX_BIN").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(explicit).to_string_lossy().into_owned());
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+        ];
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            dirs.push(Path::new(&home).join(".local").join("bin"));
+        }
+        find_binary_in_path_and_dirs("rex", &dirs)
+    }
+}
+
+/// Resolve the default `rex` server API Unix socket path inside `home`.
+pub fn discover_rex_socket_from_home(home: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![
+        home.join(".local")
+            .join("state")
+            .join("rex")
+            .join("default.sock"),
+        home.join(".local")
+            .join("state")
+            .join("rex")
+            .join("server.sock"),
+        home.join(".rex").join("server.sock"),
+    ];
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(xdg).join("rex.sock"));
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Auto-discover `rex` server API socket from `REX_SOCKET` or standard locations.
+pub fn discover_rex_socket() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("REX_SOCKET").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        discover_rex_socket_from_home(Path::new(&home))
+    }
+}
+
+/// Auto-discover `tmux` CLI binary (`TMUX_BIN`, `$PATH`, or standard install dirs).
+pub fn discover_tmux_binary() -> Option<String> {
+    if let Some(explicit) = std::env::var_os("TMUX_BIN").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(explicit).to_string_lossy().into_owned());
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let dirs = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+        ];
+        find_binary_in_path_and_dirs("tmux", &dirs)
+    }
+}
+
+fn build_sanitized_tool_command(bin: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "TMPDIR",
+        "XDG_RUNTIME_DIR",
+        "TMUX",
+        "TMUX_TMPDIR",
+        "REX_SOCKET",
+    ] {
+        if let Ok(val) = std::env::var(key)
+            && !val.is_empty()
+        {
+            cmd.env(key, val);
+        }
+    }
+    if std::env::var_os("PATH").is_none_or(|v| v.is_empty()) {
+        cmd.env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+    }
+    cmd
+}
+
+fn ensure_kernel_id(id: &CanonicalSessionId, expected: KernelKind) -> Result<(), KernelError> {
+    if id.kernel() != Some(expected) {
+        return Err(KernelError::InvalidId(format!(
+            "expected '{}' session id, got '{id}'",
+            expected.as_str()
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_exec_status(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("working") | Some("running") | Some("active") => "working",
+        Some("blocked") | Some("needs_input") | Some("waiting_approval") => "blocked",
+        Some("done") | Some("completed") | Some("settled") => "done",
+        Some("failed") | Some("error") => "failed",
+        _ => "idle",
+    }
+    .to_owned()
+}
+
+fn infer_agent_kind(command: Option<&str>, title: Option<&str>) -> Option<String> {
+    let hay = format!(
+        "{} {}",
+        command.unwrap_or_default().to_ascii_lowercase(),
+        title.unwrap_or_default().to_ascii_lowercase()
+    );
+    for agent in ["codex", "agy", "claude", "opencode", "pi"] {
+        if hay.contains(agent) {
+            return Some(agent.to_owned());
+        }
+    }
+    let cmd_lc = command.unwrap_or_default().to_ascii_lowercase();
+    if ["zsh", "bash", "sh", "fish", "dash", "nu", "pwsh"]
+        .iter()
+        .any(|s| cmd_lc == *s || cmd_lc.ends_with(&format!("/{s}")))
+    {
+        return Some("shell".to_owned());
+    }
+    None
+}
+
+fn sanitize_tmux_session_name(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "mm".to_owned()
+    } else {
+        out.chars().take(48).collect()
+    }
+}
+
+fn record_status_change_in_ledger(
+    ledger: &Mutex<Option<Arc<Mutex<SqliteEventLedger>>>>,
+    device_id: &str,
+    snap: &KernelSessionSnapshot,
+) {
+    if let Ok(guard) = ledger.lock()
+        && let Some(ref arc) = *guard
+        && let Ok(mut g) = arc.lock()
+    {
+        let node = snapshot_to_node_record(device_id, snap);
+        let parent = snap
+            .parent_session_id
+            .as_ref()
+            .map(CanonicalSessionId::as_str);
+        let _ = g.record_spawned_session(&node, parent, snap.updated_at_ms);
+    }
+}
+
+// ============================================================================
+// RexKernel (Server API Unix Socket + Events Stream + CLI Fallback)
+// ============================================================================
+
+/// Rex kernel adapter: prefers the local Server API Unix socket RPC and
+/// `events.subscribe` stream with OSC 7501 parsing, falling back smoothly to
+/// the `rex` CLI when the socket is unreachable.
+pub struct RexKernel {
+    device_id: String,
+    socket_path: Option<PathBuf>,
+    cli_binary: Option<String>,
+    mmmux_socket_path: PathBuf,
+    ledger: Mutex<Option<Arc<Mutex<SqliteEventLedger>>>>,
+    events_tx: broadcast::Sender<KernelEvent>,
+    screen_rules: Arc<ScreenRuleSet>,
+    quiescence: Mutex<QuiescenceTracker>,
+}
+
+impl RexKernel {
+    pub fn new(
+        device_id: impl Into<String>,
+        socket_path: Option<PathBuf>,
+        cli_binary: Option<String>,
+        mmmux_socket_path: PathBuf,
+        ledger: Option<Arc<Mutex<SqliteEventLedger>>>,
+    ) -> Self {
+        let (events_tx, _) = broadcast::channel(256);
+        Self {
+            device_id: device_id.into(),
+            socket_path,
+            cli_binary,
+            mmmux_socket_path,
+            ledger: Mutex::new(ledger),
+            events_tx,
+            screen_rules: Arc::new(ScreenRuleSet::load_default()),
+            quiescence: Mutex::new(QuiescenceTracker::new()),
+        }
+    }
+
+    pub fn with_screen_rules(mut self, screen_rules: Arc<ScreenRuleSet>) -> Self {
+        self.screen_rules = screen_rules;
+        self
+    }
+
+    pub fn socket_path(&self) -> Option<&Path> {
+        self.socket_path.as_deref()
+    }
+
+    pub fn cli_binary(&self) -> Option<&str> {
+        self.cli_binary.as_deref()
+    }
+
+    pub fn set_ledger(&self, ledger: Option<Arc<Mutex<SqliteEventLedger>>>) {
+        if let Ok(mut g) = self.ledger.lock() {
+            *g = ledger;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn socket_rpc(&self, method: &str, params: Value) -> Result<Value, KernelError> {
+        let sock = self
+            .socket_path
+            .as_ref()
+            .ok_or_else(|| KernelError::Unavailable("no rex socket configured".to_owned()))?;
+        if !sock.exists() {
+            return Err(KernelError::Unavailable(format!(
+                "rex socket not found: {}",
+                sock.display()
+            )));
+        }
+        let call = tokio::time::timeout(Duration::from_secs(2), async {
+            let stream = tokio::net::UnixStream::connect(sock)
+                .await
+                .map_err(|e| KernelError::Unavailable(format!("connect rex socket: {e}")))?;
+            let (read_half, mut write_half) = tokio::io::split(stream);
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            });
+            let mut line = serde_json::to_vec(&req)
+                .map_err(|e| KernelError::Internal(format!("encode rex rpc: {e}")))?;
+            line.push(b'\n');
+            write_half
+                .write_all(&line)
+                .await
+                .map_err(|e| KernelError::Io(format!("write rex socket: {e}")))?;
+            write_half
+                .flush()
+                .await
+                .map_err(|e| KernelError::Io(format!("flush rex socket: {e}")))?;
+
+            let mut reader = BufReader::new(read_half);
+            let mut resp_line = String::new();
+            let n = reader
+                .read_line(&mut resp_line)
+                .await
+                .map_err(|e| KernelError::Io(format!("read rex socket: {e}")))?;
+            if n == 0 {
+                return Err(KernelError::Unavailable("rex socket closed".to_owned()));
+            }
+            let val: Value = serde_json::from_str(resp_line.trim())
+                .map_err(|e| KernelError::Internal(format!("parse rex response: {e}")))?;
+            if let Some(err) = val.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rex socket error");
+                return Err(KernelError::Internal(msg.to_owned()));
+            }
+            Ok(val.get("result").cloned().unwrap_or(Value::Null))
+        })
+        .await;
+        match call {
+            Ok(res) => res,
+            Err(_) => Err(KernelError::Unavailable(
+                "rex socket RPC timed out".to_owned(),
+            )),
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn socket_rpc(&self, _method: &str, _params: Value) -> Result<Value, KernelError> {
+        Err(KernelError::Unavailable(
+            "rex unix socket unsupported on this platform".to_owned(),
+        ))
+    }
+
+    /// Connect to `events.subscribe` on the local `rex` Unix socket and forward
+    /// parsed status/lifecycle events into `events_tx`.
+    #[cfg(unix)]
+    pub fn start_socket_event_stream(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let sock = self.socket_path.clone()?;
+        if !sock.exists() {
+            return None;
+        }
+        let tx = self.events_tx.clone();
+        Some(tokio::spawn(async move {
+            let Ok(stream) = tokio::net::UnixStream::connect(&sock).await else {
+                return;
+            };
+            let (read_half, mut write_half) = tokio::io::split(stream);
+            let sub = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "events.subscribe",
+                "params": {},
+            });
+            let Ok(mut line) = serde_json::to_vec(&sub) else {
+                return;
+            };
+            line.push(b'\n');
+            if write_half.write_all(&line).await.is_err() {
+                return;
+            }
+            let _ = write_half.flush().await;
+            let mut reader = BufReader::new(read_half);
+            let mut buf = String::new();
+            while let Ok(n) = reader.read_line(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(buf.trim()) {
+                    let params = val.get("params").unwrap_or(&val);
+                    let raw_id = params
+                        .get("session_id")
+                        .or_else(|| params.get("id"))
+                        .and_then(Value::as_str);
+                    if let Some(id_str) = raw_id
+                        && let Ok(sid) = CanonicalSessionId::new(KernelKind::Rex, id_str)
+                    {
+                        let event_kind = params
+                            .get("event")
+                            .or_else(|| val.get("method"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("status");
+                        if event_kind.contains("ended") || event_kind.contains("closed") {
+                            let _ = tx.send(KernelEvent::SessionEnded {
+                                session_id: sid,
+                                at_ms: now_ms(),
+                            });
+                        } else if let Some(output) = params.get("output").and_then(Value::as_str)
+                            && let Some(osc) = parse_osc7501_events(output).into_iter().last()
+                        {
+                            let _ = tx.send(KernelEvent::SessionStatusChanged {
+                                session_id: sid,
+                                prev_status: "unknown".to_owned(),
+                                status: osc.status,
+                                status_confidence: KernelStatusConfidence::Native,
+                                compact_summary: osc.summary,
+                                at_ms: now_ms(),
+                            });
+                        } else if let Some(status_raw) =
+                            params.get("status").and_then(Value::as_str)
+                        {
+                            let summary = params
+                                .get("summary")
+                                .or_else(|| params.get("status_msg"))
+                                .and_then(Value::as_str)
+                                .map(|s| redact_and_truncate_summary(s).0)
+                                .filter(|s| !s.is_empty());
+                            let _ = tx.send(KernelEvent::SessionStatusChanged {
+                                session_id: sid,
+                                prev_status: "unknown".to_owned(),
+                                status: normalize_exec_status(Some(status_raw)),
+                                status_confidence: KernelStatusConfidence::Native,
+                                compact_summary: summary,
+                                at_ms: now_ms(),
+                            });
+                        }
+                    }
+                }
+                buf.clear();
+            }
+        }))
+    }
+
+    #[cfg(not(unix))]
+    pub fn start_socket_event_stream(&self) -> Option<tokio::task::JoinHandle<()>> {
+        None
+    }
+
+    fn require_cli(&self) -> Result<String, KernelError> {
+        self.cli_binary
+            .clone()
+            .ok_or_else(|| KernelError::Unavailable("rex CLI binary not found".to_owned()))
+    }
+
+    fn run_rex_cli(
+        &self,
+        args: &[String],
+        extra_env: &[(String, String)],
+    ) -> Result<String, KernelError> {
+        let bin = self.require_cli()?;
+        let mut cmd = build_sanitized_tool_command(&bin);
+        if let Some(ref sock) = self.socket_path {
+            cmd.env("REX_SOCKET", sock);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd
+            .args(args)
+            .output()
+            .map_err(|e| KernelError::Unavailable(format!("spawn rex CLI '{bin}': {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(KernelError::Io(format!(
+                "rex {:?} failed ({}): {}",
+                args,
+                out.status,
+                stderr.trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn parse_rex_session_value(&self, val: &Value, ts: u64) -> Option<KernelSessionSnapshot> {
+        let native_id = val
+            .get("id")
+            .or_else(|| val.get("session_id"))
+            .or_else(|| val.get("native_id"))
+            .or_else(|| val.get("block_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let session_id = CanonicalSessionId::new(KernelKind::Rex, &native_id).ok()?;
+        let parent_session_id = val
+            .get("parent_session_id")
+            .or_else(|| val.get("parent"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|p| {
+                if p.contains(':') {
+                    CanonicalSessionId::parse(p).ok()
+                } else {
+                    CanonicalSessionId::new(KernelKind::Rex, p).ok()
+                }
+            });
+        let title = val
+            .get("title")
+            .or_else(|| val.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let cwd = val.get("cwd").and_then(Value::as_str).map(str::to_owned);
+        let agent_kind = val
+            .get("agent")
+            .or_else(|| val.get("agent_kind"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                infer_agent_kind(val.get("command").and_then(Value::as_str), title.as_deref())
+            });
+
+        let status_field = val.get("status").and_then(Value::as_str);
+        let output_field = val
+            .get("output")
+            .or_else(|| val.get("tail"))
+            .and_then(Value::as_str);
+        let raw_summary = val
+            .get("status_msg")
+            .or_else(|| val.get("summary"))
+            .and_then(Value::as_str);
+
+        let (exec_status, status_confidence, compact_summary) = if let Some(osc) = output_field
+            .into_iter()
+            .chain(raw_summary)
+            .flat_map(parse_osc7501_events)
+            .last()
+        {
+            (
+                osc.status,
+                KernelStatusConfidence::Native,
+                osc.summary.or_else(|| {
+                    raw_summary
+                        .map(|s| redact_and_truncate_summary(s).0)
+                        .filter(|s| !s.is_empty())
+                }),
+            )
+        } else if status_field.is_some() {
+            (
+                normalize_exec_status(status_field),
+                KernelStatusConfidence::Native,
+                raw_summary
+                    .map(|s| redact_and_truncate_summary(s).0)
+                    .filter(|s| !s.is_empty()),
+            )
+        } else if let Some(out) = output_field {
+            let mut tracker = self.quiescence.lock().unwrap_or_else(|e| e.into_inner());
+            let eval = evaluate_dual_track_status(
+                &self.screen_rules,
+                &mut tracker,
+                ScreenEvaluationInput {
+                    pane_key: session_id.as_str(),
+                    agent_kind: agent_kind.as_deref(),
+                    raw_screen: out,
+                    now_ms: ts,
+                    fallback_status: "idle",
+                },
+            );
+            (eval.status, eval.confidence, eval.compact_summary)
+        } else {
+            (
+                "idle".to_owned(),
+                KernelStatusConfidence::Heuristic,
+                raw_summary
+                    .map(|s| redact_and_truncate_summary(s).0)
+                    .filter(|s| !s.is_empty()),
+            )
+        };
+
+        let lifecycle_state = match exec_status.as_str() {
+            "blocked" => "blocked",
+            "failed" => "ended",
+            _ => "active",
+        }
+        .to_owned();
+
+        Some(KernelSessionSnapshot {
+            session_id,
+            kernel: KernelKind::Rex,
+            native_id,
+            enrollment_mode: EnrollmentMode::DirectEnrolled,
+            remote_machine: None,
+            parent_session_id,
+            agent_kind,
+            title,
+            cwd,
+            lifecycle_state,
+            exec_status,
+            status_confidence,
+            compact_summary,
+            updated_at_ms: ts,
+        })
+    }
+
+    fn parse_rex_list_value(&self, val: &Value) -> Vec<KernelSessionSnapshot> {
+        let ts = now_ms();
+        let arr = val
+            .get("sessions")
+            .or_else(|| val.get("panes"))
+            .or_else(|| val.get("blocks"))
+            .and_then(Value::as_array)
+            .or_else(|| val.as_array());
+        let Some(items) = arr else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| self.parse_rex_session_value(item, ts))
+            .collect()
+    }
+}
+
+impl SessionKernel for RexKernel {
+    fn kind(&self) -> KernelKind {
+        KernelKind::Rex
+    }
+
+    fn capabilities(&self) -> KernelCapabilities {
+        KernelCapabilities::NATIVE_SOCKET_API
+            | KernelCapabilities::NATIVE_EVENT_STREAM
+            | KernelCapabilities::NATIVE_OSC7501
+            | KernelCapabilities::NATIVE_LAYOUT_TREE
+            | KernelCapabilities::NATIVE_PTY_STREAM
+            | KernelCapabilities::PERSIST_ACROSS_EXIT
+    }
+
+    fn health_check(&self) -> KernelFuture<'_, Result<KernelHealth, KernelError>> {
+        Box::pin(async move {
+            if let Ok(val) = self.socket_rpc("health", json!({})).await {
+                return Ok(KernelHealth {
+                    kernel: KernelKind::Rex,
+                    available: true,
+                    transport: "socket".to_owned(),
+                    version: val
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    detail: None,
+                });
+            }
+            if let Some(bin) = self.cli_binary.clone()
+                && let Ok(Ok(out)) = tokio::task::spawn_blocking(move || {
+                    build_sanitized_tool_command(&bin).arg("--version").output()
+                })
+                .await
+                && out.status.success()
+            {
+                let ver = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                return Ok(KernelHealth {
+                    kernel: KernelKind::Rex,
+                    available: true,
+                    transport: "cli".to_owned(),
+                    version: (!ver.is_empty()).then_some(ver),
+                    detail: Some("rex socket unavailable; using CLI fallback".to_owned()),
+                });
+            }
+            Ok(KernelHealth {
+                kernel: KernelKind::Rex,
+                available: false,
+                transport: "none".to_owned(),
+                version: None,
+                detail: Some("neither rex socket nor rex CLI reachable".to_owned()),
+            })
+        })
+    }
+
+    fn list_sessions(&self) -> KernelFuture<'_, Result<Vec<KernelSessionSnapshot>, KernelError>> {
+        Box::pin(async move {
+            let list = match self.socket_rpc("sessions.list", json!({})).await {
+                Ok(val) => self.parse_rex_list_value(&val),
+                Err(_) => {
+                    let bin = self.require_cli()?;
+                    let sock = self.socket_path.clone();
+                    let raw = tokio::task::spawn_blocking(move || {
+                        let mut cmd = build_sanitized_tool_command(&bin);
+                        if let Some(s) = sock {
+                            cmd.env("REX_SOCKET", s);
+                        }
+                        cmd.args(["ls", "--json"]).output()
+                    })
+                    .await
+                    .map_err(|e| KernelError::Internal(e.to_string()))?
+                    .map_err(|e| KernelError::Unavailable(format!("spawn rex ls: {e}")))?;
+                    if !raw.status.success() {
+                        let stderr = String::from_utf8_lossy(&raw.stderr);
+                        return Err(KernelError::Unavailable(format!(
+                            "rex ls --json failed: {}",
+                            stderr.trim()
+                        )));
+                    }
+                    let val: Value = serde_json::from_slice(&raw.stdout)
+                        .map_err(|e| KernelError::Internal(format!("parse rex ls --json: {e}")))?;
+                    self.parse_rex_list_value(&val)
+                }
+            };
+            for snap in &list {
+                record_status_change_in_ledger(&self.ledger, &self.device_id, snap);
+                let _ = self.events_tx.send(KernelEvent::SessionUpserted {
+                    session: snap.clone(),
+                });
+            }
+            Ok(list)
+        })
+    }
+
+    fn spawn(
+        &self,
+        req: SpawnSessionRequest,
+    ) -> KernelFuture<'_, Result<KernelSessionSnapshot, KernelError>> {
+        Box::pin(async move {
+            let placeholder_id =
+                CanonicalSessionId::new(KernelKind::Rex, &generate_uuid_v7(now_ms()))?;
+            let mut env_map = req.extra_env.clone();
+            env_map.insert(ENV_SESSION_ID.to_owned(), placeholder_id.to_string());
+            env_map.insert(
+                ENV_SOCKET.to_owned(),
+                self.mmmux_socket_path.to_string_lossy().into_owned(),
+            );
+            if let Some(ref parent) = req.parent_session_id {
+                env_map.insert(ENV_PARENT_SESSION_ID.to_owned(), parent.to_string());
+            }
+            let cwd_str = req.cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let params = json!({
+                "command": req.command,
+                "cwd": cwd_str,
+                "title": req.title,
+                "agent": req.agent_kind,
+                "parent_session_id": req.parent_session_id.as_ref().map(CanonicalSessionId::as_str),
+                "cols": req.cols,
+                "rows": req.rows,
+                "env": env_map,
+            });
+            let ts = now_ms();
+            let mut snap = match self.socket_rpc("sessions.spawn", params).await {
+                Ok(val) => {
+                    let node_val = val.get("session").unwrap_or(&val);
+                    self.parse_rex_session_value(node_val, ts).ok_or_else(|| {
+                        KernelError::Internal(
+                            "rex sessions.spawn returned invalid session".to_owned(),
+                        )
+                    })?
+                }
+                Err(_) => {
+                    let mut args = vec!["spawn".to_owned(), "--json".to_owned()];
+                    if let Some(ref cwd) = cwd_str {
+                        args.push("--cwd".to_owned());
+                        args.push(cwd.clone());
+                    }
+                    if let Some(ref title) = req.title {
+                        args.push("--name".to_owned());
+                        args.push(title.clone());
+                    }
+                    args.push("--".to_owned());
+                    args.extend(req.command.clone());
+                    let extra_env: Vec<(String, String)> = env_map.into_iter().collect();
+                    let bin = self.require_cli()?;
+                    let sock = self.socket_path.clone();
+                    let stdout = tokio::task::spawn_blocking(move || {
+                        let mut cmd = build_sanitized_tool_command(&bin);
+                        if let Some(s) = sock {
+                            cmd.env("REX_SOCKET", s);
+                        }
+                        for (k, v) in extra_env {
+                            cmd.env(k, v);
+                        }
+                        cmd.args(&args).output()
+                    })
+                    .await
+                    .map_err(|e| KernelError::Internal(e.to_string()))?
+                    .map_err(|e| KernelError::Unavailable(format!("spawn rex CLI: {e}")))?;
+                    if !stdout.status.success() {
+                        let stderr = String::from_utf8_lossy(&stdout.stderr);
+                        return Err(KernelError::Io(format!(
+                            "rex spawn failed: {}",
+                            stderr.trim()
+                        )));
+                    }
+                    let val: Value = serde_json::from_slice(&stdout.stdout)
+                        .map_err(|e| KernelError::Internal(format!("parse rex spawn: {e}")))?;
+                    let node_val = val.get("session").unwrap_or(&val);
+                    self.parse_rex_session_value(node_val, ts).ok_or_else(|| {
+                        KernelError::Internal("rex spawn CLI returned invalid session".to_owned())
+                    })?
+                }
+            };
+            if snap.parent_session_id.is_none() {
+                snap.parent_session_id = req.parent_session_id.clone();
+            }
+            if snap.agent_kind.is_none() {
+                snap.agent_kind = req.agent_kind.clone();
+            }
+            if snap.title.is_none() {
+                snap.title = req.title.clone();
+            }
+            record_status_change_in_ledger(&self.ledger, &self.device_id, &snap);
+            if let Some(ref parent) = snap.parent_session_id {
+                let _ = self.events_tx.send(KernelEvent::EdgeUpserted {
+                    from_node_id: parent.to_string(),
+                    to_node_id: snap.session_id.to_string(),
+                    edge_kind: "spawned_by".to_owned(),
+                    at_ms: snap.updated_at_ms,
+                });
+            }
+            let _ = self.events_tx.send(KernelEvent::SessionUpserted {
+                session: snap.clone(),
+            });
+            Ok(snap)
+        })
+    }
+
+    fn split(
+        &self,
+        parent: &CanonicalSessionId,
+        req: SplitSessionRequest,
+    ) -> KernelFuture<'_, Result<KernelSessionSnapshot, KernelError>> {
+        let parent_clone = parent.clone();
+        Box::pin(async move {
+            ensure_kernel_id(&parent_clone, KernelKind::Rex)?;
+            let cwd_str = req.cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let dir_str = match req.direction {
+                SplitDirection::Horizontal => "horizontal",
+                SplitDirection::Vertical => "vertical",
+            };
+            let params = json!({
+                "parent": parent_clone.native_id(),
+                "direction": dir_str,
+                "command": req.command,
+                "cwd": cwd_str,
+                "title": req.title,
+                "agent": req.agent_kind,
+                "cols": req.cols,
+                "rows": req.rows,
+                "env": {
+                    ENV_PARENT_SESSION_ID: parent_clone.to_string(),
+                    ENV_SOCKET: self.mmmux_socket_path.to_string_lossy().into_owned(),
+                },
+            });
+            let ts = now_ms();
+            let mut snap = match self.socket_rpc("sessions.split", params).await {
+                Ok(val) => {
+                    let node_val = val.get("session").unwrap_or(&val);
+                    self.parse_rex_session_value(node_val, ts).ok_or_else(|| {
+                        KernelError::Internal(
+                            "rex sessions.split returned invalid session".to_owned(),
+                        )
+                    })?
+                }
+                Err(_) => {
+                    let mut args = vec![
+                        "split".to_owned(),
+                        parent_clone.native_id().to_owned(),
+                        "--json".to_owned(),
+                        "--direction".to_owned(),
+                        dir_str.to_owned(),
+                    ];
+                    if let Some(ref cwd) = cwd_str {
+                        args.push("--cwd".to_owned());
+                        args.push(cwd.clone());
+                    }
+                    args.push("--".to_owned());
+                    args.extend(req.command.clone());
+                    let extra_env = vec![
+                        (ENV_PARENT_SESSION_ID.to_owned(), parent_clone.to_string()),
+                        (
+                            ENV_SOCKET.to_owned(),
+                            self.mmmux_socket_path.to_string_lossy().into_owned(),
+                        ),
+                    ];
+                    let out = self.run_rex_cli(&args, &extra_env)?;
+                    let val: Value = serde_json::from_str(out.trim())
+                        .map_err(|e| KernelError::Internal(format!("parse rex split: {e}")))?;
+                    let node_val = val.get("session").unwrap_or(&val);
+                    self.parse_rex_session_value(node_val, ts).ok_or_else(|| {
+                        KernelError::Internal("rex split CLI returned invalid session".to_owned())
+                    })?
+                }
+            };
+            snap.parent_session_id = Some(parent_clone.clone());
+            record_status_change_in_ledger(&self.ledger, &self.device_id, &snap);
+            let _ = self.events_tx.send(KernelEvent::EdgeUpserted {
+                from_node_id: parent_clone.to_string(),
+                to_node_id: snap.session_id.to_string(),
+                edge_kind: "spawned_by".to_owned(),
+                at_ms: snap.updated_at_ms,
+            });
+            let _ = self.events_tx.send(KernelEvent::SessionUpserted {
+                session: snap.clone(),
+            });
+            Ok(snap)
+        })
+    }
+
+    fn kill(
+        &self,
+        id: &CanonicalSessionId,
+        force: bool,
+    ) -> KernelFuture<'_, Result<(), KernelError>> {
+        let id_clone = id.clone();
+        Box::pin(async move {
+            ensure_kernel_id(&id_clone, KernelKind::Rex)?;
+            let target = id_clone.native_id().to_owned();
+            if self
+                .socket_rpc("sessions.kill", json!({ "id": target, "force": force }))
+                .await
+                .is_err()
+            {
+                let bin = self.require_cli()?;
+                let sock = self.socket_path.clone();
+                let t = target.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut cmd = build_sanitized_tool_command(&bin);
+                    if let Some(s) = sock {
+                        cmd.env("REX_SOCKET", s);
+                    }
+                    cmd.args(["kill", &t]).output()
+                })
+                .await
+                .map_err(|e| KernelError::Internal(e.to_string()))?
+                .map_err(|e| KernelError::Io(format!("rex kill: {e}")))
+                .and_then(|o| {
+                    if o.status.success() {
+                        Ok(())
+                    } else {
+                        Err(KernelError::Io(format!(
+                            "rex kill failed: {}",
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        )))
+                    }
+                })?;
+            }
+            let _ = self.events_tx.send(KernelEvent::SessionEnded {
+                session_id: id_clone,
+                at_ms: now_ms(),
+            });
+            Ok(())
+        })
+    }
+
+    fn send_text<'a>(
+        &'a self,
+        id: &'a CanonicalSessionId,
+        text: &'a str,
+        submit: bool,
+    ) -> KernelFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            ensure_kernel_id(id, KernelKind::Rex)?;
+            if self
+                .socket_rpc(
+                    "sessions.send",
+                    json!({ "id": id.native_id(), "text": text, "submit": submit }),
+                )
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            let bin = self.require_cli()?;
+            let sock = self.socket_path.clone();
+            let target = id.native_id().to_owned();
+            let body = text.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = build_sanitized_tool_command(&bin);
+                if let Some(s) = sock {
+                    cmd.env("REX_SOCKET", s);
+                }
+                cmd.args(["send", &target, &body]);
+                if !submit {
+                    cmd.arg("--no-submit");
+                }
+                cmd.output()
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))?
+            .map_err(|e| KernelError::Io(format!("rex send: {e}")))
+            .and_then(|o| {
+                if o.status.success() {
+                    Ok(())
+                } else {
+                    Err(KernelError::Io(format!(
+                        "rex send failed: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    )))
+                }
+            })
+        })
+    }
+
+    fn send_input<'a>(
+        &'a self,
+        id: &'a CanonicalSessionId,
+        bytes: &'a [u8],
+    ) -> KernelFuture<'a, Result<(), KernelError>> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let encoded = STANDARD.encode(bytes);
+        Box::pin(async move {
+            ensure_kernel_id(id, KernelKind::Rex)?;
+            self.socket_rpc(
+                "sessions.input",
+                json!({ "id": id.native_id(), "data_b64": encoded }),
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
+    fn interrupt(&self, id: &CanonicalSessionId) -> KernelFuture<'_, Result<(), KernelError>> {
+        let id_clone = id.clone();
+        Box::pin(async move {
+            ensure_kernel_id(&id_clone, KernelKind::Rex)?;
+            if self
+                .socket_rpc("sessions.interrupt", json!({ "id": id_clone.native_id() }))
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            let bin = self.require_cli()?;
+            let sock = self.socket_path.clone();
+            let target = id_clone.native_id().to_owned();
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = build_sanitized_tool_command(&bin);
+                if let Some(s) = sock {
+                    cmd.env("REX_SOCKET", s);
+                }
+                cmd.args(["interrupt", &target]).output()
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))?
+            .map_err(|e| KernelError::Io(format!("rex interrupt: {e}")))
+            .and_then(|o| {
+                if o.status.success() {
+                    Ok(())
+                } else {
+                    Err(KernelError::Io(format!(
+                        "rex interrupt failed: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    )))
+                }
+            })
+        })
+    }
+
+    fn resize(
+        &self,
+        id: &CanonicalSessionId,
+        cols: u16,
+        rows: u16,
+    ) -> KernelFuture<'_, Result<(), KernelError>> {
+        let id_clone = id.clone();
+        Box::pin(async move {
+            ensure_kernel_id(&id_clone, KernelKind::Rex)?;
+            if self
+                .socket_rpc(
+                    "sessions.resize",
+                    json!({ "id": id_clone.native_id(), "cols": cols, "rows": rows }),
+                )
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            let bin = self.require_cli()?;
+            let sock = self.socket_path.clone();
+            let target = id_clone.native_id().to_owned();
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = build_sanitized_tool_command(&bin);
+                if let Some(s) = sock {
+                    cmd.env("REX_SOCKET", s);
+                }
+                cmd.args([
+                    "resize",
+                    &target,
+                    "--cols",
+                    &cols.to_string(),
+                    "--rows",
+                    &rows.to_string(),
+                ])
+                .output()
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))?
+            .map_err(|e| KernelError::Io(format!("rex resize: {e}")))
+            .and_then(|o| {
+                if o.status.success() {
+                    Ok(())
+                } else {
+                    Err(KernelError::Io(format!(
+                        "rex resize failed: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    )))
+                }
+            })
+        })
+    }
+
+    fn read_tail(
+        &self,
+        id: &CanonicalSessionId,
+        lines: usize,
+    ) -> KernelFuture<'_, Result<String, KernelError>> {
+        let id_clone = id.clone();
+        Box::pin(async move {
+            ensure_kernel_id(&id_clone, KernelKind::Rex)?;
+            let clamped = lines.clamp(1, 500);
+            if let Ok(val) = self
+                .socket_rpc(
+                    "sessions.read",
+                    json!({ "id": id_clone.native_id(), "lines": clamped }),
+                )
+                .await
+                && let Some(text) = val
+                    .get("text")
+                    .or_else(|| val.get("output"))
+                    .and_then(Value::as_str)
+            {
+                return Ok(strip_ansi_sequences(text));
+            }
+            let bin = self.require_cli()?;
+            let sock = self.socket_path.clone();
+            let target = id_clone.native_id().to_owned();
+            let out = tokio::task::spawn_blocking(move || {
+                let mut cmd = build_sanitized_tool_command(&bin);
+                if let Some(s) = sock {
+                    cmd.env("REX_SOCKET", s);
+                }
+                cmd.args(["capture", &target, "--lines", &clamped.to_string()])
+                    .output()
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))?
+            .map_err(|e| KernelError::Io(format!("rex capture: {e}")))?;
+            if !out.status.success() {
+                return Err(KernelError::Io(format!(
+                    "rex capture failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            Ok(strip_ansi_sequences(&String::from_utf8_lossy(&out.stdout)))
+        })
+    }
+
+    fn attach_pty(
+        &self,
+        _id: &CanonicalSessionId,
+    ) -> KernelFuture<'_, Result<Box<dyn PtyStreamHandle>, KernelError>> {
+        Box::pin(async move {
+            Err(KernelError::Unsupported(
+                "rex attach_pty requires socket PTY stream".to_owned(),
+            ))
+        })
+    }
+
+    fn subscribe_events(
+        &self,
+    ) -> KernelFuture<'_, Result<broadcast::Receiver<KernelEvent>, KernelError>> {
+        let rx = self.events_tx.subscribe();
+        Box::pin(async move { Ok(rx) })
+    }
+}
+
+// ============================================================================
+// TmuxControlKernel (`tmux -CC` Control Mode + CLI Fallback + Dual-Track Rules)
+// ============================================================================
+
+/// Parsed `tmux -CC` Control Mode notification line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TmuxControlEvent {
+    Output {
+        pane_id: String,
+        raw_text: String,
+        osc_events: Vec<Osc7501Event>,
+    },
+    WindowAdd {
+        window_id: String,
+    },
+    WindowClose {
+        window_id: String,
+    },
+    WindowRenamed {
+        window_id: String,
+        name: String,
+    },
+    SessionChanged {
+        session_id: String,
+        name: String,
+    },
+    SessionsChanged,
+    SessionRenamed {
+        session_id: String,
+        name: String,
+    },
+    Exit {
+        reason: Option<String>,
+    },
+}
+
+/// Unescape `tmux -CC` `%output` octal escape sequences (`\ooo` -> raw byte).
+pub fn unescape_tmux_octal(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            let b3 = bytes[i + 3];
+            if (b'0'..=b'7').contains(&b1)
+                && (b'0'..=b'7').contains(&b2)
+                && (b'0'..=b'7').contains(&b3)
+            {
+                let val = ((b1 - b'0') << 6) | ((b2 - b'0') << 3) | (b3 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse a single notification line emitted by `tmux -CC`.
+pub fn parse_tmux_control_line(line: &str) -> Option<TmuxControlEvent> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if let Some(rest) = trimmed.strip_prefix("%output ") {
+        let (pane_id, payload) = rest.split_once(' ')?;
+        if pane_id.is_empty() {
+            return None;
+        }
+        let raw_text = unescape_tmux_octal(payload);
+        let osc_events = parse_osc7501_events(&raw_text);
+        return Some(TmuxControlEvent::Output {
+            pane_id: pane_id.to_owned(),
+            raw_text,
+            osc_events,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("%window-add ") {
+        let wid = rest.trim();
+        return (!wid.is_empty()).then(|| TmuxControlEvent::WindowAdd {
+            window_id: wid.to_owned(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("%window-close ") {
+        let wid = rest.trim();
+        return (!wid.is_empty()).then(|| TmuxControlEvent::WindowClose {
+            window_id: wid.to_owned(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("%window-renamed ") {
+        let (wid, name) = rest.split_once(' ')?;
+        return Some(TmuxControlEvent::WindowRenamed {
+            window_id: wid.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("%session-changed ") {
+        let (sid, name) = rest.split_once(' ')?;
+        return Some(TmuxControlEvent::SessionChanged {
+            session_id: sid.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+    if trimmed == "%sessions-changed" {
+        return Some(TmuxControlEvent::SessionsChanged);
+    }
+    if let Some(rest) = trimmed.strip_prefix("%session-renamed ") {
+        let (sid, name) = rest.split_once(' ')?;
+        return Some(TmuxControlEvent::SessionRenamed {
+            session_id: sid.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+    if trimmed == "%exit" {
+        return Some(TmuxControlEvent::Exit { reason: None });
+    }
+    if let Some(rest) = trimmed.strip_prefix("%exit ") {
+        let r = rest.trim();
+        return Some(TmuxControlEvent::Exit {
+            reason: (!r.is_empty()).then(|| r.to_owned()),
+        });
+    }
+    None
+}
+
+/// Active `tmux -CC` control-mode attachment handle; detaches & reaps on drop.
+pub struct TmuxControlHandle {
+    child: Mutex<Option<std::process::Child>>,
+    stdin: Mutex<Option<std::process::ChildStdin>>,
+    reader: Mutex<Option<std::thread::JoinHandle<()>>>,
+    stop: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+}
+
+impl TmuxControlHandle {
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut stdin_opt) = self.stdin.lock()
+            && let Some(mut stdin) = stdin_opt.take()
+        {
+            use std::io::Write as _;
+            let _ = stdin.write_all(b"detach-client\n");
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+        if let Ok(mut child_opt) = self.child.lock()
+            && let Some(mut child) = child_opt.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Ok(mut reader_opt) = self.reader.lock()
+            && let Some(handle) = reader_opt.take()
+        {
+            let _ = handle.join();
+        }
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for TmuxControlHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+const TMUX_PANE_BUFFER_MAX_BYTES: usize = 16_384;
+
+/// Tmux kernel adapter: persistent `tmux -CC` Control Mode event channel,
+/// `allow-passthrough on` for OSC 7501, seamless `tmux` CLI fallback, and
+/// dual-track TOML screen rules with 15s quiescence debounce.
+pub struct TmuxControlKernel {
+    device_id: String,
+    cli_binary: Option<String>,
+    server_name: Option<String>,
+    mmmux_socket_path: PathBuf,
+    screen_rules: Arc<ScreenRuleSet>,
+    quiescence: Arc<Mutex<QuiescenceTracker>>,
+    ledger: Arc<Mutex<Option<Arc<Mutex<SqliteEventLedger>>>>>,
+    events_tx: broadcast::Sender<KernelEvent>,
+    passthrough_configured: AtomicBool,
+    control_active: Arc<AtomicBool>,
+    pane_buffers: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+impl TmuxControlKernel {
+    pub fn new(
+        device_id: impl Into<String>,
+        cli_binary: Option<String>,
+        mmmux_socket_path: PathBuf,
+        ledger: Option<Arc<Mutex<SqliteEventLedger>>>,
+    ) -> Self {
+        Self::with_server_and_rules(
+            device_id,
+            cli_binary,
+            None,
+            mmmux_socket_path,
+            Arc::new(ScreenRuleSet::load_default()),
+            ledger,
+        )
+    }
+
+    pub fn with_server_and_rules(
+        device_id: impl Into<String>,
+        cli_binary: Option<String>,
+        server_name: Option<String>,
+        mmmux_socket_path: PathBuf,
+        screen_rules: Arc<ScreenRuleSet>,
+        ledger: Option<Arc<Mutex<SqliteEventLedger>>>,
+    ) -> Self {
+        let (events_tx, _) = broadcast::channel(256);
+        Self {
+            device_id: device_id.into(),
+            cli_binary,
+            server_name,
+            mmmux_socket_path,
+            screen_rules,
+            quiescence: Arc::new(Mutex::new(QuiescenceTracker::new())),
+            ledger: Arc::new(Mutex::new(ledger)),
+            events_tx,
+            passthrough_configured: AtomicBool::new(false),
+            control_active: Arc::new(AtomicBool::new(false)),
+            pane_buffers: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    pub fn cli_binary(&self) -> Option<&str> {
+        self.cli_binary.as_deref()
+    }
+
+    pub fn server_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
+    }
+
+    pub fn screen_rules(&self) -> Arc<ScreenRuleSet> {
+        Arc::clone(&self.screen_rules)
+    }
+
+    pub fn is_control_active(&self) -> bool {
+        self.control_active.load(Ordering::Acquire)
+    }
+
+    pub fn set_ledger(&self, ledger: Option<Arc<Mutex<SqliteEventLedger>>>) {
+        if let Ok(mut g) = self.ledger.lock() {
+            *g = ledger;
+        }
+    }
+
+    fn build_tmux_cmd(bin: &str, server_name: Option<&str>) -> Command {
+        let mut cmd = build_sanitized_tool_command(bin);
+        if let Some(name) = server_name.filter(|s| !s.is_empty()) {
+            cmd.args(["-L", name]);
+        }
+        cmd
+    }
+
+    fn require_cli(&self) -> Result<String, KernelError> {
+        self.cli_binary
+            .clone()
+            .ok_or_else(|| KernelError::Unavailable("tmux CLI binary not found".to_owned()))
+    }
+
+    /// Best-effort `set-option -g allow-passthrough on` for OSC 7501 forwarding.
+    pub fn ensure_allow_passthrough(&self) {
+        if self.passthrough_configured.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(ref bin) = self.cli_binary else {
+            return;
+        };
+        if let Ok(out) = Self::build_tmux_cmd(bin, self.server_name.as_deref())
+            .args(["set-option", "-g", "allow-passthrough", "on"])
+            .output()
+            && out.status.success()
+        {
+            self.passthrough_configured.store(true, Ordering::Release);
+        }
+    }
+
+    /// Process a single `tmux -CC` control-mode line through OSC 7501 + TOML rules.
+    pub fn ingest_control_line(&self, line: &str, now_ms_val: u64) -> Option<TmuxControlEvent> {
+        ingest_tmux_control_line_shared(
+            line,
+            now_ms_val,
+            &self.device_id,
+            &self.screen_rules,
+            &self.quiescence,
+            &self.pane_buffers,
+            &self.ledger,
+            &self.events_tx,
+        )
+    }
+
+    /// Attach a persistent `tmux -CC` control-mode channel in a background reader thread.
+    pub fn start_control_mode(
+        &self,
+        target_session: Option<&str>,
+    ) -> Result<TmuxControlHandle, KernelError> {
+        use std::io::BufRead as _;
+        use std::process::Stdio;
+        let bin = self.require_cli()?;
+        let mut cmd = Self::build_tmux_cmd(&bin, self.server_name.as_deref());
+        cmd.args(["-CC", "attach-session"]);
+        if let Some(sess) = target_session.filter(|s| !s.is_empty()) {
+            cmd.args(["-t", sess]);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| KernelError::Unavailable(format!("spawn tmux -CC: {e}")))?;
+
+        let stdin = child.stdin.take();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| KernelError::Internal("tmux -CC stdout missing".to_owned()))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let active = Arc::clone(&self.control_active);
+        let active_clone = Arc::clone(&active);
+        let device_id = self.device_id.clone();
+        let rules = Arc::clone(&self.screen_rules);
+        let quiescence = Arc::clone(&self.quiescence);
+        let pane_buffers = Arc::clone(&self.pane_buffers);
+        let ledger = Arc::clone(&self.ledger);
+        let events_tx = self.events_tx.clone();
+
+        active.store(true, Ordering::Release);
+        let reader = std::thread::spawn(move || {
+            let mut br = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            while !stop_clone.load(Ordering::Acquire) {
+                line.clear();
+                match br.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let ev = ingest_tmux_control_line_shared(
+                            &line,
+                            now_ms(),
+                            &device_id,
+                            &rules,
+                            &quiescence,
+                            &pane_buffers,
+                            &ledger,
+                            &events_tx,
+                        );
+                        if matches!(ev, Some(TmuxControlEvent::Exit { .. })) {
+                            break;
+                        }
+                    }
+                }
+            }
+            active_clone.store(false, Ordering::Release);
+        });
+
+        Ok(TmuxControlHandle {
+            child: Mutex::new(Some(child)),
+            stdin: Mutex::new(stdin),
+            reader: Mutex::new(Some(reader)),
+            stop,
+            active,
+        })
+    }
+
+    fn is_no_server_stderr(stderr: &str) -> bool {
+        let lc = stderr.to_ascii_lowercase();
+        lc.contains("no server running")
+            || lc.contains("failed to connect to server")
+            || lc.contains("error connecting to")
+            || lc.contains("no such file or directory")
+            || lc.contains("can't find")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_tmux_control_line_shared(
+    line: &str,
+    now_ms_val: u64,
+    device_id: &str,
+    screen_rules: &ScreenRuleSet,
+    quiescence: &Mutex<QuiescenceTracker>,
+    pane_buffers: &Mutex<BTreeMap<String, String>>,
+    ledger: &Mutex<Option<Arc<Mutex<SqliteEventLedger>>>>,
+    events_tx: &broadcast::Sender<KernelEvent>,
+) -> Option<TmuxControlEvent> {
+    let ev = parse_tmux_control_line(line)?;
+    if let TmuxControlEvent::Output {
+        ref pane_id,
+        ref raw_text,
+        ..
+    } = ev
+    {
+        let Ok(sid) = CanonicalSessionId::new(KernelKind::Tmux, pane_id) else {
+            return Some(ev);
+        };
+        let combined = {
+            let mut bufs = pane_buffers.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = bufs.entry(pane_id.clone()).or_default();
+            entry.push_str(raw_text);
+            if entry.len() > TMUX_PANE_BUFFER_MAX_BYTES {
+                let mut cut = entry.len() - TMUX_PANE_BUFFER_MAX_BYTES;
+                while cut < entry.len() && !entry.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                entry.drain(..cut);
+            }
+            entry.clone()
+        };
+
+        let (prev_status, eval) = {
+            let mut tracker = quiescence.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = tracker
+                .last_status(sid.as_str())
+                .unwrap_or("idle")
+                .to_owned();
+            // Evaluate the incoming chunk first for immediate OSC 7501 detection;
+            // fall back to the accumulated pane buffer for screen rules.
+            let chunk_has_osc = !parse_osc7501_events(raw_text).is_empty();
+            let eval_screen = if chunk_has_osc {
+                raw_text.as_str()
+            } else {
+                combined.as_str()
+            };
+            let res = evaluate_dual_track_status(
+                screen_rules,
+                &mut tracker,
+                ScreenEvaluationInput {
+                    pane_key: sid.as_str(),
+                    agent_kind: None,
+                    raw_screen: eval_screen,
+                    now_ms: now_ms_val,
+                    fallback_status: &prev,
+                },
+            );
+            (prev, res)
+        };
+
+        if eval.status != prev_status {
+            let _ = events_tx.send(KernelEvent::SessionStatusChanged {
+                session_id: sid.clone(),
+                prev_status,
+                status: eval.status.clone(),
+                status_confidence: eval.confidence,
+                compact_summary: eval.compact_summary.clone(),
+                at_ms: now_ms_val,
+            });
+            let snap = KernelSessionSnapshot {
+                session_id: sid,
+                kernel: KernelKind::Tmux,
+                native_id: pane_id.clone(),
+                enrollment_mode: EnrollmentMode::DirectEnrolled,
+                remote_machine: None,
+                parent_session_id: None,
+                agent_kind: None,
+                title: None,
+                cwd: None,
+                lifecycle_state: match eval.status.as_str() {
+                    "blocked" => "blocked",
+                    "failed" => "ended",
+                    _ => "active",
+                }
+                .to_owned(),
+                exec_status: eval.status,
+                status_confidence: eval.confidence,
+                compact_summary: eval.compact_summary,
+                updated_at_ms: now_ms_val,
+            };
+            record_status_change_in_ledger(ledger, device_id, &snap);
+        }
+    }
+    Some(ev)
+}
+
+impl SessionKernel for TmuxControlKernel {
+    fn kind(&self) -> KernelKind {
+        KernelKind::Tmux
+    }
+
+    fn capabilities(&self) -> KernelCapabilities {
+        let mut caps = KernelCapabilities::NATIVE_LAYOUT_TREE
+            | KernelCapabilities::PERSIST_ACROSS_EXIT
+            | KernelCapabilities::NATIVE_OSC7501;
+        if self.is_control_active() {
+            caps = caps | KernelCapabilities::NATIVE_EVENT_STREAM;
+        }
+        caps
+    }
+
+    fn health_check(&self) -> KernelFuture<'_, Result<KernelHealth, KernelError>> {
+        let cli_opt = self.cli_binary.clone();
+        let server_name = self.server_name.clone();
+        let control = self.is_control_active();
+        Box::pin(async move {
+            let Some(bin) = cli_opt else {
+                return Ok(KernelHealth {
+                    kernel: KernelKind::Tmux,
+                    available: false,
+                    transport: "none".to_owned(),
+                    version: None,
+                    detail: Some("tmux CLI binary not found".to_owned()),
+                });
+            };
+            let res = tokio::task::spawn_blocking(move || {
+                Self::build_tmux_cmd(&bin, server_name.as_deref())
+                    .arg("-V")
+                    .output()
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))?;
+            match res {
+                Ok(out) if out.status.success() => {
+                    let ver = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    Ok(KernelHealth {
+                        kernel: KernelKind::Tmux,
+                        available: true,
+                        transport: if control {
+                            "control_mode".to_owned()
+                        } else {
+                            "cli".to_owned()
+                        },
+                        version: (!ver.is_empty()).then_some(ver),
+                        detail: None,
+                    })
+                }
+                Ok(out) => Ok(KernelHealth {
+                    kernel: KernelKind::Tmux,
+                    available: false,
+                    transport: "none".to_owned(),
+                    version: None,
+                    detail: Some(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+                }),
+                Err(e) => Ok(KernelHealth {
+                    kernel: KernelKind::Tmux,
+                    available: false,
+                    transport: "none".to_owned(),
+                    version: None,
+                    detail: Some(format!("spawn tmux -V: {e}")),
+                }),
+            }
+        })
+    }
+
+    fn list_sessions(&self) -> KernelFuture<'_, Result<Vec<KernelSessionSnapshot>, KernelError>> {
+        Box::pin(async move {
+            let bin = self.require_cli()?;
+            let server = self.server_name.clone();
+            let raw_panes = tokio::task::spawn_blocking(move || {
+                let fmt = "#{pane_id}\t#{session_name}\t#{window_name}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_dead}\t#{pane_title}";
+                Self::build_tmux_cmd(&bin, server.as_deref())
+                    .args(["list-panes", "-a", "-F", fmt])
+                    .output()
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))?
+            .map_err(|e| KernelError::Unavailable(format!("spawn tmux list-panes: {e}")))?;
+
+            if !raw_panes.status.success() {
+                let stderr = String::from_utf8_lossy(&raw_panes.stderr);
+                if Self::is_no_server_stderr(&stderr) {
+                    return Ok(Vec::new());
+                }
+                return Err(KernelError::Unavailable(format!(
+                    "tmux list-panes failed: {}",
+                    stderr.trim()
+                )));
+            }
+
+            let stdout = String::from_utf8_lossy(&raw_panes.stdout).into_owned();
+            let ts = now_ms();
+            let mut results = Vec::new();
+            for line in stdout.lines() {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if parts.len() < 7 {
+                    continue;
+                }
+                let pane_id = parts[0].trim();
+                if pane_id.is_empty() {
+                    continue;
+                }
+                let Ok(session_id) = CanonicalSessionId::new(KernelKind::Tmux, pane_id) else {
+                    continue;
+                };
+                let session_name = parts[1].trim();
+                let window_name = parts[2].trim();
+                let cwd = parts[3].trim();
+                let current_cmd = parts[4].trim();
+                let is_dead = parts[5].trim() == "1";
+                let pane_title = parts[6].trim();
+                let title = if !pane_title.is_empty() {
+                    pane_title.to_owned()
+                } else {
+                    format!("{session_name}:{window_name}")
+                };
+                let agent_kind = infer_agent_kind(Some(current_cmd), Some(&title));
+
+                let tail_text = {
+                    let bin_cap = self.cli_binary.clone().unwrap_or_default();
+                    let srv_cap = self.server_name.clone();
+                    let pid = pane_id.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        let out = Self::build_tmux_cmd(&bin_cap, srv_cap.as_deref())
+                            .args(["capture-pane", "-p", "-e", "-t", &pid, "-S", "-32"])
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .or_else(|| {
+                                Self::build_tmux_cmd(&bin_cap, srv_cap.as_deref())
+                                    .args(["capture-pane", "-p", "-t", &pid, "-S", "-32"])
+                                    .output()
+                                    .ok()
+                            });
+                        out.filter(|o| o.status.success())
+                            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                            .unwrap_or_default()
+                    })
+                    .await
+                    .unwrap_or_default()
+                };
+
+                let eval = {
+                    let mut tracker = self.quiescence.lock().unwrap_or_else(|e| e.into_inner());
+                    evaluate_dual_track_status(
+                        &self.screen_rules,
+                        &mut tracker,
+                        ScreenEvaluationInput {
+                            pane_key: session_id.as_str(),
+                            agent_kind: agent_kind.as_deref(),
+                            raw_screen: &tail_text,
+                            now_ms: ts,
+                            fallback_status: if is_dead { "done" } else { "idle" },
+                        },
+                    )
+                };
+                let lifecycle_state = if is_dead {
+                    "ended"
+                } else if eval.status == "blocked" {
+                    "blocked"
+                } else {
+                    "active"
+                }
+                .to_owned();
+                let snap = KernelSessionSnapshot {
+                    session_id,
+                    kernel: KernelKind::Tmux,
+                    native_id: pane_id.to_owned(),
+                    enrollment_mode: EnrollmentMode::DirectEnrolled,
+                    remote_machine: None,
+                    parent_session_id: None,
+                    agent_kind,
+                    title: Some(title),
+                    cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
+                    lifecycle_state,
+                    exec_status: eval.status,
+                    status_confidence: eval.confidence,
+                    compact_summary: eval.compact_summary,
+                    updated_at_ms: ts,
+                };
+                record_status_change_in_ledger(&self.ledger, &self.device_id, &snap);
+                let _ = self.events_tx.send(KernelEvent::SessionUpserted {
+                    session: snap.clone(),
+                });
+                results.push(snap);
+            }
+            Ok(results)
+        })
+    }
+
+    fn spawn(
+        &self,
+        req: SpawnSessionRequest,
+    ) -> KernelFuture<'_, Result<KernelSessionSnapshot, KernelError>> {
+        Box::pin(async move {
+            let bin = self.require_cli()?;
+            let server = self.server_name.clone();
+            let req_clone = req.clone();
+            let sock_str = self.mmmux_socket_path.to_string_lossy().into_owned();
+            let pane_id = tokio::task::spawn_blocking(move || {
+                // Best-effort OSC 7501 passthrough before creating the session.
+                let _ = Self::build_tmux_cmd(&bin, server.as_deref())
+                    .args(["set-option", "-g", "allow-passthrough", "on"])
+                    .output();
+                let mut cmd = Self::build_tmux_cmd(&bin, server.as_deref());
+                cmd.args(["new-session", "-d", "-P", "-F", "#{pane_id}"]);
+                if let Some(ref title) = req_clone.title {
+                    cmd.args(["-s", &sanitize_tmux_session_name(title)]);
+                }
+                if let Some(ref cwd) = req_clone.cwd {
+                    cmd.arg("-c").arg(cwd);
+                }
+                cmd.args([
+                    "-x",
+                    &req_clone.cols.max(20).to_string(),
+                    "-y",
+                    &req_clone.rows.max(5).to_string(),
+                ]);
+                cmd.args(["-e", &format!("{ENV_SOCKET}={sock_str}")]);
+                if let Some(ref parent) = req_clone.parent_session_id {
+                    cmd.args(["-e", &format!("{ENV_PARENT_SESSION_ID}={parent}")]);
+                }
+                for (k, v) in &req_clone.extra_env {
+                    if !k.starts_with("MMMUX_") && !k.is_empty() && !k.contains('=') {
+                        cmd.args(["-e", &format!("{k}={v}")]);
+                    }
+                }
+                if !req_clone.command.is_empty() {
+                    cmd.arg("--");
+                    cmd.args(&req_clone.command);
+                }
+                let out = cmd.output().map_err(|e| {
+                    KernelError::Unavailable(format!("spawn tmux new-session: {e}"))
+                })?;
+                if !out.status.success() {
+                    return Err(KernelError::Io(format!(
+                        "tmux new-session failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
+                let pid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if pid.is_empty() {
+                    return Err(KernelError::Internal(
+                        "tmux new-session returned empty pane id".to_owned(),
+                    ));
+                }
+                let sid = format!("{}:{pid}", KernelKind::Tmux.as_str());
+                let _ = Self::build_tmux_cmd(&bin, server.as_deref())
+                    .args(["set-environment", "-t", &pid, ENV_SESSION_ID, &sid])
+                    .output();
+                Ok(pid)
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))??;
+
+            self.passthrough_configured.store(true, Ordering::Release);
+            let session_id = CanonicalSessionId::new(KernelKind::Tmux, &pane_id)?;
+            let ts = now_ms();
+            let snap = KernelSessionSnapshot {
+                session_id: session_id.clone(),
+                kernel: KernelKind::Tmux,
+                native_id: pane_id,
+                enrollment_mode: EnrollmentMode::DirectEnrolled,
+                remote_machine: None,
+                parent_session_id: req.parent_session_id.clone(),
+                agent_kind: req.agent_kind.clone().or_else(|| {
+                    infer_agent_kind(
+                        req.command.first().map(String::as_str),
+                        req.title.as_deref(),
+                    )
+                }),
+                title: req.title.clone(),
+                cwd: req.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                lifecycle_state: "active".to_owned(),
+                exec_status: "idle".to_owned(),
+                status_confidence: KernelStatusConfidence::Heuristic,
+                compact_summary: None,
+                updated_at_ms: ts,
+            };
+            record_status_change_in_ledger(&self.ledger, &self.device_id, &snap);
+            if let Some(ref parent) = snap.parent_session_id {
+                let _ = self.events_tx.send(KernelEvent::EdgeUpserted {
+                    from_node_id: parent.to_string(),
+                    to_node_id: session_id.to_string(),
+                    edge_kind: "spawned_by".to_owned(),
+                    at_ms: ts,
+                });
+            }
+            let _ = self.events_tx.send(KernelEvent::SessionUpserted {
+                session: snap.clone(),
+            });
+            Ok(snap)
+        })
+    }
+
+    fn split(
+        &self,
+        parent: &CanonicalSessionId,
+        req: SplitSessionRequest,
+    ) -> KernelFuture<'_, Result<KernelSessionSnapshot, KernelError>> {
+        let parent_clone = parent.clone();
+        Box::pin(async move {
+            ensure_kernel_id(&parent_clone, KernelKind::Tmux)?;
+            let bin = self.require_cli()?;
+            let server = self.server_name.clone();
+            let sock_str = self.mmmux_socket_path.to_string_lossy().into_owned();
+            let p_native = parent_clone.native_id().to_owned();
+            let p_full = parent_clone.to_string();
+            let req_clone = req.clone();
+            let pane_id = tokio::task::spawn_blocking(move || {
+                let mut cmd = Self::build_tmux_cmd(&bin, server.as_deref());
+                let flag = match req_clone.direction {
+                    SplitDirection::Horizontal => "-h",
+                    SplitDirection::Vertical => "-v",
+                };
+                cmd.args([
+                    "split-window",
+                    "-d",
+                    "-P",
+                    "-F",
+                    "#{pane_id}",
+                    "-t",
+                    &p_native,
+                    flag,
+                ]);
+                if let Some(ref cwd) = req_clone.cwd {
+                    cmd.arg("-c").arg(cwd);
+                }
+                cmd.args(["-e", &format!("{ENV_SOCKET}={sock_str}")]);
+                cmd.args(["-e", &format!("{ENV_PARENT_SESSION_ID}={p_full}")]);
+                if !req_clone.command.is_empty() {
+                    cmd.arg("--");
+                    cmd.args(&req_clone.command);
+                }
+                let out = cmd
+                    .output()
+                    .map_err(|e| KernelError::Unavailable(format!("spawn tmux split: {e}")))?;
+                if !out.status.success() {
+                    return Err(KernelError::Io(format!(
+                        "tmux split-window failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
+                let pid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if pid.is_empty() {
+                    return Err(KernelError::Internal(
+                        "tmux split-window returned empty pane id".to_owned(),
+                    ));
+                }
+                Ok(pid)
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))??;
+
+            let session_id = CanonicalSessionId::new(KernelKind::Tmux, &pane_id)?;
+            let ts = now_ms();
+            let snap = KernelSessionSnapshot {
+                session_id: session_id.clone(),
+                kernel: KernelKind::Tmux,
+                native_id: pane_id,
+                enrollment_mode: EnrollmentMode::DirectEnrolled,
+                remote_machine: None,
+                parent_session_id: Some(parent_clone.clone()),
+                agent_kind: req.agent_kind.clone().or_else(|| {
+                    infer_agent_kind(
+                        req.command.first().map(String::as_str),
+                        req.title.as_deref(),
+                    )
+                }),
+                title: req.title.clone(),
+                cwd: req.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                lifecycle_state: "active".to_owned(),
+                exec_status: "idle".to_owned(),
+                status_confidence: KernelStatusConfidence::Heuristic,
+                compact_summary: None,
+                updated_at_ms: ts,
+            };
+            record_status_change_in_ledger(&self.ledger, &self.device_id, &snap);
+            let _ = self.events_tx.send(KernelEvent::EdgeUpserted {
+                from_node_id: parent_clone.to_string(),
+                to_node_id: session_id.to_string(),
+                edge_kind: "spawned_by".to_owned(),
+                at_ms: ts,
+            });
+            let _ = self.events_tx.send(KernelEvent::SessionUpserted {
+                session: snap.clone(),
+            });
+            Ok(snap)
+        })
+    }
+
+    fn kill(
+        &self,
+        id: &CanonicalSessionId,
+        _force: bool,
+    ) -> KernelFuture<'_, Result<(), KernelError>> {
+        let id_clone = id.clone();
+        Box::pin(async move {
+            ensure_kernel_id(&id_clone, KernelKind::Tmux)?;
+            let bin = self.require_cli()?;
+            let server = self.server_name.clone();
+            let target = id_clone.native_id().to_owned();
+            let out = tokio::task::spawn_blocking(move || {
+                Self::build_tmux_cmd(&bin, server.as_deref())
+                    .args(["kill-pane", "-t", &target])
+                    .output()
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))?
+            .map_err(|e| KernelError::Io(format!("tmux kill-pane: {e}")))?;
+            if !out.status.success() {
+                return Err(KernelError::Io(format!(
+                    "tmux kill-pane failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            if let Ok(mut bufs) = self.pane_buffers.lock() {
+                bufs.remove(id_clone.native_id());
+            }
+            if let Ok(mut q) = self.quiescence.lock() {
+                q.remove_pane(id_clone.as_str());
+            }
+            let _ = self.events_tx.send(KernelEvent::SessionEnded {
+                session_id: id_clone,
+                at_ms: now_ms(),
+            });
+            Ok(())
+        })
+    }
+
+    fn send_text<'a>(
+        &'a self,
+        id: &'a CanonicalSessionId,
+        text: &'a str,
+        submit: bool,
+    ) -> KernelFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            ensure_kernel_id(id, KernelKind::Tmux)?;
+            let bin = self.require_cli()?;
+            let server = self.server_name.clone();
+            let target = id.native_id().to_owned();
+            let body = text.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let out = Self::build_tmux_cmd(&bin, server.as_deref())
+                    .args(["send-keys", "-t", &target, "-l", "--", &body])
+                    .output()
+                    .map_err(|e| KernelError::Io(format!("tmux send-keys: {e}")))?;
+                if !out.status.success() {
+                    return Err(KernelError::Io(format!(
+                        "tmux send-keys failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
+                if submit {
+                    let enter = Self::build_tmux_cmd(&bin, server.as_deref())
+                        .args(["send-keys", "-t", &target, "Enter"])
+                        .output()
+                        .map_err(|e| KernelError::Io(format!("tmux send-keys Enter: {e}")))?;
+                    if !enter.status.success() {
+                        return Err(KernelError::Io(format!(
+                            "tmux send-keys Enter failed: {}",
+                            String::from_utf8_lossy(&enter.stderr).trim()
+                        )));
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))?
+        })
+    }
+
+    fn send_input<'a>(
+        &'a self,
+        id: &'a CanonicalSessionId,
+        bytes: &'a [u8],
+    ) -> KernelFuture<'a, Result<(), KernelError>> {
+        let hex_args: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Box::pin(async move {
+            ensure_kernel_id(id, KernelKind::Tmux)?;
+            let bin = self.require_cli()?;
+            let server = self.server_name.clone();
+            let target = id.native_id().to_owned();
+            if hex_args.is_empty() {
+                return Ok(());
+            }
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = Self::build_tmux_cmd(&bin, server.as_deref());
+                cmd.args(["send-keys", "-t", &target, "-H"]);
+                cmd.args(&hex_args);
+                let out = cmd
+                    .output()
+                    .map_err(|e| KernelError::Io(format!("tmux send-keys -H: {e}")))?;
+                if !out.status.success() {
+                    return Err(KernelError::Io(format!(
+                        "tmux send-keys -H failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))?
+        })
+    }
+
+    fn interrupt(&self, id: &CanonicalSessionId) -> KernelFuture<'_, Result<(), KernelError>> {
+        let id_clone = id.clone();
+        Box::pin(async move {
+            ensure_kernel_id(&id_clone, KernelKind::Tmux)?;
+            let bin = self.require_cli()?;
+            let server = self.server_name.clone();
+            let target = id_clone.native_id().to_owned();
+            let out = tokio::task::spawn_blocking(move || {
+                Self::build_tmux_cmd(&bin, server.as_deref())
+                    .args(["send-keys", "-t", &target, "C-c"])
+                    .output()
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))?
+            .map_err(|e| KernelError::Io(format!("tmux interrupt: {e}")))?;
+            if !out.status.success() {
+                return Err(KernelError::Io(format!(
+                    "tmux interrupt failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn resize(
+        &self,
+        id: &CanonicalSessionId,
+        cols: u16,
+        rows: u16,
+    ) -> KernelFuture<'_, Result<(), KernelError>> {
+        let id_clone = id.clone();
+        Box::pin(async move {
+            ensure_kernel_id(&id_clone, KernelKind::Tmux)?;
+            let bin = self.require_cli()?;
+            let server = self.server_name.clone();
+            let target = id_clone.native_id().to_owned();
+            let out = tokio::task::spawn_blocking(move || {
+                Self::build_tmux_cmd(&bin, server.as_deref())
+                    .args([
+                        "resize-pane",
+                        "-t",
+                        &target,
+                        "-x",
+                        &cols.max(1).to_string(),
+                        "-y",
+                        &rows.max(1).to_string(),
+                    ])
+                    .output()
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))?
+            .map_err(|e| KernelError::Io(format!("tmux resize-pane: {e}")))?;
+            if !out.status.success() {
+                return Err(KernelError::Io(format!(
+                    "tmux resize-pane failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn read_tail(
+        &self,
+        id: &CanonicalSessionId,
+        lines: usize,
+    ) -> KernelFuture<'_, Result<String, KernelError>> {
+        let id_clone = id.clone();
+        Box::pin(async move {
+            ensure_kernel_id(&id_clone, KernelKind::Tmux)?;
+            let bin = self.require_cli()?;
+            let server = self.server_name.clone();
+            let target = id_clone.native_id().to_owned();
+            let start_arg = format!("-{}", lines.clamp(1, 500));
+            let out = tokio::task::spawn_blocking(move || {
+                Self::build_tmux_cmd(&bin, server.as_deref())
+                    .args(["capture-pane", "-p", "-t", &target, "-S", &start_arg])
+                    .output()
+            })
+            .await
+            .map_err(|e| KernelError::Internal(e.to_string()))?
+            .map_err(|e| KernelError::Io(format!("tmux capture-pane: {e}")))?;
+            if !out.status.success() {
+                return Err(KernelError::Io(format!(
+                    "tmux capture-pane failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            let text = strip_ansi_sequences(&String::from_utf8_lossy(&out.stdout));
+            Ok(text.trim_end_matches('\n').to_owned())
+        })
+    }
+
+    fn attach_pty(
+        &self,
+        _id: &CanonicalSessionId,
+    ) -> KernelFuture<'_, Result<Box<dyn PtyStreamHandle>, KernelError>> {
+        Box::pin(async move {
+            Err(KernelError::Unsupported(
+                "tmux attach_pty uses control mode or external escape hatch".to_owned(),
+            ))
+        })
+    }
+
+    fn subscribe_events(
+        &self,
+    ) -> KernelFuture<'_, Result<broadcast::Receiver<KernelEvent>, KernelError>> {
+        let rx = self.events_tx.subscribe();
+        Box::pin(async move { Ok(rx) })
     }
 }

@@ -10,6 +10,7 @@ pub mod guard;
 pub mod ipc;
 pub mod p2p_mesh;
 pub mod pty_attach_host;
+pub mod screen_rules;
 pub mod secret_redactor;
 pub mod session_kernel;
 
