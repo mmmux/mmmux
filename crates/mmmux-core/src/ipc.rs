@@ -7,7 +7,10 @@ use crate::direct_pool_port::{
     ResidentDirectPoolPort, SharedDedupeKey, SharedDedupeLookup, SharedMutationDedupeRegistry,
     canonicalize_dispatch_safety, dispatch_request_digest_b64, dispatch_with_authority,
 };
-use crate::event_ledger::SqliteEventLedger;
+use crate::event_ledger::{
+    SessionCommRecord, SessionEdgeRecord, SessionGraphSnapshot, SessionNodeRecord,
+    SqliteEventLedger,
+};
 use crate::guard::{ApprovalDecision, LocalGuardPipeline};
 use crate::p2p_mesh::P2pMeshState;
 use crate::pty_attach_host::PtyAttachHostManager;
@@ -182,6 +185,58 @@ pub type WorkspaceRevocationHandler = Arc<
         + Sync,
 >;
 
+/// Structured action request dispatched by `session.act` over `mmmuxd.sock` or loopback HTTP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionActRequest {
+    pub session_id: String,
+    pub idempotency_key: String,
+    pub action: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+/// Receipt returned by `session.act`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionActReceipt {
+    pub session_id: String,
+    pub idempotency_key: String,
+    pub action: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub executed_at_ms: u64,
+}
+
+/// Async callback wired by the daemon runtime to forward `session.act` onto a live `SessionKernel`.
+pub type SessionActionHandler = Arc<
+    dyn Fn(
+            SessionActRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<SessionActReceipt, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Live event frame broadcast to `graph.subscribe` and `/v2/events/stream` subscribers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphPushEvent {
+    pub cursor: u64,
+    pub event: String,
+    pub payload: Value,
+}
+
+/// Subscription filter accepted by `graph.subscribe`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GraphSubscribeFilter {
+    #[serde(default)]
+    pub kernels: Vec<String>,
+    #[serde(default)]
+    pub states: Vec<String>,
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+}
+
+const MAX_SESSION_ACTION_DEDUPE: usize = 1024;
+
 /// Shared daemon state backing the local `mmmuxd.sock` IPC bus.
 pub struct DaemonIpcState {
     pub daemon_instance_id: String,
@@ -196,6 +251,15 @@ pub struct DaemonIpcState {
     full_access_enabled: std::sync::atomic::AtomicBool,
     last_relay_rtt_ms: std::sync::atomic::AtomicU64,
     pub workspace_revocation_handler: RwLock<Option<WorkspaceRevocationHandler>>,
+    pub session_action_handler: RwLock<Option<SessionActionHandler>>,
+    graph_nodes_fallback: RwLock<std::collections::BTreeMap<String, SessionNodeRecord>>,
+    graph_edges_fallback: RwLock<Vec<SessionEdgeRecord>>,
+    session_action_dedupe: std::sync::Mutex<(
+        std::collections::BTreeMap<String, SessionActReceipt>,
+        VecDeque<String>,
+    )>,
+    graph_event_tx: tokio::sync::broadcast::Sender<GraphPushEvent>,
+    graph_seq: std::sync::atomic::AtomicU64,
     pub wake_events: RwLock<VecDeque<WakeEvent>>,
     pub seen_wake_event_ids: RwLock<BTreeSet<String>>,
     pub seen_wake_event_order: RwLock<VecDeque<String>>,
@@ -310,6 +374,15 @@ impl DaemonIpcState {
             active_region: RwLock::new(None),
             pty_attach: RwLock::new(None),
             workspace_revocation_handler: RwLock::new(None),
+            session_action_handler: RwLock::new(None),
+            graph_nodes_fallback: RwLock::new(std::collections::BTreeMap::new()),
+            graph_edges_fallback: RwLock::new(Vec::new()),
+            session_action_dedupe: std::sync::Mutex::new((
+                std::collections::BTreeMap::new(),
+                VecDeque::new(),
+            )),
+            graph_event_tx: tokio::sync::broadcast::channel(256).0,
+            graph_seq: std::sync::atomic::AtomicU64::new(0),
             wake_events: RwLock::new(VecDeque::new()),
             seen_wake_event_ids: RwLock::new(BTreeSet::new()),
             seen_wake_event_order: RwLock::new(VecDeque::new()),
@@ -340,6 +413,334 @@ impl DaemonIpcState {
     pub fn set_pty_attach(&self, mgr: Option<Arc<PtyAttachHostManager>>) {
         if let Ok(mut g) = self.pty_attach.write() {
             *g = mgr;
+        }
+    }
+
+    pub fn set_session_action_handler(&self, handler: Option<SessionActionHandler>) {
+        if let Ok(mut g) = self.session_action_handler.write() {
+            *g = handler;
+        }
+    }
+
+    pub fn subscribe_graph_events(&self) -> tokio::sync::broadcast::Receiver<GraphPushEvent> {
+        self.graph_event_tx.subscribe()
+    }
+
+    fn next_graph_cursor(&self) -> u64 {
+        let ledger_max = self.max_local_task_seq();
+        let next = self
+            .graph_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let resolved = next.max(ledger_max);
+        if resolved > next {
+            self.graph_seq
+                .store(resolved, std::sync::atomic::Ordering::Release);
+        }
+        resolved
+    }
+
+    pub fn emit_graph_event(&self, event: &str, payload: Value) -> u64 {
+        let cursor = self.next_graph_cursor();
+        let _ = self.graph_event_tx.send(GraphPushEvent {
+            cursor,
+            event: event.to_owned(),
+            payload,
+        });
+        cursor
+    }
+
+    pub fn upsert_graph_node(&self, node: SessionNodeRecord) -> Result<(), String> {
+        let mut sanitized = node;
+        if let Some(ref raw) = sanitized.compact_summary {
+            let (red, _) = crate::secret_redactor::redact_and_truncate_summary(raw);
+            sanitized.compact_summary = if red.is_empty() { None } else { Some(red) };
+        }
+        let prev_status = if let Ok(mut lg) = self.event_ledger.lock()
+            && let Some(ref mut ledger) = *lg
+        {
+            let prev = ledger
+                .get_session_node(&sanitized.session_id)
+                .ok()
+                .flatten()
+                .map(|n| n.exec_status);
+            ledger.upsert_session_node(&sanitized)?;
+            prev
+        } else {
+            let mut g = self
+                .graph_nodes_fallback
+                .write()
+                .map_err(|_| "graph_nodes lock poisoned".to_owned())?;
+            let prev = g.get(&sanitized.session_id).map(|n| n.exec_status.clone());
+            g.insert(sanitized.session_id.clone(), sanitized.clone());
+            prev
+        };
+        let ev_name =
+            if sanitized.lifecycle_state == "ended" || sanitized.lifecycle_state == "destroyed" {
+                "session.ended"
+            } else if prev_status
+                .as_deref()
+                .is_some_and(|p| p != sanitized.exec_status)
+            {
+                "session.status_changed"
+            } else {
+                "session.upserted"
+            };
+        self.emit_graph_event(
+            ev_name,
+            serde_json::to_value(&sanitized).unwrap_or(Value::Null),
+        );
+        Ok(())
+    }
+
+    pub fn upsert_graph_edge(&self, edge: SessionEdgeRecord) -> Result<(), String> {
+        if let Ok(mut lg) = self.event_ledger.lock()
+            && let Some(ref mut ledger) = *lg
+        {
+            ledger.upsert_session_edge(&edge)?;
+        } else {
+            let mut g = self
+                .graph_edges_fallback
+                .write()
+                .map_err(|_| "graph_edges lock poisoned".to_owned())?;
+            if let Some(existing) = g.iter_mut().find(|e| {
+                e.from_node_id == edge.from_node_id
+                    && e.to_node_id == edge.to_node_id
+                    && e.edge_kind == edge.edge_kind
+            }) {
+                existing.metadata_json = edge.metadata_json.clone();
+                existing.last_active_at_ms = edge.last_active_at_ms;
+            } else {
+                g.push(edge.clone());
+            }
+        }
+        self.emit_graph_event(
+            "edge.upserted",
+            serde_json::to_value(&edge).unwrap_or(Value::Null),
+        );
+        Ok(())
+    }
+
+    pub fn record_session_comm(&self, comm: SessionCommRecord) -> Result<bool, String> {
+        let mut sanitized = comm;
+        if let Some(ref raw) = sanitized.excerpt_redacted {
+            let (red, _) = crate::secret_redactor::redact_and_truncate_summary(raw);
+            sanitized.excerpt_redacted = if red.is_empty() { None } else { Some(red) };
+        }
+        let inserted = if let Ok(mut lg) = self.event_ledger.lock()
+            && let Some(ref mut ledger) = *lg
+        {
+            ledger.append_session_comm(&sanitized)?
+        } else {
+            true
+        };
+        if inserted {
+            self.task_event_notify.notify_waiters();
+            self.emit_graph_event(
+                "comm.dispatched",
+                serde_json::to_value(&sanitized).unwrap_or(Value::Null),
+            );
+        }
+        Ok(inserted)
+    }
+
+    pub fn graph_snapshot_payload(&self) -> Result<Value, String> {
+        let snapshot: SessionGraphSnapshot = if let Ok(lg) = self.event_ledger.lock()
+            && let Some(ref ledger) = *lg
+        {
+            ledger.graph_snapshot()?
+        } else {
+            let nodes = self
+                .graph_nodes_fallback
+                .read()
+                .map_err(|_| "graph_nodes lock poisoned".to_owned())?
+                .values()
+                .cloned()
+                .collect();
+            let edges = self
+                .graph_edges_fallback
+                .read()
+                .map_err(|_| "graph_edges lock poisoned".to_owned())?
+                .clone();
+            let cursor = self
+                .max_local_task_seq()
+                .max(self.graph_seq.load(std::sync::atomic::Ordering::Acquire));
+            SessionGraphSnapshot {
+                cursor,
+                nodes,
+                edges,
+            }
+        };
+        let cursor = snapshot
+            .cursor
+            .max(self.graph_seq.load(std::sync::atomic::Ordering::Acquire));
+        let pending_approvals = self.guard.list_pending_approvals(current_unix_secs())?;
+        Ok(json!({
+            "cursor": cursor,
+            "nodes": snapshot.nodes,
+            "edges": snapshot.edges,
+            "pending_approvals": pending_approvals,
+        }))
+    }
+
+    fn handle_graph_snapshot(&self, id: Value) -> JsonRpcResponse {
+        match self.graph_snapshot_payload() {
+            Ok(payload) => JsonRpcResponse::ok(id, payload),
+            Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
+        }
+    }
+
+    fn cache_session_act_receipt(&self, receipt: SessionActReceipt) {
+        if let Ok(mut guard) = self.session_action_dedupe.lock() {
+            let (map, order) = &mut *guard;
+            if !map.contains_key(&receipt.idempotency_key) {
+                order.push_back(receipt.idempotency_key.clone());
+                while order.len() > MAX_SESSION_ACTION_DEDUPE {
+                    if let Some(old) = order.pop_front() {
+                        map.remove(&old);
+                    }
+                }
+            }
+            map.insert(receipt.idempotency_key.clone(), receipt);
+        }
+    }
+
+    async fn handle_session_act_async(&self, id: Value, params: Value) -> JsonRpcResponse {
+        let Ok(req) = serde_json::from_value::<SessionActRequest>(params) else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "expected { session_id, idempotency_key, action, payload? }",
+                ),
+            );
+        };
+        let action = req.action.trim().to_ascii_lowercase();
+        let allowed = matches!(
+            action.as_str(),
+            "steer" | "approve" | "deny" | "select_option" | "interrupt" | "stop"
+        );
+        if !allowed {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    format!("unsupported session.act action '{action}'"),
+                ),
+            );
+        }
+        if req.session_id.trim().is_empty() || req.idempotency_key.trim().is_empty() {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    "session_id and idempotency_key must be non-empty",
+                ),
+            );
+        }
+
+        // Kill Switch fail-closed: only `stop` and `deny` pass while engaged.
+        if self.guard.kill_switch.is_engaged() && !matches!(action.as_str(), "stop" | "deny") {
+            let receipt = SessionActReceipt {
+                session_id: req.session_id,
+                idempotency_key: req.idempotency_key,
+                action,
+                outcome: "rejected_kill_switch".to_owned(),
+                detail: Some("kill switch engaged".to_owned()),
+                executed_at_ms: now_unix_ms(),
+            };
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError {
+                    code: ERR_KILL_SWITCH_ENGAGED,
+                    message: "kill switch engaged: only stop/deny allowed".to_owned(),
+                    data: serde_json::to_value(receipt).ok(),
+                },
+            );
+        }
+
+        // Idempotent deduplication by `idempotency_key`.
+        if let Ok(guard) = self.session_action_dedupe.lock()
+            && let Some(prev) = guard.0.get(&req.idempotency_key)
+        {
+            let mut dup = prev.clone();
+            dup.outcome = "duplicate_ignored".to_owned();
+            return JsonRpcResponse::ok(id, serde_json::to_value(dup).unwrap_or(Value::Null));
+        }
+
+        // Built-in approval resolution if `approval_id` is supplied for approve/deny.
+        if matches!(action.as_str(), "approve" | "deny")
+            && let Some(approval_id) = req
+                .payload
+                .get("approval_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let decision = if action == "approve" {
+                ApprovalDecision::AllowOnce
+            } else {
+                ApprovalDecision::Deny
+            };
+            let res = self.guard.submit_decision_with_trust_folder(
+                approval_id,
+                decision,
+                None,
+                current_unix_secs(),
+            );
+            match res {
+                Ok(_) => {
+                    let receipt = SessionActReceipt {
+                        session_id: req.session_id.clone(),
+                        idempotency_key: req.idempotency_key.clone(),
+                        action,
+                        outcome: "executed".to_owned(),
+                        detail: Some(format!("approval {approval_id} resolved")),
+                        executed_at_ms: now_unix_ms(),
+                    };
+                    self.emit_graph_event(
+                        "approval.resolved",
+                        json!({ "approval_id": approval_id, "decision": receipt.action }),
+                    );
+                    self.cache_session_act_receipt(receipt.clone());
+                    return JsonRpcResponse::ok(
+                        id,
+                        serde_json::to_value(receipt).unwrap_or(Value::Null),
+                    );
+                }
+                Err(err) => {
+                    return JsonRpcResponse::err(id, JsonRpcError::new(ERR_INVALID_PARAMS, err));
+                }
+            }
+        }
+
+        let handler = self
+            .session_action_handler
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(handler) = handler else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_INTERNAL,
+                    "session action handler is not configured".to_owned(),
+                ),
+            );
+        };
+        match handler(SessionActRequest {
+            session_id: req.session_id,
+            idempotency_key: req.idempotency_key,
+            action,
+            payload: req.payload,
+        })
+        .await
+        {
+            Ok(receipt) => {
+                self.cache_session_act_receipt(receipt.clone());
+                JsonRpcResponse::ok(id, serde_json::to_value(receipt).unwrap_or(Value::Null))
+            }
+            Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
         }
     }
 
@@ -630,6 +1031,9 @@ impl DaemonIpcState {
         if req.method == "workspaces.revoke" {
             return self.handle_workspaces_revoke_async(id, req.params).await;
         }
+        if req.method == "session.act" {
+            return self.handle_session_act_async(id, req.params).await;
+        }
         self.handle_request_with_context(req, peer_ctx)
     }
 
@@ -700,6 +1104,7 @@ impl DaemonIpcState {
             "events.publish" => self.handle_events_publish(id, req.params),
             "events.list" => self.handle_events_list(id, req.params),
             "events.ack" => self.handle_events_ack(id, req.params),
+            "graph.snapshot" => self.handle_graph_snapshot(id),
             "audit.ingest_local" => self.handle_audit_ingest_local(id, req.params),
             other => JsonRpcResponse::err(
                 id,
@@ -1901,6 +2306,34 @@ where
             break;
         }
 
+        if !enforce_no_origin
+            && let Ok(request) = serde_json::from_str::<Value>(trimmed)
+            && request["jsonrpc"] == "2.0"
+            && request["method"] == "graph.subscribe"
+            && !has_case_insensitive_origin_key(&request)
+        {
+            let since_cursor = request["params"]
+                .get("since_cursor")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let filter: GraphSubscribeFilter = request
+                .get("params")
+                .and_then(|p| p.get("filter"))
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            read_res = stream_graph_events(
+                &state,
+                &mut reader,
+                &write_tx,
+                request["id"].clone(),
+                since_cursor,
+                filter,
+            )
+            .await;
+            break;
+        }
+
         let is_pty_attach_kind = serde_json::from_str::<Value>(trimmed)
             .ok()
             .and_then(|v| {
@@ -1971,6 +2404,106 @@ where
     let _ = pty_fwd_task.await;
     let _ = writer_task.await;
     read_res
+}
+
+fn graph_event_matches_filter(ev: &GraphPushEvent, filter: &GraphSubscribeFilter) -> bool {
+    if filter.kernels.is_empty() && filter.states.is_empty() && filter.session_ids.is_empty() {
+        return true;
+    }
+    if !filter.kernels.is_empty()
+        && let Some(k) = ev.payload.get("kernel").and_then(Value::as_str)
+        && !filter.kernels.iter().any(|want| want == k)
+    {
+        return false;
+    }
+    if !filter.states.is_empty() {
+        let exec = ev.payload.get("exec_status").and_then(Value::as_str);
+        let lc = ev.payload.get("lifecycle_state").and_then(Value::as_str);
+        if exec.is_some() || lc.is_some() {
+            let matched = filter
+                .states
+                .iter()
+                .any(|s| exec == Some(s.as_str()) || lc == Some(s.as_str()));
+            if !matched {
+                return false;
+            }
+        }
+    }
+    if !filter.session_ids.is_empty() {
+        let sid = ev
+            .payload
+            .get("session_id")
+            .or_else(|| ev.payload.get("to_session_id"))
+            .or_else(|| ev.payload.get("to_node_id"))
+            .and_then(Value::as_str);
+        if let Some(s) = sid
+            && !filter.session_ids.iter().any(|want| want == s)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Streaming NDJSON handler for `graph.subscribe`. Replays missed persisted
+/// events after `since_cursor` and then pushes live graph events until EOF.
+async fn stream_graph_events<R: AsyncBufReadExt + Unpin>(
+    state: &DaemonIpcState,
+    reader: &mut R,
+    writer: &mpsc::Sender<Vec<u8>>,
+    id: Value,
+    since_cursor: u64,
+    filter: GraphSubscribeFilter,
+) -> Result<(), String> {
+    let mut rx = state.subscribe_graph_events();
+    let (_, _, backlog) = state.query_local_task_events(since_cursor, true, None, 200);
+    for ev in backlog {
+        let push = GraphPushEvent {
+            cursor: ev.local_seq,
+            event: "session.status_changed".to_owned(),
+            payload: serde_json::to_value(&ev).unwrap_or(Value::Null),
+        };
+        if !graph_event_matches_filter(&push, &filter) {
+            continue;
+        }
+        let frame = JsonRpcResponse::ok(
+            id.clone(),
+            serde_json::to_value(&push).unwrap_or(Value::Null),
+        );
+        let mut line = serde_json::to_vec(&frame).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        if writer.send(line).await.is_err() {
+            return Ok(());
+        }
+    }
+    loop {
+        tokio::select! {
+            _ = reader.fill_buf() => return Ok(()),
+            recv = rx.recv() => {
+                match recv {
+                    Ok(ev) => {
+                        if ev.cursor <= since_cursor || !graph_event_matches_filter(&ev, &filter) {
+                            continue;
+                        }
+                        let frame = JsonRpcResponse::ok(
+                            id.clone(),
+                            serde_json::to_value(&ev).unwrap_or(Value::Null),
+                        );
+                        let mut line = serde_json::to_vec(&frame).map_err(|e| e.to_string())?;
+                        line.push(b'\n');
+                        if line.len() > MAX_IPC_LINE_BYTES {
+                            continue;
+                        }
+                        if writer.send(line).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
 }
 
 /// A dedicated authenticated socket streams changes. EOF cancels the subscription.
@@ -2182,5 +2715,15 @@ impl IpcClient {
         let params = serde_json::to_value(req)
             .map_err(|e| JsonRpcError::new(ERR_INTERNAL, e.to_string()))?;
         self.call("pool.dispatch", params).await
+    }
+
+    pub async fn graph_snapshot(&mut self) -> Result<Value, JsonRpcError> {
+        self.call("graph.snapshot", json!({})).await
+    }
+
+    pub async fn session_act(&mut self, req: &SessionActRequest) -> Result<Value, JsonRpcError> {
+        let params = serde_json::to_value(req)
+            .map_err(|e| JsonRpcError::new(ERR_INTERNAL, e.to_string()))?;
+        self.call("session.act", params).await
     }
 }

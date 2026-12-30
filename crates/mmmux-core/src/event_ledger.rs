@@ -2,12 +2,157 @@
 //! offline replay, and idempotent deduplication) using system `libsqlite3` on Unix
 //! (zero new Cargo dependencies).
 
+use crate::secret_redactor::redact_and_truncate_summary;
 use mmmux_proto::orchestration::TaskStatusEvent;
 #[cfg(all(unix, not(target_env = "musl")))]
 use mmmux_proto::orchestration::{
     StatusConfidence, TaskChannelKind, TaskEventPayloadMode, TaskExecutionStatus,
 };
+use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+/// Node kind for directed `SessionGraph` edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionNodeKind {
+    Session,
+    Webchat,
+    OnlineBot,
+    LocalBot,
+    Human,
+}
+
+impl SessionNodeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Webchat => "webchat",
+            Self::OnlineBot => "online_bot",
+            Self::LocalBot => "local_bot",
+            Self::Human => "human",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw {
+            "webchat" => Self::Webchat,
+            "online_bot" => Self::OnlineBot,
+            "local_bot" => Self::LocalBot,
+            "human" => Self::Human,
+            _ => Self::Session,
+        }
+    }
+}
+
+/// Directed edge kind connecting actors and sessions in `SessionGraph`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEdgeKind {
+    SpawnedBy,
+    ControlledBy,
+    CommunicatesWith,
+}
+
+impl SessionEdgeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SpawnedBy => "spawned_by",
+            Self::ControlledBy => "controlled_by",
+            Self::CommunicatesWith => "communicates_with",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw {
+            "controlled_by" => Self::ControlledBy,
+            "communicates_with" => Self::CommunicatesWith,
+            _ => Self::SpawnedBy,
+        }
+    }
+}
+
+/// Persistent row in `session_nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionNodeRecord {
+    pub session_id: String,
+    pub device_id: String,
+    pub kernel: String,
+    pub native_id: String,
+    #[serde(default = "default_enrollment_mode")]
+    pub enrollment_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub lifecycle_state: String,
+    pub exec_status: String,
+    pub status_confidence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_gate_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_summary: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
+}
+
+fn default_enrollment_mode() -> String {
+    "direct_enrolled".to_owned()
+}
+
+/// Persistent row in `session_edges`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEdgeRecord {
+    pub edge_id: String,
+    pub from_node_id: String,
+    pub from_node_kind: SessionNodeKind,
+    pub to_node_id: String,
+    pub to_node_kind: SessionNodeKind,
+    pub edge_kind: SessionEdgeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_json: Option<String>,
+    pub created_at_ms: u64,
+    pub last_active_at_ms: u64,
+}
+
+/// Persistent row in `session_comms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCommRecord {
+    pub comm_id: String,
+    pub local_seq: u64,
+    pub from_node_id: String,
+    pub to_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_comm_id: Option<String>,
+    pub delivery_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt_redacted: Option<String>,
+    pub payload_sha256: String,
+    pub created_at_ms: u64,
+}
+
+/// Snapshot of the `SessionGraph` persisted in SQLite.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGraphSnapshot {
+    pub cursor: u64,
+    pub nodes: Vec<SessionNodeRecord>,
+    pub edges: Vec<SessionEdgeRecord>,
+}
+
+fn sanitize_opt_summary(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| redact_and_truncate_summary(s).0)
+        .filter(|s| !s.is_empty())
+}
+
+const SESSION_GRAPH_SCHEMA_VERSION: u64 = 2;
+const META_SESSION_GRAPH_SCHEMA_VERSION: &str = "session_graph_schema_version";
 
 /// Generate an RFC 9562 UUIDv7 string using `now_ms` + CSPRNG random bits.
 pub fn generate_uuid_v7(now_ms: u64) -> String {
@@ -229,6 +374,64 @@ mod sqlite_ffi {
                      ON local_task_events (local_seq);
                  CREATE INDEX IF NOT EXISTS idx_local_task_events_unacked
                      ON local_task_events (acked, local_seq);",
+            )?;
+            ledger.exec_batch(
+                "CREATE TABLE IF NOT EXISTS session_nodes (
+                     session_id          TEXT PRIMARY KEY,
+                     device_id           TEXT NOT NULL,
+                     kernel              TEXT NOT NULL,
+                     native_id           TEXT NOT NULL,
+                     enrollment_mode     TEXT NOT NULL DEFAULT 'direct_enrolled',
+                     workspace_path_hash TEXT,
+                     workspace_label     TEXT,
+                     agent_kind          TEXT,
+                     title               TEXT,
+                     lifecycle_state     TEXT NOT NULL,
+                     exec_status         TEXT NOT NULL,
+                     status_confidence   TEXT NOT NULL,
+                     decision_gate_kind  TEXT,
+                     compact_summary     TEXT,
+                     created_at_ms       INTEGER NOT NULL,
+                     updated_at_ms       INTEGER NOT NULL,
+                     ended_at_ms         INTEGER,
+                     UNIQUE (kernel, native_id)
+                 );
+                 CREATE TABLE IF NOT EXISTS session_edges (
+                     edge_id           TEXT PRIMARY KEY,
+                     from_node_id      TEXT NOT NULL,
+                     from_node_kind    TEXT NOT NULL,
+                     to_node_id        TEXT NOT NULL,
+                     to_node_kind      TEXT NOT NULL,
+                     edge_kind         TEXT NOT NULL,
+                     metadata_json     TEXT,
+                     created_at_ms     INTEGER NOT NULL,
+                     last_active_at_ms INTEGER NOT NULL,
+                     UNIQUE (from_node_id, to_node_id, edge_kind)
+                 );
+                 CREATE TABLE IF NOT EXISTS session_comms (
+                     comm_id          TEXT PRIMARY KEY,
+                     local_seq        INTEGER NOT NULL UNIQUE,
+                     from_node_id     TEXT NOT NULL,
+                     to_session_id    TEXT NOT NULL,
+                     reply_to_comm_id TEXT,
+                     delivery_status  TEXT NOT NULL,
+                     excerpt_redacted TEXT,
+                     payload_sha256   TEXT NOT NULL,
+                     created_at_ms    INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_session_nodes_state
+                     ON session_nodes (lifecycle_state, exec_status, updated_at_ms DESC);
+                 CREATE INDEX IF NOT EXISTS idx_session_edges_to
+                     ON session_edges (to_node_id, edge_kind);
+                 CREATE INDEX IF NOT EXISTS idx_session_edges_from
+                     ON session_edges (from_node_id, edge_kind);
+                 CREATE INDEX IF NOT EXISTS idx_session_comms_target
+                     ON session_comms (to_session_id, local_seq DESC);",
+            )?;
+            ledger.ensure_session_graph_enrollment_column()?;
+            ledger.write_meta_u64(
+                META_SESSION_GRAPH_SCHEMA_VERSION,
+                SESSION_GRAPH_SCHEMA_VERSION,
             )?;
             if is_on_disk {
                 ledger.exec_batch("PRAGMA wal_autocheckpoint=250;")?;
@@ -504,6 +707,7 @@ mod sqlite_ffi {
                     "rex" => TaskChannelKind::Rex,
                     "tmux" => TaskChannelKind::Tmux,
                     "exec" => TaskChannelKind::Exec,
+                    "mm_native" => TaskChannelKind::MmNative,
                     _ => TaskChannelKind::DirectModelFuture,
                 },
                 target: Self::col_str(stmt, 9),
@@ -667,6 +871,348 @@ mod sqlite_ffi {
             Ok(())
         }
 
+        fn ensure_session_graph_enrollment_column(&self) -> Result<(), String> {
+            let stmt = self.prepare("PRAGMA table_info(session_nodes);")?;
+            let mut has_col = false;
+            loop {
+                match unsafe { sqlite3_step(stmt.0) } {
+                    SQLITE_ROW => {
+                        if Self::col_str(&stmt, 1) == "enrollment_mode" {
+                            has_col = true;
+                        }
+                    }
+                    SQLITE_DONE => break,
+                    _ => return Err(format!("table_info session_nodes: {}", self.last_err())),
+                }
+            }
+            if !has_col {
+                self.exec_batch(
+                    "ALTER TABLE session_nodes ADD COLUMN enrollment_mode TEXT NOT NULL DEFAULT 'direct_enrolled';",
+                )?;
+            }
+            Ok(())
+        }
+
+        pub fn session_graph_schema_version(&self) -> Result<Option<u64>, String> {
+            self.read_meta_u64(META_SESSION_GRAPH_SCHEMA_VERSION)
+        }
+
+        fn decode_session_node(stmt: &Stmt) -> SessionNodeRecord {
+            let ended_at_ms = if unsafe { sqlite3_column_type(stmt.0, 16) } == SQLITE_NULL {
+                None
+            } else {
+                Some(unsafe { sqlite3_column_int64(stmt.0, 16) } as u64)
+            };
+            SessionNodeRecord {
+                session_id: Self::col_str(stmt, 0),
+                device_id: Self::col_str(stmt, 1),
+                kernel: Self::col_str(stmt, 2),
+                native_id: Self::col_str(stmt, 3),
+                enrollment_mode: Self::col_str(stmt, 4),
+                workspace_path_hash: Self::col_opt_str(stmt, 5),
+                workspace_label: Self::col_opt_str(stmt, 6),
+                agent_kind: Self::col_opt_str(stmt, 7),
+                title: Self::col_opt_str(stmt, 8),
+                lifecycle_state: Self::col_str(stmt, 9),
+                exec_status: Self::col_str(stmt, 10),
+                status_confidence: Self::col_str(stmt, 11),
+                decision_gate_kind: Self::col_opt_str(stmt, 12),
+                compact_summary: Self::col_opt_str(stmt, 13),
+                created_at_ms: unsafe { sqlite3_column_int64(stmt.0, 14) } as u64,
+                updated_at_ms: unsafe { sqlite3_column_int64(stmt.0, 15) } as u64,
+                ended_at_ms,
+            }
+        }
+
+        fn decode_session_edge(stmt: &Stmt) -> SessionEdgeRecord {
+            SessionEdgeRecord {
+                edge_id: Self::col_str(stmt, 0),
+                from_node_id: Self::col_str(stmt, 1),
+                from_node_kind: SessionNodeKind::from_db_str(&Self::col_str(stmt, 2)),
+                to_node_id: Self::col_str(stmt, 3),
+                to_node_kind: SessionNodeKind::from_db_str(&Self::col_str(stmt, 4)),
+                edge_kind: SessionEdgeKind::from_db_str(&Self::col_str(stmt, 5)),
+                metadata_json: Self::col_opt_str(stmt, 6),
+                created_at_ms: unsafe { sqlite3_column_int64(stmt.0, 7) } as u64,
+                last_active_at_ms: unsafe { sqlite3_column_int64(stmt.0, 8) } as u64,
+            }
+        }
+
+        fn decode_session_comm(stmt: &Stmt) -> SessionCommRecord {
+            SessionCommRecord {
+                comm_id: Self::col_str(stmt, 0),
+                local_seq: unsafe { sqlite3_column_int64(stmt.0, 1) } as u64,
+                from_node_id: Self::col_str(stmt, 2),
+                to_session_id: Self::col_str(stmt, 3),
+                reply_to_comm_id: Self::col_opt_str(stmt, 4),
+                delivery_status: Self::col_str(stmt, 5),
+                excerpt_redacted: Self::col_opt_str(stmt, 6),
+                payload_sha256: Self::col_str(stmt, 7),
+                created_at_ms: unsafe { sqlite3_column_int64(stmt.0, 8) } as u64,
+            }
+        }
+
+        /// Upsert a session node in `session_nodes`. `compact_summary` is always redacted and capped to <= 280B.
+        pub fn upsert_session_node(&mut self, node: &SessionNodeRecord) -> Result<(), String> {
+            let safe_summary = sanitize_opt_summary(node.compact_summary.as_deref());
+            let enrollment_mode = if node.enrollment_mode.trim().is_empty() {
+                "direct_enrolled"
+            } else {
+                node.enrollment_mode.trim()
+            };
+            let stmt = self.prepare(
+                "INSERT INTO session_nodes (
+                    session_id, device_id, kernel, native_id, enrollment_mode,
+                    workspace_path_hash, workspace_label, agent_kind, title,
+                    lifecycle_state, exec_status, status_confidence,
+                    decision_gate_kind, compact_summary,
+                    created_at_ms, updated_at_ms, ended_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                    device_id = excluded.device_id,
+                    kernel = excluded.kernel,
+                    native_id = excluded.native_id,
+                    enrollment_mode = excluded.enrollment_mode,
+                    workspace_path_hash = excluded.workspace_path_hash,
+                    workspace_label = excluded.workspace_label,
+                    agent_kind = excluded.agent_kind,
+                    title = excluded.title,
+                    lifecycle_state = excluded.lifecycle_state,
+                    exec_status = excluded.exec_status,
+                    status_confidence = excluded.status_confidence,
+                    decision_gate_kind = excluded.decision_gate_kind,
+                    compact_summary = excluded.compact_summary,
+                    updated_at_ms = excluded.updated_at_ms,
+                    ended_at_ms = excluded.ended_at_ms",
+            )?;
+            Self::bind_text(&stmt, 1, &node.session_id)?;
+            Self::bind_text(&stmt, 2, &node.device_id)?;
+            Self::bind_text(&stmt, 3, &node.kernel)?;
+            Self::bind_text(&stmt, 4, &node.native_id)?;
+            Self::bind_text(&stmt, 5, enrollment_mode)?;
+            Self::bind_opt_text(&stmt, 6, node.workspace_path_hash.as_deref())?;
+            Self::bind_opt_text(&stmt, 7, node.workspace_label.as_deref())?;
+            Self::bind_opt_text(&stmt, 8, node.agent_kind.as_deref())?;
+            Self::bind_opt_text(&stmt, 9, node.title.as_deref())?;
+            Self::bind_text(&stmt, 10, &node.lifecycle_state)?;
+            Self::bind_text(&stmt, 11, &node.exec_status)?;
+            Self::bind_text(&stmt, 12, &node.status_confidence)?;
+            Self::bind_opt_text(&stmt, 13, node.decision_gate_kind.as_deref())?;
+            Self::bind_opt_text(&stmt, 14, safe_summary.as_deref())?;
+            unsafe {
+                sqlite3_bind_int64(stmt.0, 15, node.created_at_ms as i64);
+                sqlite3_bind_int64(stmt.0, 16, node.updated_at_ms as i64);
+                match node.ended_at_ms {
+                    Some(ms) => sqlite3_bind_int64(stmt.0, 17, ms as i64),
+                    None => sqlite3_bind_null(stmt.0, 17),
+                };
+            }
+            if unsafe { sqlite3_step(stmt.0) } != SQLITE_DONE {
+                return Err(format!("upsert session_nodes: {}", self.last_err()));
+            }
+            Ok(())
+        }
+
+        pub fn get_session_node(
+            &self,
+            session_id: &str,
+        ) -> Result<Option<SessionNodeRecord>, String> {
+            let stmt = self.prepare(
+                "SELECT session_id, device_id, kernel, native_id, enrollment_mode,
+                        workspace_path_hash, workspace_label, agent_kind, title,
+                        lifecycle_state, exec_status, status_confidence,
+                        decision_gate_kind, compact_summary,
+                        created_at_ms, updated_at_ms, ended_at_ms
+                 FROM session_nodes WHERE session_id = ?1",
+            )?;
+            Self::bind_text(&stmt, 1, session_id)?;
+            match unsafe { sqlite3_step(stmt.0) } {
+                SQLITE_ROW => Ok(Some(Self::decode_session_node(&stmt))),
+                SQLITE_DONE => Ok(None),
+                _ => Err(format!("get_session_node: {}", self.last_err())),
+            }
+        }
+
+        pub fn list_session_nodes(
+            &self,
+            kernel_filter: Option<&str>,
+            state_filter: Option<&str>,
+        ) -> Result<Vec<SessionNodeRecord>, String> {
+            let stmt = self.prepare(
+                "SELECT session_id, device_id, kernel, native_id, enrollment_mode,
+                        workspace_path_hash, workspace_label, agent_kind, title,
+                        lifecycle_state, exec_status, status_confidence,
+                        decision_gate_kind, compact_summary,
+                        created_at_ms, updated_at_ms, ended_at_ms
+                 FROM session_nodes
+                 WHERE (?1 IS NULL OR kernel = ?1)
+                   AND (?2 IS NULL OR lifecycle_state = ?2 OR exec_status = ?2)
+                 ORDER BY updated_at_ms DESC",
+            )?;
+            Self::bind_opt_text(&stmt, 1, kernel_filter)?;
+            Self::bind_opt_text(&stmt, 2, state_filter)?;
+            let mut out = Vec::new();
+            loop {
+                match unsafe { sqlite3_step(stmt.0) } {
+                    SQLITE_ROW => out.push(Self::decode_session_node(&stmt)),
+                    SQLITE_DONE => break,
+                    _ => return Err(format!("list_session_nodes: {}", self.last_err())),
+                }
+            }
+            Ok(out)
+        }
+
+        pub fn upsert_session_edge(&mut self, edge: &SessionEdgeRecord) -> Result<(), String> {
+            let stmt = self.prepare(
+                "INSERT INTO session_edges (
+                    edge_id, from_node_id, from_node_kind, to_node_id, to_node_kind,
+                    edge_kind, metadata_json, created_at_ms, last_active_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(from_node_id, to_node_id, edge_kind) DO UPDATE SET
+                    metadata_json = excluded.metadata_json,
+                    last_active_at_ms = excluded.last_active_at_ms",
+            )?;
+            Self::bind_text(&stmt, 1, &edge.edge_id)?;
+            Self::bind_text(&stmt, 2, &edge.from_node_id)?;
+            Self::bind_text(&stmt, 3, edge.from_node_kind.as_str())?;
+            Self::bind_text(&stmt, 4, &edge.to_node_id)?;
+            Self::bind_text(&stmt, 5, edge.to_node_kind.as_str())?;
+            Self::bind_text(&stmt, 6, edge.edge_kind.as_str())?;
+            Self::bind_opt_text(&stmt, 7, edge.metadata_json.as_deref())?;
+            unsafe {
+                sqlite3_bind_int64(stmt.0, 8, edge.created_at_ms as i64);
+                sqlite3_bind_int64(stmt.0, 9, edge.last_active_at_ms as i64);
+            }
+            if unsafe { sqlite3_step(stmt.0) } != SQLITE_DONE {
+                return Err(format!("upsert session_edges: {}", self.last_err()));
+            }
+            Ok(())
+        }
+
+        pub fn list_session_edges(
+            &self,
+            node_id: Option<&str>,
+            edge_kind: Option<SessionEdgeKind>,
+        ) -> Result<Vec<SessionEdgeRecord>, String> {
+            let stmt = self.prepare(
+                "SELECT edge_id, from_node_id, from_node_kind, to_node_id, to_node_kind,
+                        edge_kind, metadata_json, created_at_ms, last_active_at_ms
+                 FROM session_edges
+                 WHERE (?1 IS NULL OR from_node_id = ?1 OR to_node_id = ?1)
+                   AND (?2 IS NULL OR edge_kind = ?2)
+                 ORDER BY last_active_at_ms DESC",
+            )?;
+            Self::bind_opt_text(&stmt, 1, node_id)?;
+            Self::bind_opt_text(&stmt, 2, edge_kind.map(SessionEdgeKind::as_str))?;
+            let mut out = Vec::new();
+            loop {
+                match unsafe { sqlite3_step(stmt.0) } {
+                    SQLITE_ROW => out.push(Self::decode_session_edge(&stmt)),
+                    SQLITE_DONE => break,
+                    _ => return Err(format!("list_session_edges: {}", self.last_err())),
+                }
+            }
+            Ok(out)
+        }
+
+        /// Upsert a spawned session node and, if `parent_session_id` is provided,
+        /// automatically create a `spawned_by` edge (`parent -> child`).
+        pub fn record_spawned_session(
+            &mut self,
+            node: &SessionNodeRecord,
+            parent_session_id: Option<&str>,
+            now_ms: u64,
+        ) -> Result<Option<SessionEdgeRecord>, String> {
+            self.upsert_session_node(node)?;
+            let Some(parent) = parent_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Ok(None);
+            };
+            let edge = SessionEdgeRecord {
+                edge_id: generate_uuid_v7(now_ms),
+                from_node_id: parent.to_owned(),
+                from_node_kind: SessionNodeKind::Session,
+                to_node_id: node.session_id.clone(),
+                to_node_kind: SessionNodeKind::Session,
+                edge_kind: SessionEdgeKind::SpawnedBy,
+                metadata_json: None,
+                created_at_ms: now_ms,
+                last_active_at_ms: now_ms,
+            };
+            self.upsert_session_edge(&edge)?;
+            Ok(Some(edge))
+        }
+
+        pub fn append_session_comm(&mut self, comm: &SessionCommRecord) -> Result<bool, String> {
+            let safe_excerpt = sanitize_opt_summary(comm.excerpt_redacted.as_deref());
+            let stmt = self.prepare(
+                "INSERT INTO session_comms (
+                    comm_id, local_seq, from_node_id, to_session_id, reply_to_comm_id,
+                    delivery_status, excerpt_redacted, payload_sha256, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(comm_id) DO NOTHING",
+            )?;
+            Self::bind_text(&stmt, 1, &comm.comm_id)?;
+            unsafe { sqlite3_bind_int64(stmt.0, 2, comm.local_seq as i64) };
+            Self::bind_text(&stmt, 3, &comm.from_node_id)?;
+            Self::bind_text(&stmt, 4, &comm.to_session_id)?;
+            Self::bind_opt_text(&stmt, 5, comm.reply_to_comm_id.as_deref())?;
+            Self::bind_text(&stmt, 6, &comm.delivery_status)?;
+            Self::bind_opt_text(&stmt, 7, safe_excerpt.as_deref())?;
+            Self::bind_text(&stmt, 8, &comm.payload_sha256)?;
+            unsafe { sqlite3_bind_int64(stmt.0, 9, comm.created_at_ms as i64) };
+            if unsafe { sqlite3_step(stmt.0) } != SQLITE_DONE {
+                return Err(format!("insert session_comms: {}", self.last_err()));
+            }
+            Ok(self.changes_count()? > 0)
+        }
+
+        pub fn query_session_comms_since(
+            &self,
+            since_seq: u64,
+            limit: usize,
+        ) -> Result<Vec<SessionCommRecord>, String> {
+            let stmt = self.prepare(
+                "SELECT comm_id, local_seq, from_node_id, to_session_id, reply_to_comm_id,
+                        delivery_status, excerpt_redacted, payload_sha256, created_at_ms
+                 FROM session_comms
+                 WHERE local_seq > ?1
+                 ORDER BY local_seq ASC
+                 LIMIT ?2",
+            )?;
+            unsafe {
+                sqlite3_bind_int64(stmt.0, 1, since_seq as i64);
+                sqlite3_bind_int64(stmt.0, 2, limit.clamp(1, 500) as i64);
+            }
+            let mut out = Vec::new();
+            loop {
+                match unsafe { sqlite3_step(stmt.0) } {
+                    SQLITE_ROW => out.push(Self::decode_session_comm(&stmt)),
+                    SQLITE_DONE => break,
+                    _ => return Err(format!("query_session_comms_since: {}", self.last_err())),
+                }
+            }
+            Ok(out)
+        }
+
+        pub fn max_session_comm_seq(&self) -> Result<u64, String> {
+            let stmt = self.prepare("SELECT COALESCE(MAX(local_seq), 0) FROM session_comms")?;
+            if unsafe { sqlite3_step(stmt.0) } != SQLITE_ROW {
+                return Err(format!("max_session_comm_seq: {}", self.last_err()));
+            }
+            Ok(unsafe { sqlite3_column_int64(stmt.0, 0) }.max(0) as u64)
+        }
+
+        pub fn graph_snapshot(&self) -> Result<SessionGraphSnapshot, String> {
+            let cursor = self.max_local_seq()?.max(self.max_session_comm_seq()?);
+            let nodes = self.list_session_nodes(None, None)?;
+            let edges = self.list_session_edges(None, None)?;
+            Ok(SessionGraphSnapshot {
+                cursor,
+                nodes,
+                edges,
+            })
+        }
+
         pub fn ack_event(&mut self, event_id: &str) -> Result<bool, String> {
             let stmt =
                 self.prepare("UPDATE local_task_events SET acked = 1 WHERE event_id = ?1")?;
@@ -691,6 +1237,10 @@ mod sqlite_ffi {
         events: Vec<(TaskStatusEvent, bool)>,
         seen: BTreeSet<String>,
         last_maintenance_ms: Option<u64>,
+        nodes: std::collections::BTreeMap<String, SessionNodeRecord>,
+        edges: Vec<SessionEdgeRecord>,
+        comms: Vec<SessionCommRecord>,
+        seen_comms: BTreeSet<String>,
     }
 
     impl SqliteEventLedger {
@@ -699,6 +1249,144 @@ mod sqlite_ffi {
                 events: Vec::new(),
                 seen: BTreeSet::new(),
                 last_maintenance_ms: None,
+                nodes: std::collections::BTreeMap::new(),
+                edges: Vec::new(),
+                comms: Vec::new(),
+                seen_comms: BTreeSet::new(),
+            })
+        }
+
+        pub fn session_graph_schema_version(&self) -> Result<Option<u64>, String> {
+            Ok(Some(SESSION_GRAPH_SCHEMA_VERSION))
+        }
+
+        pub fn upsert_session_node(&mut self, node: &SessionNodeRecord) -> Result<(), String> {
+            let mut sanitized = node.clone();
+            sanitized.compact_summary = sanitize_opt_summary(node.compact_summary.as_deref());
+            if sanitized.enrollment_mode.trim().is_empty() {
+                sanitized.enrollment_mode = "direct_enrolled".to_owned();
+            }
+            self.nodes.insert(sanitized.session_id.clone(), sanitized);
+            Ok(())
+        }
+
+        pub fn get_session_node(
+            &self,
+            session_id: &str,
+        ) -> Result<Option<SessionNodeRecord>, String> {
+            Ok(self.nodes.get(session_id).cloned())
+        }
+
+        pub fn list_session_nodes(
+            &self,
+            kernel_filter: Option<&str>,
+            state_filter: Option<&str>,
+        ) -> Result<Vec<SessionNodeRecord>, String> {
+            let mut out: Vec<SessionNodeRecord> = self
+                .nodes
+                .values()
+                .filter(|n| kernel_filter.is_none_or(|k| n.kernel == k))
+                .filter(|n| {
+                    state_filter.is_none_or(|s| n.lifecycle_state == s || n.exec_status == s)
+                })
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+            Ok(out)
+        }
+
+        pub fn upsert_session_edge(&mut self, edge: &SessionEdgeRecord) -> Result<(), String> {
+            if let Some(existing) = self.edges.iter_mut().find(|e| {
+                e.from_node_id == edge.from_node_id
+                    && e.to_node_id == edge.to_node_id
+                    && e.edge_kind == edge.edge_kind
+            }) {
+                existing.metadata_json = edge.metadata_json.clone();
+                existing.last_active_at_ms = edge.last_active_at_ms;
+            } else {
+                self.edges.push(edge.clone());
+            }
+            Ok(())
+        }
+
+        pub fn list_session_edges(
+            &self,
+            node_id: Option<&str>,
+            edge_kind: Option<SessionEdgeKind>,
+        ) -> Result<Vec<SessionEdgeRecord>, String> {
+            let mut out: Vec<SessionEdgeRecord> = self
+                .edges
+                .iter()
+                .filter(|e| node_id.is_none_or(|id| e.from_node_id == id || e.to_node_id == id))
+                .filter(|e| edge_kind.is_none_or(|k| e.edge_kind == k))
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| b.last_active_at_ms.cmp(&a.last_active_at_ms));
+            Ok(out)
+        }
+
+        pub fn record_spawned_session(
+            &mut self,
+            node: &SessionNodeRecord,
+            parent_session_id: Option<&str>,
+            now_ms: u64,
+        ) -> Result<Option<SessionEdgeRecord>, String> {
+            self.upsert_session_node(node)?;
+            let Some(parent) = parent_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Ok(None);
+            };
+            let edge = SessionEdgeRecord {
+                edge_id: generate_uuid_v7(now_ms),
+                from_node_id: parent.to_owned(),
+                from_node_kind: SessionNodeKind::Session,
+                to_node_id: node.session_id.clone(),
+                to_node_kind: SessionNodeKind::Session,
+                edge_kind: SessionEdgeKind::SpawnedBy,
+                metadata_json: None,
+                created_at_ms: now_ms,
+                last_active_at_ms: now_ms,
+            };
+            self.upsert_session_edge(&edge)?;
+            Ok(Some(edge))
+        }
+
+        pub fn append_session_comm(&mut self, comm: &SessionCommRecord) -> Result<bool, String> {
+            if !self.seen_comms.insert(comm.comm_id.clone()) {
+                return Ok(false);
+            }
+            let mut sanitized = comm.clone();
+            sanitized.excerpt_redacted = sanitize_opt_summary(comm.excerpt_redacted.as_deref());
+            self.comms.push(sanitized);
+            self.comms.sort_by_key(|c| c.local_seq);
+            Ok(true)
+        }
+
+        pub fn query_session_comms_since(
+            &self,
+            since_seq: u64,
+            limit: usize,
+        ) -> Result<Vec<SessionCommRecord>, String> {
+            Ok(self
+                .comms
+                .iter()
+                .filter(|c| c.local_seq > since_seq)
+                .cloned()
+                .take(limit.clamp(1, 500))
+                .collect())
+        }
+
+        pub fn max_session_comm_seq(&self) -> Result<u64, String> {
+            Ok(self.comms.iter().map(|c| c.local_seq).max().unwrap_or(0))
+        }
+
+        pub fn graph_snapshot(&self) -> Result<SessionGraphSnapshot, String> {
+            let cursor = self.max_local_seq()?.max(self.max_session_comm_seq()?);
+            let nodes = self.list_session_nodes(None, None)?;
+            let edges = self.list_session_edges(None, None)?;
+            Ok(SessionGraphSnapshot {
+                cursor,
+                nodes,
+                edges,
             })
         }
 

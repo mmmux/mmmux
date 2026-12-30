@@ -12,6 +12,7 @@ pub enum BackendAdapterKind {
     Herdr,
     Rex,
     Tmux,
+    MmNative,
     DirectModelFuture,
 }
 
@@ -21,6 +22,7 @@ impl BackendAdapterKind {
             Self::Herdr => "hc",
             Self::Rex => "rex",
             Self::Tmux => "tmux",
+            Self::MmNative => "mm_native",
             Self::DirectModelFuture => "direct_model_future",
         }
     }
@@ -30,6 +32,9 @@ impl BackendAdapterKind {
             Self::Herdr => "structured pane IPC, <hc from=...> peer routing, and native Herdr tabs",
             Self::Rex => "persistent session tree and fast local PTY multiplexing",
             Self::Tmux => "ubiquitous Unix headless panes and attach/capture compatibility",
+            Self::MmNative => {
+                "built-in mmmuxd PTY and background exec host with zero external dependencies"
+            }
             Self::DirectModelFuture => "direct BYOK or subscription-credit streaming without TUI",
         }
     }
@@ -380,6 +385,7 @@ pub enum TaskChannelKind {
     Rex,
     Tmux,
     Exec,
+    MmNative,
     DirectModelFuture,
 }
 
@@ -391,6 +397,7 @@ impl TaskChannelKind {
             Self::Rex => "rex",
             Self::Tmux => "tmux",
             Self::Exec => "exec",
+            Self::MmNative => "mm_native",
             Self::DirectModelFuture => "direct_model_future",
         }
     }

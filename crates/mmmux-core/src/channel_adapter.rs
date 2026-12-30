@@ -676,6 +676,31 @@ struct MonitoredTargetState {
     completed_turns: BTreeSet<String>,
 }
 
+/// Map a [`crate::session_kernel::KernelKind`] to its wire [`TaskChannelKind`].
+pub const fn kernel_to_task_channel(kind: crate::session_kernel::KernelKind) -> TaskChannelKind {
+    match kind {
+        crate::session_kernel::KernelKind::HerdrCore => TaskChannelKind::Hc,
+        crate::session_kernel::KernelKind::Rex => TaskChannelKind::Rex,
+        crate::session_kernel::KernelKind::Tmux => TaskChannelKind::Tmux,
+        crate::session_kernel::KernelKind::MmNative => TaskChannelKind::MmNative,
+    }
+}
+
+/// Map a [`TaskChannelKind`] back to a [`crate::session_kernel::KernelKind`] when applicable.
+pub const fn task_channel_to_kernel(
+    kind: TaskChannelKind,
+) -> Option<crate::session_kernel::KernelKind> {
+    match kind {
+        TaskChannelKind::Herdr | TaskChannelKind::Hc => {
+            Some(crate::session_kernel::KernelKind::HerdrCore)
+        }
+        TaskChannelKind::Rex => Some(crate::session_kernel::KernelKind::Rex),
+        TaskChannelKind::Tmux => Some(crate::session_kernel::KernelKind::Tmux),
+        TaskChannelKind::MmNative => Some(crate::session_kernel::KernelKind::MmNative),
+        TaskChannelKind::Exec | TaskChannelKind::DirectModelFuture => None,
+    }
+}
+
 /// Stateful transition-only monitor enforcing:
 /// - `poll_interval_ms` clamped to `5..=10s`
 /// - zero events when status stays unchanged

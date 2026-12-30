@@ -773,6 +773,15 @@ fn orchestration_contracts_and_canonical_mmmux_pro18_authz_parity() {
     );
     assert_eq!(BackendAdapterKind::Rex.as_str(), "rex");
     assert_eq!(BackendAdapterKind::Tmux.as_str(), "tmux");
+    assert_eq!(BackendAdapterKind::MmNative.as_str(), "mm_native");
+    assert_eq!(
+        serde_json::to_string(&BackendAdapterKind::MmNative).unwrap(),
+        "\"mm_native\""
+    );
+    assert_eq!(
+        serde_json::from_str::<BackendAdapterKind>("\"mm_native\"").unwrap(),
+        BackendAdapterKind::MmNative
+    );
     assert!(!RunLifecycleState::Active.is_terminal());
     assert!(!RunLifecycleState::Blocked.is_terminal());
     assert!(RunLifecycleState::Blocked.requires_human_or_gate());
@@ -948,6 +957,23 @@ fn orchestration_contracts_and_canonical_mmmux_pro18_authz_parity() {
     let decoded_kind: TaskChannelKind = serde_json::from_str("\"exec\"").unwrap();
     assert_eq!(decoded_kind, TaskChannelKind::Exec);
     assert!(exec_ev.validate().is_ok());
+
+    let native_ev = TaskStatusEvent {
+        channel: TaskChannelKind::MmNative,
+        target: "mm_native:pty_1".to_owned(),
+        task_id: "mm_native:pty_1".to_owned(),
+        ..ev.clone()
+    };
+    assert_eq!(TaskChannelKind::MmNative.as_str(), "mm_native");
+    assert_eq!(
+        serde_json::to_string(&TaskChannelKind::MmNative).unwrap(),
+        "\"mm_native\""
+    );
+    assert_eq!(
+        serde_json::from_str::<TaskChannelKind>("\"mm_native\"").unwrap(),
+        TaskChannelKind::MmNative
+    );
+    assert!(native_ev.validate().is_ok());
 
     let wait_resp = TaskWaitResponse {
         outcome: TaskWaitOutcome::StillRunning,
