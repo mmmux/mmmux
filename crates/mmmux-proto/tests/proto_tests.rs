@@ -1,5 +1,8 @@
 use ed25519_dalek::SigningKey;
-use mmmux_proto::authz::{AuthzDecision, authorize_tool_entitlement};
+use mmmux_proto::authz::{
+    AuthzDecision, authorize_tool_entitlement, required_capabilities_for_tool,
+    required_capability_for_tool,
+};
 use mmmux_proto::entitlement::{
     Capability, EntitlementKeyring, EntitlementTicket, PlanTier, sign_ticket, verify_ticket,
 };
@@ -227,6 +230,79 @@ fn pro18_exec_read_git_identity_and_unknown_tool_rejection() {
     ));
     assert_eq!(
         authorize_tool_entitlement(&pro, "mmmux_exec_read", &json!({})),
+        AuthzDecision::Allowed
+    );
+
+    // mmmux_inspect escalates capabilities based on include_tail_lines and include_git.
+    assert_eq!(
+        required_capabilities_for_tool("mmmux_inspect", &json!({})),
+        Some(vec![Capability::InspectDevices])
+    );
+    assert_eq!(
+        required_capability_for_tool("mmmux_inspect", &json!({ "include_tail_lines": 10 })),
+        Some(Capability::ReadFs)
+    );
+    assert_eq!(
+        required_capabilities_for_tool("mmmux_inspect", &json!({ "include_tail_lines": 10 })),
+        Some(vec![Capability::ReadFs])
+    );
+    assert_eq!(
+        required_capability_for_tool("mmmux_inspect", &json!({ "include_git": true })),
+        Some(Capability::ReadGit)
+    );
+    assert_eq!(
+        required_capabilities_for_tool(
+            "mmmux_inspect",
+            &json!({ "include_tail_lines": 10, "include_git": true })
+        ),
+        Some(vec![Capability::ReadFs, Capability::ReadGit])
+    );
+    let mut read_fs_only = free.clone();
+    read_fs_only.capabilities = [Capability::InspectDevices, Capability::ReadFs]
+        .into_iter()
+        .collect();
+    let mut read_git_only = free.clone();
+    read_git_only.capabilities = [Capability::InspectDevices, Capability::ReadGit]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        authorize_tool_entitlement(
+            &read_fs_only,
+            "mmmux_inspect",
+            &json!({ "include_tail_lines": 5 })
+        ),
+        AuthzDecision::Allowed
+    );
+    assert!(matches!(
+        authorize_tool_entitlement(
+            &read_fs_only,
+            "mmmux_inspect",
+            &json!({ "include_tail_lines": 5, "include_git": true })
+        ),
+        AuthzDecision::UpgradeRequired(p) if p.required_capability == Capability::ReadGit
+    ));
+    assert_eq!(
+        authorize_tool_entitlement(
+            &read_git_only,
+            "mmmux_inspect",
+            &json!({ "include_git": true })
+        ),
+        AuthzDecision::Allowed
+    );
+    assert!(matches!(
+        authorize_tool_entitlement(
+            &read_git_only,
+            "mmmux_inspect",
+            &json!({ "include_tail_lines": 5, "include_git": true })
+        ),
+        AuthzDecision::UpgradeRequired(p) if p.required_capability == Capability::ReadFs
+    ));
+    assert_eq!(
+        authorize_tool_entitlement(
+            &pro,
+            "mmmux_inspect",
+            &json!({ "include_tail_lines": 5, "include_git": true })
+        ),
         AuthzDecision::Allowed
     );
 
@@ -857,6 +933,21 @@ fn orchestration_contracts_and_canonical_mmmux_pro18_authz_parity() {
         ..ev.clone()
     };
     assert!(too_long.validate().is_err());
+
+    let exec_ev = TaskStatusEvent {
+        channel: TaskChannelKind::Exec,
+        target: "bg_1_1".to_owned(),
+        task_id: "bg_1_1".to_owned(),
+        ..ev.clone()
+    };
+    assert_eq!(TaskChannelKind::Exec.as_str(), "exec");
+    assert_eq!(
+        serde_json::to_string(&TaskChannelKind::Exec).unwrap(),
+        "\"exec\""
+    );
+    let decoded_kind: TaskChannelKind = serde_json::from_str("\"exec\"").unwrap();
+    assert_eq!(decoded_kind, TaskChannelKind::Exec);
+    assert!(exec_ev.validate().is_ok());
 
     let wait_resp = TaskWaitResponse {
         outcome: TaskWaitOutcome::StillRunning,

@@ -143,9 +143,8 @@ pub fn required_capability_for_tool(tool_name: &str, args: &Value) -> Option<Cap
         "dispatch_agent" => Some(Capability::DispatchAgent),
 
         // Pro 18-Tool Read-Only
-        "mmmux_devices" | "mmmux_inspect" | "mmmux_methods" | "mmmux_since" => {
-            Some(Capability::InspectDevices)
-        }
+        "mmmux_devices" | "mmmux_methods" | "mmmux_since" => Some(Capability::InspectDevices),
+        "mmmux_inspect" => classify_inspect_capabilities(args).into_iter().next(),
         "mmmux_fs_list" | "mmmux_fs_read" | "mmmux_fs_grep" | "mmmux_fs_image" => {
             Some(Capability::ReadFs)
         }
@@ -169,21 +168,55 @@ pub fn required_capability_for_tool(tool_name: &str, args: &Value) -> Option<Cap
     }
 }
 
+/// Determine **all** capabilities required for a tool call.
+///
+/// For `mmmux_inspect`, requesting `include_tail_lines > 0` requires `ReadFs`
+/// and requesting `include_git == true` requires `ReadGit`; supplying both
+/// requires both capabilities. Unknown tools return `None` so callers fail closed.
+pub fn required_capabilities_for_tool(tool_name: &str, args: &Value) -> Option<Vec<Capability>> {
+    match tool_name {
+        "mmmux_inspect" => Some(classify_inspect_capabilities(args)),
+        _ => required_capability_for_tool(tool_name, args).map(|cap| vec![cap]),
+    }
+}
+
+fn classify_inspect_capabilities(args: &Value) -> Vec<Capability> {
+    let wants_tail = args
+        .get("include_tail_lines")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0);
+    let wants_git = args.get("include_git").and_then(Value::as_bool) == Some(true);
+    let mut caps = Vec::new();
+    if wants_tail {
+        caps.push(Capability::ReadFs);
+    }
+    if wants_git {
+        caps.push(Capability::ReadGit);
+    }
+    if caps.is_empty() {
+        caps.push(Capability::InspectDevices);
+    }
+    caps
+}
+
 /// Authorize a tool call against a verified [`EntitlementTicket`].
 pub fn authorize_tool_entitlement(
     ticket: &EntitlementTicket,
     tool_name: &str,
     args: &Value,
 ) -> AuthzDecision {
-    let Some(required) = required_capability_for_tool(tool_name, args) else {
+    let Some(required) = required_capabilities_for_tool(tool_name, args) else {
         return AuthzDecision::UnknownTool {
             tool_name: tool_name.to_owned(),
         };
     };
-    if ticket.has_capability(required) {
-        AuthzDecision::Allowed
+    if let Some(missing) = required
+        .into_iter()
+        .find(|cap| !ticket.has_capability(*cap))
+    {
+        AuthzDecision::UpgradeRequired(UpgradeRequiredPayload::for_capability(missing))
     } else {
-        AuthzDecision::UpgradeRequired(UpgradeRequiredPayload::for_capability(required))
+        AuthzDecision::Allowed
     }
 }
 
@@ -198,7 +231,7 @@ pub fn authorize_tool_for_ingress(
     tool_name: &str,
     args: &Value,
 ) -> AuthzDecision {
-    let Some(required) = required_capability_for_tool(tool_name, args) else {
+    let Some(required) = required_capabilities_for_tool(tool_name, args) else {
         return AuthzDecision::UnknownTool {
             tool_name: tool_name.to_owned(),
         };
@@ -208,13 +241,15 @@ pub fn authorize_tool_for_ingress(
     }
     match authority {
         IngressAuthority::HostedCloudRelay { tenant_id, .. } => {
-            if let Some(t) = ticket
-                && t.tenant_id == *tenant_id
-                && t.has_capability(required)
-            {
-                AuthzDecision::Allowed
+            let Some(t) = ticket.filter(|t| t.tenant_id == *tenant_id) else {
+                return AuthzDecision::UpgradeRequired(UpgradeRequiredPayload::for_capability(
+                    required[0],
+                ));
+            };
+            if let Some(missing) = required.into_iter().find(|cap| !t.has_capability(*cap)) {
+                AuthzDecision::UpgradeRequired(UpgradeRequiredPayload::for_capability(missing))
             } else {
-                AuthzDecision::UpgradeRequired(UpgradeRequiredPayload::for_capability(required))
+                AuthzDecision::Allowed
             }
         }
         _ => AuthzDecision::Allowed,
@@ -230,7 +265,7 @@ pub fn authorize_tool_for_ingress_at(
     args: &Value,
     now_unix_sec: u64,
 ) -> AuthzDecision {
-    let Some(required) = required_capability_for_tool(tool_name, args) else {
+    let Some(required) = required_capabilities_for_tool(tool_name, args) else {
         return AuthzDecision::UnknownTool {
             tool_name: tool_name.to_owned(),
         };
@@ -240,14 +275,17 @@ pub fn authorize_tool_for_ingress_at(
     }
     match authority {
         IngressAuthority::HostedCloudRelay { tenant_id, .. } => {
-            if let Some(t) = ticket
-                && t.tenant_id == *tenant_id
-                && t.is_active_at(now_unix_sec)
-                && t.has_capability(required)
-            {
-                AuthzDecision::Allowed
+            let Some(t) =
+                ticket.filter(|t| t.tenant_id == *tenant_id && t.is_active_at(now_unix_sec))
+            else {
+                return AuthzDecision::UpgradeRequired(UpgradeRequiredPayload::for_capability(
+                    required[0],
+                ));
+            };
+            if let Some(missing) = required.into_iter().find(|cap| !t.has_capability(*cap)) {
+                AuthzDecision::UpgradeRequired(UpgradeRequiredPayload::for_capability(missing))
             } else {
-                AuthzDecision::UpgradeRequired(UpgradeRequiredPayload::for_capability(required))
+                AuthzDecision::Allowed
             }
         }
         _ => AuthzDecision::Allowed,

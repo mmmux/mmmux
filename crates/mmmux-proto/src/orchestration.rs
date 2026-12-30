@@ -379,6 +379,7 @@ pub enum TaskChannelKind {
     Hc,
     Rex,
     Tmux,
+    Exec,
     DirectModelFuture,
 }
 
@@ -389,6 +390,7 @@ impl TaskChannelKind {
             Self::Hc => "hc",
             Self::Rex => "rex",
             Self::Tmux => "tmux",
+            Self::Exec => "exec",
             Self::DirectModelFuture => "direct_model_future",
         }
     }

@@ -1169,6 +1169,181 @@ impl ResidentDirectPoolPort for HostCrossDevicePoolAdapter {
 }
 
 /// Tracked background `run_command` entry scoped by `(tenant_id, session_epoch, caller_principal)`.
+pub const MAX_COMPLETED_BG_COMMANDS: usize = 32;
+pub const COMPLETED_BG_COMMAND_TTL_SEC: u64 = 15 * 60;
+pub const MAX_BG_JOB_OUTPUT_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct CompletedBackgroundCommand {
+    pub tenant_id: String,
+    pub session_epoch: u64,
+    pub caller_principal: String,
+    pub workspace_root: Option<PathBuf>,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub completed_at_unix: u64,
+    pub access_seq: u64,
+    pub output_bytes: String,
+    pub raw_result: Value,
+}
+
+fn cap_utf8_bytes_head(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn inject_run_id_into_tool_result(mut res: Value, run_id: &str) -> Value {
+    if let Some(sc) = res
+        .get_mut("structuredContent")
+        .and_then(Value::as_object_mut)
+    {
+        sc.entry("run_id".to_owned())
+            .or_insert_with(|| json!(run_id));
+    } else if let Some(sc) = res
+        .pointer_mut("/result/structuredContent")
+        .and_then(Value::as_object_mut)
+    {
+        sc.entry("run_id".to_owned())
+            .or_insert_with(|| json!(run_id));
+    }
+    res
+}
+
+fn extract_exec_job_outcome(
+    res: &Value,
+) -> (
+    mmmux_proto::orchestration::TaskExecutionStatus,
+    String,
+    Option<i32>,
+    String,
+) {
+    use mmmux_proto::orchestration::TaskExecutionStatus;
+
+    let root = res.get("result").unwrap_or(res);
+    let is_error = root.get("isError").and_then(Value::as_bool) == Some(true);
+    let sc = root.get("structuredContent");
+    let status_label = sc
+        .and_then(|s| s.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or(if is_error { "error" } else { "completed" })
+        .to_owned();
+    let exit_code = sc
+        .and_then(|s| s.get("exit_code"))
+        .and_then(Value::as_i64)
+        .map(|n| n as i32);
+    let raw_output = sc
+        .and_then(|s| s.get("output"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            root.get("content")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    let capped_output = cap_utf8_bytes_head(raw_output, MAX_BG_JOB_OUTPUT_BYTES);
+    let exec_status = if !is_error && status_label == "completed" && exit_code == Some(0) {
+        TaskExecutionStatus::Done
+    } else {
+        TaskExecutionStatus::Failed
+    };
+    (exec_status, status_label, exit_code, capped_output)
+}
+
+fn build_exec_terminal_summary(
+    exit_code: Option<i32>,
+    duration_ms: u64,
+    status_label: &str,
+    output: &str,
+) -> String {
+    let head = match exit_code {
+        Some(code) => format!("exit={code} ({duration_ms}ms)"),
+        None => format!("{status_label} ({duration_ms}ms)"),
+    };
+    let tail = mmmux_core::secret_redactor::extract_meaningful_tail_snippet(output);
+    let combined = match tail {
+        Some(snippet) => format!("{head} | {snippet}"),
+        None => head,
+    };
+    mmmux_core::secret_redactor::redact_and_truncate_summary(&combined).0
+}
+
+fn snap_char_boundary_floor(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn snap_char_boundary_ceil(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn format_bg_exec_read_result(
+    run_id: &str,
+    completed: &CompletedBackgroundCommand,
+    args: &Value,
+) -> Value {
+    let has_offset = args.get("offset").and_then(Value::as_u64).is_some();
+    let has_max_bytes = args.get("max_bytes").and_then(Value::as_u64).is_some();
+    let total_bytes = completed.output_bytes.len();
+    if !has_offset && !has_max_bytes {
+        let mut bare = normalize_to_bare_tool_result(completed.raw_result.clone());
+        if let Some(sc) = bare
+            .get_mut("structuredContent")
+            .and_then(Value::as_object_mut)
+        {
+            sc.entry("run_id".to_owned())
+                .or_insert_with(|| json!(run_id));
+            sc.insert("duration_ms".to_owned(), json!(completed.duration_ms));
+            sc.insert("total_bytes".to_owned(), json!(total_bytes));
+        }
+        return bare;
+    }
+    let req_offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let max_bytes = args
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(MAX_BG_JOB_OUTPUT_BYTES as u64)
+        .clamp(1, MAX_BG_JOB_OUTPUT_BYTES as u64) as usize;
+    let start = snap_char_boundary_floor(&completed.output_bytes, req_offset);
+    let raw_end = start.saturating_add(max_bytes).min(total_bytes);
+    let mut end = snap_char_boundary_floor(&completed.output_bytes, raw_end);
+    if end == start && start < total_bytes {
+        end = snap_char_boundary_ceil(&completed.output_bytes, start + 1);
+    }
+    let slice = &completed.output_bytes[start..end];
+    let has_more = end < total_bytes;
+    json!({
+        "content": [{ "type": "text", "text": slice }],
+        "structuredContent": {
+            "status": completed.status,
+            "run_id": run_id,
+            "exit_code": completed.exit_code,
+            "duration_ms": completed.duration_ms,
+            "output": slice,
+            "offset": start,
+            "returned_bytes": slice.len(),
+            "next_offset": end,
+            "total_bytes": total_bytes,
+            "has_more": has_more,
+        }
+    })
+}
+
 pub struct BackgroundCommandEntry {
     pub tenant_id: String,
     pub session_epoch: u64,
@@ -1630,6 +1805,7 @@ pub struct HostV2Runtime {
     pub pty_backend: Arc<LocalPtySessionRegistry>,
     pub pty_attach: Arc<PtyAttachHostManager>,
     pub bg_commands: Mutex<BTreeMap<String, BackgroundCommandEntry>>,
+    pub completed_bg_commands: Mutex<BTreeMap<String, CompletedBackgroundCommand>>,
     pub hc_monitor: Mutex<TransitionMonitor>,
     pub hc_bin_override: RwLock<Option<String>>,
     #[cfg(unix)]
@@ -1640,6 +1816,7 @@ pub struct HostV2Runtime {
     pub dir_mutation_locks: Mutex<DirMutationLockMap>,
     next_session_epoch: AtomicU64,
     next_bg_run_seq: AtomicU64,
+    next_bg_access_seq: AtomicU64,
 }
 
 impl HostV2Runtime {
@@ -1713,6 +1890,7 @@ impl HostV2Runtime {
             pty_backend,
             pty_attach,
             bg_commands: Mutex::new(BTreeMap::new()),
+            completed_bg_commands: Mutex::new(BTreeMap::new()),
             hc_monitor,
             hc_bin_override: RwLock::new(None),
             #[cfg(unix)]
@@ -1723,6 +1901,7 @@ impl HostV2Runtime {
             dir_mutation_locks: Mutex::new(BTreeMap::new()),
             next_session_epoch: AtomicU64::new(1),
             next_bg_run_seq: AtomicU64::new(1),
+            next_bg_access_seq: AtomicU64::new(1),
         }
     }
 
@@ -1742,6 +1921,18 @@ impl HostV2Runtime {
     /// `guard.authorized_workspaces`, and terminate/fence any active commands
     /// rooted in that workspace.
     #[allow(dead_code)]
+    fn purge_completed_bg_for_workspace(&self, revoked_root: &Path, raw: Option<&Path>) {
+        if let Ok(mut map) = self.completed_bg_commands.lock() {
+            map.retain(|_, entry| {
+                !entry.workspace_root.as_ref().is_some_and(|r| {
+                    r == revoked_root
+                        || r.starts_with(revoked_root)
+                        || raw.is_some_and(|raw_p| r == raw_p)
+                })
+            });
+        }
+    }
+
     pub fn revoke_workspace(&self, raw: &Path) -> Result<bool, String> {
         let Some(revoked_root) = self.guard.revoke_workspace(raw)? else {
             return Ok(false);
@@ -1780,6 +1971,7 @@ impl HostV2Runtime {
                 }
             }
         }
+        self.purge_completed_bg_for_workspace(&revoked_root, Some(raw));
         Ok(true)
     }
 
@@ -1842,6 +2034,7 @@ impl HostV2Runtime {
                 }
             }
         }
+        self.purge_completed_bg_for_workspace(&canon_target, Some(raw));
 
         #[cfg(unix)]
         for (pgid_opt, _) in &exec_waiters {
@@ -1886,6 +2079,7 @@ impl HostV2Runtime {
             }
         }
 
+        self.purge_completed_bg_for_workspace(&canon_target, Some(raw));
         Ok(removed)
     }
 
@@ -1905,35 +2099,133 @@ impl HostV2Runtime {
         self.ipc_state.drain_local_audit_events(max)
     }
 
+    pub fn prune_and_store_completed_bg(
+        &self,
+        run_id: String,
+        mut entry: CompletedBackgroundCommand,
+    ) {
+        let now = unix_now();
+        entry.access_seq = self.next_bg_access_seq.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.completed_bg_commands.lock() {
+            map.retain(|_, v| {
+                now.saturating_sub(v.completed_at_unix) <= COMPLETED_BG_COMMAND_TTL_SEC
+            });
+            map.insert(run_id, entry);
+            while map.len() > MAX_COMPLETED_BG_COMMANDS {
+                let oldest_key = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.access_seq)
+                    .map(|(k, _)| k.clone());
+                match oldest_key {
+                    Some(k) => {
+                        map.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    pub fn lookup_completed_bg(
+        &self,
+        run_id: &str,
+        tenant_id: &str,
+        session_epoch: Option<u64>,
+        caller_principal: &str,
+    ) -> Option<CompletedBackgroundCommand> {
+        let now = unix_now();
+        let mut map = self.completed_bg_commands.lock().ok()?;
+        map.retain(|_, v| now.saturating_sub(v.completed_at_unix) <= COMPLETED_BG_COMMAND_TTL_SEC);
+        let entry = map.get_mut(run_id)?;
+        let authorized = entry.tenant_id == tenant_id
+            && entry.caller_principal == caller_principal
+            && session_epoch.is_none_or(|ep| entry.session_epoch == ep);
+        if !authorized {
+            return None;
+        }
+        entry.access_seq = self.next_bg_access_seq.fetch_add(1, Ordering::Relaxed);
+        Some(entry.clone())
+    }
+
+    pub fn is_bg_run_owned(
+        &self,
+        run_id: &str,
+        caller_principal: &str,
+        session_scope: Option<(&str, u64)>,
+        include_completed: bool,
+    ) -> bool {
+        let active_owned = self.bg_commands.lock().ok().is_some_and(|map| {
+            map.get(run_id).is_some_and(|entry| {
+                entry.caller_principal == caller_principal
+                    && session_scope.is_none_or(|(tid, epoch)| {
+                        entry.tenant_id == tid && entry.session_epoch == epoch
+                    })
+            })
+        });
+        if active_owned || !include_completed {
+            return active_owned;
+        }
+        let now = unix_now();
+        self.completed_bg_commands
+            .lock()
+            .ok()
+            .is_some_and(|mut map| {
+                map.retain(|_, v| {
+                    now.saturating_sub(v.completed_at_unix) <= COMPLETED_BG_COMMAND_TTL_SEC
+                });
+                map.get(run_id).is_some_and(|entry| {
+                    entry.caller_principal == caller_principal
+                        && session_scope.is_none_or(|(tid, epoch)| {
+                            entry.tenant_id == tid && entry.session_epoch == epoch
+                        })
+                })
+            })
+    }
+
+    pub fn publish_exec_job_event(
+        &self,
+        run_id: &str,
+        status: mmmux_proto::orchestration::TaskExecutionStatus,
+        raw_summary: String,
+    ) {
+        use mmmux_proto::orchestration::{StatusConfidence, TaskChannelKind};
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let sample = mmmux_core::channel_adapter::ChannelSample {
+            task_id: run_id.to_owned(),
+            parent_session: None,
+            turn_id: None,
+            dispatch_id: Some(run_id.to_owned()),
+            status,
+            confidence: StatusConfidence::Exact,
+            foreground_is_shell: false,
+            prompt_visible: false,
+            last_activity_ms: now_ms,
+            session_file_mtime_ms: None,
+            raw_summary: Some(raw_summary),
+        };
+        let event_id = mmmux_core::event_ledger::generate_uuid_v7(now_ms);
+        if let Ok(mut mon) = self.hc_monitor.lock()
+            && let Some(ev) = mon.observe(TaskChannelKind::Exec, run_id, &sample, now_ms, event_id)
+        {
+            let _ = self.ipc_state.publish_local_task_event(ev);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub async fn execute_admitted_tool_call(
+    fn record_local_audit_event_if_needed(
         &self,
         authority: &IngressAuthority,
-        req_id: Value,
         raw_tool_name: &str,
         raw_args: &Value,
-        default_profile: Option<ToolProfile>,
         caller_principal: &str,
-        device_id: &str,
-        session_scope: Option<(&str, u64)>,
-        hold_timeout: Duration,
-    ) -> Value {
-        let started = std::time::Instant::now();
-        let req_bytes = raw_args.to_string().len() as u64;
-        let out = self
-            .execute_admitted_tool_call_inner(
-                authority,
-                req_id,
-                raw_tool_name,
-                raw_args,
-                default_profile,
-                caller_principal,
-                device_id,
-                session_scope,
-                hold_timeout,
-            )
-            .await;
-
+        started: std::time::Instant,
+        req_bytes: u64,
+        out: &Value,
+    ) {
         if !authority.is_hosted_cloud() {
             static LOCAL_AUDIT_SEQ: AtomicU64 = AtomicU64::new(1);
             let seq = LOCAL_AUDIT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2047,6 +2339,345 @@ impl HostV2Runtime {
                 error_detail,
             });
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_admitted_tool_call_arc(
+        self: &Arc<Self>,
+        authority: &IngressAuthority,
+        req_id: Value,
+        raw_tool_name: &str,
+        raw_args: &Value,
+        default_profile: Option<ToolProfile>,
+        caller_principal: &str,
+        device_id: &str,
+        session_scope: Option<(&str, u64)>,
+        hold_timeout: Duration,
+    ) -> Value {
+        if raw_tool_name != "mmmux_exec_start" {
+            return self
+                .execute_admitted_tool_call(
+                    authority,
+                    req_id,
+                    raw_tool_name,
+                    raw_args,
+                    default_profile,
+                    caller_principal,
+                    device_id,
+                    session_scope,
+                    hold_timeout,
+                )
+                .await;
+        }
+        let started_audit = std::time::Instant::now();
+        let req_bytes = raw_args.to_string().len() as u64;
+        let out = self
+            .execute_admitted_exec_start_arc(
+                authority,
+                req_id,
+                raw_args,
+                default_profile,
+                caller_principal,
+                device_id,
+                session_scope,
+                hold_timeout,
+            )
+            .await;
+        self.record_local_audit_event_if_needed(
+            authority,
+            raw_tool_name,
+            raw_args,
+            caller_principal,
+            started_audit,
+            req_bytes,
+            &out,
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_admitted_exec_start_arc(
+        self: &Arc<Self>,
+        authority: &IngressAuthority,
+        req_id: Value,
+        raw_args: &Value,
+        default_profile: Option<ToolProfile>,
+        caller_principal: &str,
+        device_id: &str,
+        session_scope: Option<(&str, u64)>,
+        hold_timeout: Duration,
+    ) -> Value {
+        let mut clean_args = raw_args.clone();
+        let approval_id = clean_args
+            .as_object_mut()
+            .and_then(|obj| obj.remove("approval_id"));
+        let client_request_id = clean_args
+            .as_object_mut()
+            .and_then(|obj| obj.remove("client_request_id"))
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+            .filter(|s| !s.is_empty());
+        if self.guard.kill_switch.is_engaged() {
+            return mcp_bare_tool_error("kill_switch_engaged", "mmmux kill switch is engaged");
+        }
+        let raw_req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {
+                "name": "mmmux_exec_start",
+                "arguments": clean_args,
+            }
+        });
+        let compiled = match compile_consumer_tool_request(&raw_req, self) {
+            Ok(ConsumerCompiledAction::DispatchMcp(c)) => c,
+            Ok(ConsumerCompiledAction::DirectResponse(resp)) => {
+                return normalize_to_bare_tool_result(resp);
+            }
+            Err(err_resp) => {
+                return normalize_to_bare_tool_result(err_resp);
+            }
+        };
+        let compiled_name = compiled
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .unwrap_or("mmmux_exec_start")
+            .to_owned();
+        let compiled_args = compiled
+            .pointer("/params/arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let tenant_id = session_scope.map_or("local_standalone", |(t, _)| t);
+        let session_epoch = session_scope.map_or(0, |(_, e)| e);
+        let mut active_dedupe_key: Option<mmmux_core::direct_pool_port::SharedDedupeKey> = None;
+        if let Some(cid) = client_request_id {
+            let digest = mmmux_core::direct_pool_port::canonical_compiled_digest_b64(
+                &compiled_name,
+                &compiled_args,
+            );
+            let key = mmmux_core::direct_pool_port::SharedDedupeKey::new(
+                tenant_id,
+                caller_principal,
+                device_id,
+                mmmux_core::direct_pool_port::normalize_tool_name_for_dedupe(&compiled_name),
+                cid,
+            );
+            match self
+                .mutation_dedupe
+                .begin_or_lookup_key(&key, &digest, unix_now())
+            {
+                mmmux_core::direct_pool_port::SharedDedupeLookup::Proceed => {
+                    active_dedupe_key = Some(key);
+                }
+                mmmux_core::direct_pool_port::SharedDedupeLookup::ReplayCached(cached) => {
+                    return normalize_to_bare_tool_result(cached);
+                }
+                mmmux_core::direct_pool_port::SharedDedupeLookup::InFlightDuplicate => {
+                    return mcp_bare_tool_error(
+                        "in_flight_duplicate",
+                        "request with same client_request_id is already in flight",
+                    );
+                }
+                mmmux_core::direct_pool_port::SharedDedupeLookup::Conflict(msg) => {
+                    return mcp_bare_tool_error("dedupe_conflict", msg);
+                }
+                mmmux_core::direct_pool_port::SharedDedupeLookup::UnknownPostSend(msg) => {
+                    return mcp_bare_tool_error("post_send_unknown_fail_closed", msg);
+                }
+                mmmux_core::direct_pool_port::SharedDedupeLookup::CapacityExhausted => {
+                    return mcp_bare_tool_error(
+                        "dedupe_capacity_exhausted",
+                        "mutation dedupe registry is full",
+                    );
+                }
+            }
+        }
+        let mut guard_request = if authority.is_hosted_cloud() {
+            raw_req
+        } else {
+            compiled.clone()
+        };
+        if let Some(approval_id) = approval_id {
+            guard_request["approval_id"] = approval_id;
+        }
+        let (guard_err, exec_proof) = self
+            .guard_mcp_tool_call_with_ingress_and_hold_hook_and_exec_proof(
+                authority,
+                &guard_request,
+                default_profile,
+                caller_principal,
+                device_id,
+                session_scope,
+                hold_timeout,
+                |_, _| {},
+            )
+            .await;
+        if let Some(err_resp) = guard_err {
+            if let Some(ref key) = active_dedupe_key {
+                self.mutation_dedupe.abort_pre_send_key(key);
+            }
+            return normalize_to_bare_tool_result(err_resp);
+        }
+        if self.guard.kill_switch.is_engaged() {
+            if let Some(ref key) = active_dedupe_key {
+                self.mutation_dedupe.abort_pre_send_key(key);
+            }
+            return mcp_bare_tool_error("kill_switch_engaged", "mmmux kill switch is engaged");
+        }
+        let bg_id = self.next_bg_run_id(session_epoch);
+        let cmd_preview = clean_args
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("exec");
+        self.publish_exec_job_event(
+            &bg_id,
+            mmmux_proto::orchestration::TaskExecutionStatus::Working,
+            format!("exec started: {cmd_preview}"),
+        );
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let outcome_slot = Arc::new(Mutex::new(None::<Value>));
+        let outcome_slot_cb = Arc::clone(&outcome_slot);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let rt_bg = Arc::clone(self);
+        let bg_id_task = bg_id.clone();
+        let tenant_bg = tenant_id.to_owned();
+        let caller_bg = caller_principal.to_owned();
+        let ws_root_for_bg = exec_proof.as_ref().map(|p| p.canon_root.clone());
+        let ws_root_for_completed = ws_root_for_bg.clone();
+        let join_handle = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let res = execute_local_sandboxed_mcp_tool_with_proof(
+                compiled, &rt_bg, exec_proof, cancel_rx,
+            )
+            .await;
+            let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let (exec_status, status_label, exit_code, output_bytes) =
+                extract_exec_job_outcome(&res);
+            let bare_with_id =
+                inject_run_id_into_tool_result(normalize_to_bare_tool_result(res), &bg_id_task);
+            rt_bg.prune_and_store_completed_bg(
+                bg_id_task.clone(),
+                CompletedBackgroundCommand {
+                    tenant_id: tenant_bg,
+                    session_epoch,
+                    caller_principal: caller_bg,
+                    workspace_root: ws_root_for_completed,
+                    status: status_label.clone(),
+                    exit_code,
+                    duration_ms,
+                    completed_at_unix: unix_now(),
+                    access_seq: 0,
+                    output_bytes: output_bytes.clone(),
+                    raw_result: bare_with_id.clone(),
+                },
+            );
+            let summary =
+                build_exec_terminal_summary(exit_code, duration_ms, &status_label, &output_bytes);
+            rt_bg.publish_exec_job_event(&bg_id_task, exec_status, summary);
+            if let Ok(mut g) = outcome_slot_cb.lock() {
+                *g = Some(bare_with_id);
+            }
+            let _ = done_tx.send(());
+        });
+        if let Ok(mut map) = self.bg_commands.lock() {
+            map.insert(
+                bg_id.clone(),
+                BackgroundCommandEntry {
+                    tenant_id: tenant_id.to_owned(),
+                    session_epoch,
+                    caller_principal: caller_principal.to_owned(),
+                    workspace_root: ws_root_for_bg,
+                    cancel_tx,
+                    outcome: Arc::clone(&outcome_slot),
+                    join_handle,
+                },
+            );
+        }
+        let result = match tokio::time::timeout(Duration::from_millis(250), done_rx).await {
+            Ok(Ok(())) => {
+                let removed = self
+                    .bg_commands
+                    .lock()
+                    .ok()
+                    .and_then(|mut m| m.remove(&bg_id));
+                if let Some(e) = removed {
+                    let _ = e.join_handle.await;
+                }
+                let val = outcome_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .unwrap_or_else(|| {
+                        mcp_bare_tool_error(
+                            "exec_wait_failed",
+                            "background command produced no result",
+                        )
+                    });
+                inject_run_id_into_tool_result(normalize_to_bare_tool_result(val), &bg_id)
+            }
+            Ok(Err(_)) => {
+                if let Ok(mut m) = self.bg_commands.lock() {
+                    m.remove(&bg_id);
+                }
+                mcp_bare_tool_error("exec_wait_failed", "command task terminated unexpectedly")
+            }
+            Err(_) => json!({
+                "content": [{
+                    "type": "text",
+                    "text": format!("background command started (run_id='{bg_id}'); poll with mmmux_exec_read(run_id='{bg_id}') or task_wait(task_ids=['{bg_id}'])")
+                }],
+                "structuredContent": {
+                    "status": "running_in_background",
+                    "run_id": bg_id,
+                    "session_id": bg_id,
+                    "continue_run_id": bg_id
+                }
+            }),
+        };
+        if let Some(ref key) = active_dedupe_key {
+            self.mutation_dedupe
+                .complete_key(key, result.clone(), unix_now());
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_admitted_tool_call(
+        &self,
+        authority: &IngressAuthority,
+        req_id: Value,
+        raw_tool_name: &str,
+        raw_args: &Value,
+        default_profile: Option<ToolProfile>,
+        caller_principal: &str,
+        device_id: &str,
+        session_scope: Option<(&str, u64)>,
+        hold_timeout: Duration,
+    ) -> Value {
+        let started = std::time::Instant::now();
+        let req_bytes = raw_args.to_string().len() as u64;
+        let out = self
+            .execute_admitted_tool_call_inner(
+                authority,
+                req_id,
+                raw_tool_name,
+                raw_args,
+                default_profile,
+                caller_principal,
+                device_id,
+                session_scope,
+                hold_timeout,
+            )
+            .await;
+
+        self.record_local_audit_event_if_needed(
+            authority,
+            raw_tool_name,
+            raw_args,
+            caller_principal,
+            started,
+            req_bytes,
+            &out,
+        );
         out
     }
 
@@ -2190,7 +2821,11 @@ impl HostV2Runtime {
                 let entry_info = {
                     let map = self.bg_commands.lock().unwrap();
                     map.get(&run_id).and_then(|e| {
-                        if e.tenant_id == tenant_id && e.caller_principal == caller_principal {
+                        let owned = e.caller_principal == caller_principal
+                            && session_scope.is_none_or(|(tid, epoch)| {
+                                e.tenant_id == tid && e.session_epoch == epoch
+                            });
+                        if owned {
                             Some((e.join_handle.is_finished(), Arc::clone(&e.outcome)))
                         } else {
                             None
@@ -2198,10 +2833,21 @@ impl HostV2Runtime {
                     })
                 };
                 match entry_info {
-                    None => mcp_bare_tool_error(
-                        "unknown_run_id",
-                        format!("unknown or unauthorized run_id '{run_id}'"),
-                    ),
+                    None => {
+                        if let Some(completed) = self.lookup_completed_bg(
+                            &run_id,
+                            tenant_id,
+                            session_scope.map(|(_, e)| e),
+                            caller_principal,
+                        ) {
+                            format_bg_exec_read_result(&run_id, &completed, &compiled_args)
+                        } else {
+                            mcp_bare_tool_error(
+                                "unknown_run_id",
+                                format!("unknown or unauthorized run_id '{run_id}'"),
+                            )
+                        }
+                    }
                     Some((true, outcome_arc)) => {
                         let finished_entry = self
                             .bg_commands
@@ -2211,17 +2857,26 @@ impl HostV2Runtime {
                         if let Some(e) = finished_entry {
                             let _ = e.join_handle.await;
                         }
-                        let val = outcome_arc
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.take())
-                            .unwrap_or_else(|| {
-                                mcp_bare_tool_error(
-                                    "exec_wait_failed",
-                                    "background command produced no result",
-                                )
-                            });
-                        normalize_to_bare_tool_result(val)
+                        if let Some(completed) = self.lookup_completed_bg(
+                            &run_id,
+                            tenant_id,
+                            session_scope.map(|(_, e)| e),
+                            caller_principal,
+                        ) {
+                            format_bg_exec_read_result(&run_id, &completed, &compiled_args)
+                        } else {
+                            let val = outcome_arc
+                                .lock()
+                                .ok()
+                                .and_then(|mut g| g.take())
+                                .unwrap_or_else(|| {
+                                    mcp_bare_tool_error(
+                                        "exec_wait_failed",
+                                        "background command produced no result",
+                                    )
+                                });
+                            normalize_to_bare_tool_result(val)
+                        }
                     }
                     Some((false, _)) => json!({
                         "content": [{ "type": "text", "text": "still running" }],
@@ -2754,14 +3409,12 @@ impl HostV2Runtime {
                     None,
                 );
             };
-            let owned_registered = self.bg_commands.lock().ok().is_some_and(|map| {
-                map.get(&run_id).is_some_and(|entry| {
-                    entry.caller_principal == caller_principal
-                        && session_scope.is_none_or(|(tid, epoch)| {
-                            entry.tenant_id == tid && entry.session_epoch == epoch
-                        })
-                })
-            });
+            let owned_registered = self.is_bg_run_owned(
+                &run_id,
+                caller_principal,
+                session_scope,
+                tool_name == "mmmux_exec_read",
+            );
             if !owned_registered {
                 return (
                     Some(mcp_tool_error(
@@ -2811,14 +3464,8 @@ impl HostV2Runtime {
                     return (Some(mcp_tool_error(req_id, "invalid_params", msg)), None);
                 }
                 Ok(RunCommandMode::Continue { run_id }) => {
-                    let owned_registered = self.bg_commands.lock().ok().is_some_and(|map| {
-                        map.get(&run_id).is_some_and(|entry| {
-                            entry.caller_principal == caller_principal
-                                && session_scope.is_none_or(|(tid, epoch)| {
-                                    entry.tenant_id == tid && entry.session_epoch == epoch
-                                })
-                        })
-                    });
+                    let owned_registered =
+                        self.is_bg_run_owned(&run_id, caller_principal, session_scope, true);
                     if !owned_registered {
                         return (
                             Some(mcp_tool_error(
@@ -4598,19 +5245,274 @@ fn discover_hc_adapter(runtime: &HostV2Runtime) -> Result<HcCliAdapter, String> 
 
 fn hc_terminal_public_json(t: &HcTerminalInfo) -> Value {
     let redacted_where = HcCliAdapter::redacted_where(t.where_label.as_deref());
+    let redacted_title = t
+        .status_title
+        .as_deref()
+        .map(|s| mmmux_core::secret_redactor::redact_and_truncate_summary(s).0)
+        .filter(|s| !s.is_empty());
+    let redacted_msg = t
+        .status_msg
+        .as_deref()
+        .map(|s| mmmux_core::secret_redactor::redact_and_truncate_summary(s).0)
+        .filter(|s| !s.is_empty());
     json!({
         "address": t.address,
         "name": t.name,
         "agent": t.agent,
         "status": t.status,
         "status_app": t.status_app,
-        "status_title": t.status_title,
-        "status_msg": t.status_msg,
+        "status_title": redacted_title,
+        "status_msg": redacted_msg,
         "state": t.state,
         "turn": t.turn,
         "cwd": t.cwd,
         "where": redacted_where,
     })
+}
+
+fn local_hostname() -> String {
+    #[cfg(unix)]
+    {
+        crate::cloud_client::hostname()
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "workstation".to_owned())
+    }
+}
+
+fn derive_guard_mode(
+    runtime: &HostV2Runtime,
+    now_unix: u64,
+    authorized_workspaces: &[PathBuf],
+) -> (&'static str, bool) {
+    let kill_switch = runtime.guard.kill_switch.is_engaged();
+    let mode = if runtime.is_full_host_access_active(now_unix) {
+        "full_access"
+    } else if !authorized_workspaces.is_empty() {
+        "sandbox"
+    } else {
+        "read_only"
+    };
+    (mode, kill_switch)
+}
+
+fn parse_string_list_arg(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn terminal_matches_targets(t: &HcTerminalInfo, targets: &[String]) -> bool {
+    if targets.is_empty() {
+        return true;
+    }
+    let short_addr = t.address.split_once('/').map(|(_, rest)| rest);
+    targets.iter().any(|q| {
+        t.address.eq_ignore_ascii_case(q)
+            || short_addr.is_some_and(|s| s.eq_ignore_ascii_case(q))
+            || t.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(q))
+    })
+}
+
+fn terminal_matches_status_filter(t: &HcTerminalInfo, filters: &[String]) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let mapped = match t.status.as_deref() {
+        None if is_shell_agent(t.agent.as_deref()) => "idle",
+        raw => HcCliAdapter::map_status(raw).0.as_str(),
+    };
+    filters.iter().any(|f| {
+        t.status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(f))
+            || mapped.eq_ignore_ascii_case(f)
+    })
+}
+
+fn run_bounded_git_cmd(canonical_dir: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-C")
+        .arg(canonical_dir)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let out = child.wait_with_output().ok()?;
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn authorize_git_cwd(
+    cwd: &str,
+    full_access: bool,
+    authorized_workspaces: &[PathBuf],
+) -> Result<PathBuf, &'static str> {
+    let canonical = SensitivePathGuard::check_path(Path::new(cwd)).map_err(|_| "sensitive_path")?;
+    if !full_access
+        && !SensitivePathGuard::is_inside_authorized_roots(&canonical, authorized_workspaces)
+    {
+        return Err("unauthorized_workspace");
+    }
+    if !canonical.is_dir() {
+        return Err("not_a_directory");
+    }
+    Ok(canonical)
+}
+
+fn collect_bounded_git_snapshot(
+    cwd: &str,
+    full_access: bool,
+    authorized_workspaces: &[PathBuf],
+) -> Value {
+    let canonical = match authorize_git_cwd(cwd, full_access, authorized_workspaces) {
+        Ok(path) => path,
+        Err(reason) => return json!({ "ok": false, "reason": reason }),
+    };
+    let timeout = Duration::from_millis(500);
+    let head = run_bounded_git_cmd(&canonical, &["rev-parse", "--short", "HEAD"], timeout)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let Some(raw_status) =
+        run_bounded_git_cmd(&canonical, &["status", "--short", "--branch"], timeout)
+    else {
+        return json!({ "ok": false, "reason": "not_git_repo_or_timeout" });
+    };
+    let mut branch: Option<String> = None;
+    let mut entry_lines: Vec<&str> = Vec::new();
+    for line in raw_status.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            if branch.is_none() {
+                branch = Some(rest.trim().to_owned());
+            }
+        } else if !line.trim().is_empty() {
+            entry_lines.push(line);
+        }
+    }
+    let dirty_count = entry_lines.len();
+    let status_joined = entry_lines.join("\n");
+    let status_short = mmmux_core::secret_redactor::redact_terminal_tail(&status_joined, 20, 1536);
+    json!({
+        "ok": true,
+        "head": head,
+        "branch": branch,
+        "dirty_count": dirty_count,
+        "status_short": status_short,
+    })
+}
+
+fn collect_compact_git_done_tag(
+    cwd: &str,
+    full_access: bool,
+    authorized_workspaces: &[PathBuf],
+) -> Option<String> {
+    let canonical = authorize_git_cwd(cwd, full_access, authorized_workspaces).ok()?;
+    let timeout = Duration::from_millis(500);
+    let head = run_bounded_git_cmd(&canonical, &["rev-parse", "--short", "HEAD"], timeout)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let dirty_count = run_bounded_git_cmd(&canonical, &["status", "--short"], timeout)
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count());
+    match dirty_count {
+        Some(0) => Some(format!("HEAD {head} (clean)")),
+        Some(n) => Some(format!("HEAD {head} ({n} changed)")),
+        None => Some(format!("HEAD {head}")),
+    }
+}
+
+fn compose_hc_transition_summary(
+    status: mmmux_proto::orchestration::TaskExecutionStatus,
+    t: &HcTerminalInfo,
+    tail_snippet: Option<&str>,
+    git_tag: Option<&str>,
+) -> String {
+    use mmmux_proto::orchestration::TaskExecutionStatus;
+
+    let msg = t
+        .status_msg
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = t
+        .status_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let where_clean = HcCliAdapter::redacted_where(t.where_label.as_deref());
+    let where_ref = where_clean
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let raw = match status {
+        TaskExecutionStatus::Blocked => {
+            let detail = msg
+                .or(tail_snippet)
+                .or(title)
+                .or(where_ref)
+                .unwrap_or("blocked");
+            if let Some(t_title) = title
+                && t_title.chars().count() <= 60
+                && !detail.contains(t_title)
+            {
+                format!("{t_title}: {detail}")
+            } else {
+                detail.to_owned()
+            }
+        }
+        TaskExecutionStatus::Done => msg
+            .or(git_tag)
+            .or(tail_snippet)
+            .or(title)
+            .or(where_ref)
+            .unwrap_or("done")
+            .to_owned(),
+        TaskExecutionStatus::Failed => msg
+            .or(tail_snippet)
+            .or(title)
+            .or(where_ref)
+            .unwrap_or("failed")
+            .to_owned(),
+        _ => where_ref
+            .or(t.status.as_deref())
+            .unwrap_or(status.as_str())
+            .to_owned(),
+    };
+    mmmux_core::secret_redactor::redact_and_truncate_summary(&raw).0
 }
 
 fn resolve_hc_terminal_address(snap: &[HcTerminalInfo], query: &str) -> Option<String> {
@@ -4821,6 +5723,10 @@ fn collect_device_inventory_uplift(
 }
 
 fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Value> {
+    use mmmux_proto::orchestration::{TaskChannelKind, TaskExecutionStatus};
+
+    const MAX_ENRICH_PER_TICK: usize = 8;
+
     let Ok(snap) = hc.ls_json() else {
         return Vec::new();
     };
@@ -4828,23 +5734,94 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let mut emitted = Vec::new();
+    let hostname = local_hostname();
+    let full_access = runtime.is_full_host_access_active(unix_now());
+    let authorized_workspaces = runtime
+        .guard
+        .authorized_workspaces
+        .lock()
+        .map(|roots| roots.clone())
+        .unwrap_or_default();
+
+    // Peek prior statuses without holding `hc_monitor` lock across subprocess calls.
+    let prev_statuses: Vec<Option<TaskExecutionStatus>> = match runtime.hc_monitor.lock() {
+        Ok(mon) => snap
+            .terminals
+            .iter()
+            .map(|t| mon.last_status(TaskChannelKind::Hc, &t.address))
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+
+    let mut prepared: Vec<(
+        HcTerminalInfo,
+        TaskExecutionStatus,
+        mmmux_proto::orchestration::StatusConfidence,
+        String,
+    )> = Vec::with_capacity(snap.terminals.len());
+    let mut enriched_count = 0usize;
+
+    for (raw_term, prev_status) in snap.terminals.iter().zip(prev_statuses) {
+        let mut t = raw_term.clone();
+        let (status, confidence) = HcCliAdapter::map_status(t.status.as_deref());
+        let is_summary_transition = matches!(
+            status,
+            TaskExecutionStatus::Blocked | TaskExecutionStatus::Done | TaskExecutionStatus::Failed
+        ) && prev_status != Some(status);
+
+        let mut tail_snippet: Option<String> = None;
+        let mut git_tag: Option<String> = None;
+
+        if is_summary_transition && enriched_count < MAX_ENRICH_PER_TICK {
+            enriched_count += 1;
+            if let Ok(detail) = hc.get_json(&t.address) {
+                t.merge_detail(detail);
+            }
+            let has_msg = t
+                .status_msg
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if status == TaskExecutionStatus::Done && !has_msg {
+                let (topology, _) = t.topology_info(&hostname, &snap.machines);
+                if topology == "local"
+                    && let Some(cwd) = t.cwd.as_deref()
+                {
+                    git_tag =
+                        collect_compact_git_done_tag(cwd, full_access, &authorized_workspaces);
+                }
+            }
+            let need_tail = match status {
+                TaskExecutionStatus::Blocked => !has_msg,
+                TaskExecutionStatus::Done => !has_msg && git_tag.is_none(),
+                TaskExecutionStatus::Failed => !has_msg,
+                _ => false,
+            };
+            if need_tail && let Ok(raw_tail) = hc.read_tail(&t.address, 15) {
+                tail_snippet =
+                    mmmux_core::secret_redactor::extract_meaningful_tail_snippet(&raw_tail);
+            }
+        }
+
+        let summary =
+            compose_hc_transition_summary(status, &t, tail_snippet.as_deref(), git_tag.as_deref());
+        prepared.push((t, status, confidence, summary));
+    }
+
+    let mut emitted = Vec::with_capacity(prepared.len());
     if let Ok(mut mon) = runtime.hc_monitor.lock() {
-        for t in &snap.terminals {
-            let (status, confidence) = HcCliAdapter::map_status(t.status.as_deref());
+        for (t, status, confidence, summary) in &prepared {
             let sample = mmmux_core::channel_adapter::ChannelSample {
                 task_id: format!("task_{}", t.address),
                 parent_session: t.parent.clone(),
                 turn_id: t.turn.map(|n| format!("turn_{n}")),
                 dispatch_id: None,
-                status,
-                confidence,
+                status: *status,
+                confidence: *confidence,
                 foreground_is_shell: is_shell_agent(t.agent.as_deref()),
                 prompt_visible: matches!(t.status.as_deref(), Some("idle" | "done")),
                 last_activity_ms: now_ms,
                 session_file_mtime_ms: None,
-                raw_summary: HcCliAdapter::redacted_where(t.where_label.as_deref())
-                    .or_else(|| t.status.clone()),
+                raw_summary: Some(summary.clone()),
             };
             let addr_hash = t
                 .address
@@ -4854,13 +5831,9 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
                 "01944200-0000-7000-8000-{:012x}",
                 (now_ms ^ addr_hash ^ (t.turn.unwrap_or(0).wrapping_mul(131))) & 0xffff_ffff_ffff
             );
-            if let Some(ev) = mon.observe(
-                mmmux_proto::orchestration::TaskChannelKind::Hc,
-                &t.address,
-                &sample,
-                now_ms,
-                event_id,
-            ) {
+            if let Some(ev) =
+                mon.observe(TaskChannelKind::Hc, &t.address, &sample, now_ms, event_id)
+            {
                 let _ = runtime.ipc_state.publish_local_task_event(ev);
             }
             emitted.push(hc_terminal_public_json(t));
@@ -6555,17 +7528,20 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
             }
         }
         "mmmux_inspect" => {
+            const MAX_AUTO_ENRICH: usize = 5;
+            const MAX_EXPLICIT_ENRICH: usize = 10;
+
             let authorized_workspaces = match runtime.guard.authorized_workspaces.lock() {
                 Ok(roots) => roots.clone(),
                 Err(_) => {
                     return mcp_tool_error(req_id, "guard_error", "workspace lock unavailable");
                 }
             };
-            #[cfg(unix)]
-            let hostname = crate::cloud_client::hostname();
-            #[cfg(not(unix))]
-            let hostname =
-                std::env::var("COMPUTERNAME").unwrap_or_else(|_| "workstation".to_owned());
+            let now_unix = unix_now();
+            let hostname = local_hostname();
+            let full_access_enabled = runtime.is_full_host_access_active(now_unix);
+            let (guard_mode, kill_switch) =
+                derive_guard_mode(runtime, now_unix, &authorized_workspaces);
             #[cfg(unix)]
             let running_tasks = match runtime.active_exec_commands.lock() {
                 Ok(active) => active.len(),
@@ -6579,6 +7555,23 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
             };
             #[cfg(not(unix))]
             let running_tasks = 0;
+
+            let targets = parse_string_list_arg(&args, "targets");
+            let status_filter = parse_string_list_arg(&args, "status_filter");
+            let local_only = args
+                .get("local_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let include_tail_lines = args
+                .get("include_tail_lines")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(80) as usize;
+            let include_git = args
+                .get("include_git")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
             let mut status = json!({
                 "device_id": runtime.local_device_id.as_deref().unwrap_or("dev_local"),
                 "hostname": hostname,
@@ -6586,7 +7579,9 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 "version": mmmux_core::brand::BRAND_VERSION,
                 "authorized_workspaces": authorized_workspaces,
                 "running_tasks": running_tasks,
-                "full_access_enabled": runtime.is_full_host_access_active(unix_now()),
+                "full_access_enabled": full_access_enabled,
+                "guard_mode": guard_mode,
+                "kill_switch": kill_switch,
                 "relay_rtt_ms": runtime.ipc_state.relay_rtt_ms(),
             });
             if let Ok(hc) = discover_hc_adapter(runtime)
@@ -6599,8 +7594,101 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                     .iter()
                     .map(|m| json!({ "name": m.name, "state": m.state }))
                     .collect();
-                let terminals: Vec<Value> =
-                    snap.terminals.iter().map(hc_terminal_public_json).collect();
+                let total_terminals = snap.terminals.len();
+                let selected: Vec<(&HcTerminalInfo, &'static str, String)> = snap
+                    .terminals
+                    .iter()
+                    .filter_map(|t| {
+                        let (topology, host_machine) = t.topology_info(&hostname, &snap.machines);
+                        if local_only && topology != "local" {
+                            return None;
+                        }
+                        if !terminal_matches_targets(t, &targets) {
+                            return None;
+                        }
+                        if !terminal_matches_status_filter(t, &status_filter) {
+                            return None;
+                        }
+                        Some((t, topology, host_machine))
+                    })
+                    .collect();
+                let filtered_terminals = selected.len();
+                let allow_enrichment = selected.len() <= MAX_AUTO_ENRICH
+                    || (!targets.is_empty() && selected.len() <= MAX_EXPLICIT_ENRICH);
+                if !allow_enrichment && (include_tail_lines > 0 || include_git) {
+                    obj.insert(
+                        "enrichment_skipped_reason".to_owned(),
+                        json!("too_many_terminals"),
+                    );
+                }
+                let terminals: Vec<Value> = selected
+                    .into_iter()
+                    .map(|(raw_t, topology, host_machine)| {
+                        let mut enriched = raw_t.clone();
+                        if allow_enrichment && let Ok(detail) = hc.get_json(&enriched.address) {
+                            enriched.merge_detail(detail);
+                        }
+                        let mut entry = hc_terminal_public_json(&enriched);
+                        if let Some(map) = entry.as_object_mut() {
+                            map.insert("topology".to_owned(), json!(topology));
+                            map.insert("host_machine".to_owned(), json!(host_machine));
+                            if allow_enrichment && include_tail_lines > 0 {
+                                let tail_skip_reason = if full_access_enabled {
+                                    None
+                                } else if topology != "local" {
+                                    Some("remote_terminal")
+                                } else if let Some(cwd) = enriched
+                                    .cwd
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    match authorize_git_cwd(cwd, false, &authorized_workspaces) {
+                                        Ok(_) => None,
+                                        Err("unauthorized_workspace") => {
+                                            Some("cwd_outside_authorized_workspace")
+                                        }
+                                        Err(other) => Some(other),
+                                    }
+                                } else {
+                                    Some("missing_cwd")
+                                };
+                                if let Some(reason) = tail_skip_reason {
+                                    map.insert("tail_skipped_reason".to_owned(), json!(reason));
+                                } else {
+                                    let tail = hc
+                                        .read_tail(&enriched.address, include_tail_lines)
+                                        .map(|raw| {
+                                            mmmux_core::secret_redactor::redact_terminal_tail(
+                                                &raw,
+                                                include_tail_lines,
+                                                8192,
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    map.insert("tail".to_owned(), json!(tail));
+                                }
+                            }
+                            if allow_enrichment && include_git {
+                                let git_val = if topology != "local" {
+                                    json!({ "ok": false, "reason": "remote_terminal_not_local_fs" })
+                                } else if let Some(cwd) = enriched.cwd.as_deref() {
+                                    collect_bounded_git_snapshot(
+                                        cwd,
+                                        full_access_enabled,
+                                        &authorized_workspaces,
+                                    )
+                                } else {
+                                    json!({ "ok": false, "reason": "missing_cwd" })
+                                };
+                                map.insert("git".to_owned(), git_val);
+                            }
+                        }
+                        entry
+                    })
+                    .collect();
+                obj.insert("total_terminals".to_owned(), json!(total_terminals));
+                obj.insert("filtered_terminals".to_owned(), json!(filtered_terminals));
                 obj.insert("hc_machines".to_owned(), Value::Array(machines));
                 obj.insert("hc_terminals".to_owned(), Value::Array(terminals));
             }
@@ -8444,18 +9532,33 @@ where
                                         })
                                     };
                                     match entry_info {
-                                        None => json!({
-                                            "kind": "tool_result_v2",
-                                            "request_id": req_id,
-                                            "result": mcp_tool_error(
-                                                json!(req_id),
-                                                "unknown_run_id",
-                                                format!("unknown or unauthorized continue_run_id '{cont_id}'"),
-                                            )
-                                            .get("result")
-                                            .cloned()
-                                            .unwrap_or(Value::Null)
-                                        }),
+                                        None => {
+                                            if let Some(completed) = rt_clone.lookup_completed_bg(
+                                                &cont_id,
+                                                &tenant_clone,
+                                                Some(session_epoch),
+                                                caller_principal,
+                                            ) {
+                                                json!({
+                                                    "kind": "tool_result_v2",
+                                                    "request_id": req_id,
+                                                    "result": format_bg_exec_read_result(&cont_id, &completed, &arguments)
+                                                })
+                                            } else {
+                                                json!({
+                                                    "kind": "tool_result_v2",
+                                                    "request_id": req_id,
+                                                    "result": mcp_tool_error(
+                                                        json!(req_id),
+                                                        "unknown_run_id",
+                                                        format!("unknown or unauthorized continue_run_id '{cont_id}'"),
+                                                    )
+                                                    .get("result")
+                                                    .cloned()
+                                                    .unwrap_or(Value::Null)
+                                                })
+                                            }
+                                        }
                                         Some((true, outcome_arc)) => {
                                             let finished_entry = {
                                                 let mut map = rt_clone.bg_commands.lock().unwrap();
@@ -8464,16 +9567,29 @@ where
                                             if let Some(e) = finished_entry {
                                                 let _ = e.join_handle.await;
                                             }
-                                            let val = outcome_arc
-                                                .lock()
-                                                .ok()
-                                                .and_then(|mut g| g.take())
-                                                .unwrap_or_else(|| json!({"error": "background command produced no result"}));
-                                            json!({
-                                                "kind": "tool_result_v2",
-                                                "request_id": req_id,
-                                                "result": val.get("result").cloned().unwrap_or(val)
-                                            })
+                                            if let Some(completed) = rt_clone.lookup_completed_bg(
+                                                &cont_id,
+                                                &tenant_clone,
+                                                Some(session_epoch),
+                                                caller_principal,
+                                            ) {
+                                                json!({
+                                                    "kind": "tool_result_v2",
+                                                    "request_id": req_id,
+                                                    "result": format_bg_exec_read_result(&cont_id, &completed, &arguments)
+                                                })
+                                            } else {
+                                                let val = outcome_arc
+                                                    .lock()
+                                                    .ok()
+                                                    .and_then(|mut g| g.take())
+                                                    .unwrap_or_else(|| json!({"error": "background command produced no result"}));
+                                                json!({
+                                                    "kind": "tool_result_v2",
+                                                    "request_id": req_id,
+                                                    "result": val.get("result").cloned().unwrap_or(val)
+                                                })
+                                            }
                                         }
                                         Some((false, _)) => json!({
                                             "kind": "tool_result_v2",
@@ -8592,6 +9708,15 @@ where
                                     match compile_consumer_tool_request(&rpc, &rt_clone) {
                                         Ok(ConsumerCompiledAction::DispatchMcp(compiled)) => {
                                             let bg_id = rt_clone.next_bg_run_id(session_epoch);
+                                            let cmd_preview = arguments
+                                                .get("command")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("exec");
+                                            rt_clone.publish_exec_job_event(
+                                                &bg_id,
+                                                mmmux_proto::orchestration::TaskExecutionStatus::Working,
+                                                format!("exec started: {cmd_preview}"),
+                                            );
                                             let (cancel_tx, cancel_rx) = watch::channel(false);
                                             let outcome_slot = Arc::new(Mutex::new(None::<Value>));
                                             let outcome_slot_cb = Arc::clone(&outcome_slot);
@@ -8600,6 +9725,11 @@ where
                                             let proof_for_cmd = exec_proof.clone();
                                             let ws_root_for_bg =
                                                 exec_proof.as_ref().map(|p| p.canon_root.clone());
+                                            let ws_root_for_completed = ws_root_for_bg.clone();
+                                            let rt_bg = Arc::clone(&rt_clone);
+                                            let bg_id_task = bg_id.clone();
+                                            let tenant_bg = tenant_clone.clone();
+                                            let caller_bg = caller_principal.to_owned();
                                             // Register foreground command BEFORE spawning so session shutdown
                                             // drains & terminates its PGID even during the sync window (`宿 8`).
                                             let registered = if let Ok(mut map) = rt_clone.bg_commands.lock() {
@@ -8607,9 +9737,40 @@ where
                                                     false
                                                 } else {
                                                     let join_handle = tokio::spawn(async move {
+                                                        let started = std::time::Instant::now();
                                                         let res = (*exec_for_cmd)(compiled, proof_for_cmd, cancel_rx).await;
+                                                        let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                                                        let (exec_status, status_label, exit_code, output_bytes) =
+                                                            extract_exec_job_outcome(&res);
+                                                        let res_with_id = inject_run_id_into_tool_result(res, &bg_id_task);
+                                                        let bare_cached = normalize_to_bare_tool_result(
+                                                            res_with_id.get("result").cloned().unwrap_or_else(|| res_with_id.clone()),
+                                                        );
+                                                        rt_bg.prune_and_store_completed_bg(
+                                                            bg_id_task.clone(),
+                                                            CompletedBackgroundCommand {
+                                                                tenant_id: tenant_bg,
+                                                                session_epoch,
+                                                                caller_principal: caller_bg,
+                                                                workspace_root: ws_root_for_completed,
+                                                                status: status_label.clone(),
+                                                                exit_code,
+                                                                duration_ms,
+                                                                completed_at_unix: unix_now(),
+                                                                access_seq: 0,
+                                                                output_bytes: output_bytes.clone(),
+                                                                raw_result: bare_cached,
+                                                            },
+                                                        );
+                                                        let summary = build_exec_terminal_summary(
+                                                            exit_code,
+                                                            duration_ms,
+                                                            &status_label,
+                                                            &output_bytes,
+                                                        );
+                                                        rt_bg.publish_exec_job_event(&bg_id_task, exec_status, summary);
                                                         if let Ok(mut g) = outcome_slot_cb.lock() {
-                                                            *g = Some(res);
+                                                            *g = Some(res_with_id);
                                                         }
                                                         let _ = done_tx.send(());
                                                     });
@@ -9824,6 +10985,9 @@ async fn run_prepared_serve(
     runtime
         .ipc_state
         .set_event_ledger_path(&args.socket_dir.join("events.db"))?;
+    if let Ok(mut mon) = runtime.hc_monitor.lock() {
+        mon.sync_min_local_seq(runtime.ipc_state.max_local_task_seq().saturating_add(1));
+    }
 
     let sock_path = args.socket_dir.join(BRAND_IPC_SOCKET_NAME);
     let server = IpcServer::bind_unix(&sock_path, Arc::clone(&runtime.ipc_state)).await?;
@@ -12134,8 +13298,13 @@ mod tests {
             .await
             .unwrap();
 
-            let bg_res_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
-            let bg_res: Value = serde_json::from_str(&bg_res_raw).unwrap();
+            let bg_res: Value = loop {
+                let raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if v.get("kind").and_then(Value::as_str) == Some("tool_result_v2") {
+                    break v;
+                }
+            };
             assert_eq!(
                 bg_res["result"]["structuredContent"]["status"],
                 "running_in_background"
@@ -12159,8 +13328,13 @@ mod tests {
             ))
             .await
             .unwrap();
-            let done_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
-            let done_v: Value = serde_json::from_str(&done_raw).unwrap();
+            let done_v: Value = loop {
+                let raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if v.get("kind").and_then(Value::as_str) == Some("tool_result_v2") {
+                    break v;
+                }
+            };
             assert_eq!(done_v["request_id"], "req_cmd_bg_poll");
             assert_eq!(done_v["result"]["exit_code"], 0);
             let _ = cmd_done_tx.send(());
@@ -12847,7 +14021,14 @@ mod tests {
             ))
             .await
             .unwrap();
-            let hold_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let hold_raw = loop {
+                let raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if v.get("kind").and_then(Value::as_str) == Some("task_events_uplift_v2") {
+                    continue;
+                }
+                break raw;
+            };
             let ControlFrameV2::ApprovalHoldV2(hold) =
                 decode_frame(&hold_raw, ConnectMode::ManagedCloud).unwrap()
             else {
@@ -12856,8 +14037,14 @@ mod tests {
             ipc.guard_submit_decision(&hold.approval_id, ApprovalDecision::AllowOnce, None, None)
                 .await
                 .unwrap();
-            let tui_raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
-            let tui_v: Value = serde_json::from_str(&tui_raw).unwrap();
+            let tui_v: Value = loop {
+                let raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if v.get("kind").and_then(Value::as_str) == Some("task_events_uplift_v2") {
+                    continue;
+                }
+                break v;
+            };
             assert_eq!(
                 tui_v["result"]["structuredContent"]["code"],
                 "backend_unavailable"
@@ -14753,5 +15940,725 @@ esac
         assert!(log_txt.contains("CMD:interrupt t901"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mmmux_inspect_filters_topology_guard_tail_git_and_cap() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mmmux_inspect_composite_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let auth_repo = dir.join("auth-repo");
+        let unauth_dir = dir.join("unauth-dir");
+        std::fs::create_dir_all(&auth_repo).unwrap();
+        std::fs::create_dir_all(&unauth_dir).unwrap();
+
+        // Initialize a minimal git repo inside the authorized workspace.
+        let init_ok = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&auth_repo)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if init_ok {
+            std::fs::write(auth_repo.join("a.txt"), "hello\n").unwrap();
+            let _ = std::process::Command::new("git")
+                .args(["config", "user.email", "test@example.com"])
+                .current_dir(&auth_repo)
+                .output();
+            let _ = std::process::Command::new("git")
+                .args(["config", "user.name", "Test User"])
+                .current_dir(&auth_repo)
+                .output();
+            let _ = std::process::Command::new("git")
+                .args(["add", "a.txt"])
+                .current_dir(&auth_repo)
+                .output();
+            let _ = std::process::Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(&auth_repo)
+                .output();
+            std::fs::write(auth_repo.join("dirty.txt"), "wip\n").unwrap();
+        }
+
+        let log_file = dir.join("hc_calls.log");
+        let fake_hc = dir.join("hc");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+echo "$*" >> "{log}"
+case "${{1:-}}" in
+  ls)
+    cat <<EOF
+{{"machines":[{{"name":"macbookair","state":"connected"}}],"terminals":[
+  {{"address":"t101","agent":"claude-code","name":"alpha","state":"live","status":"blocked","turn":2,"cwd":"{auth}","where":"ws / alpha"}},
+  {{"address":"t102","agent":"codex","name":"beta","state":"live","status":"done","turn":3,"cwd":"{unauth}","where":"ws / beta"}},
+  {{"address":"t103","agent":"zsh","name":"s3","state":"live","status":null,"turn":1,"cwd":"{unauth}","where":"ws / s3"}},
+  {{"address":"t104","agent":"codex","name":"s4","state":"live","status":"working","turn":1,"cwd":"{unauth}","where":"ws / s4"}},
+  {{"address":"t105","agent":"codex","name":"s5","state":"live","status":"working","turn":1,"cwd":"{unauth}","where":"ws / s5"}},
+  {{"address":"t106","agent":"codex","name":"no-cwd","state":"live","status":"idle","turn":1,"cwd":null,"where":"ws / no-cwd"}},
+  {{"address":"macbookair/t9","agent":"codex","name":"remote-box","state":"live","status":"idle","turn":5,"cwd":"/tmp/remote-ws","where":"remote / box"}}
+]}}
+EOF
+    ;;
+  get)
+    addr="${{2:-}}"
+    case "$addr" in
+      t101)
+        echo '{{"address":"t101","agent":null,"where":null,"status":{{"app":"claude-code","state":"blocked","title":"Approve patch","msg":"Allow write with token=ghp_SecretCanary1234567890?"}}}}'
+        ;;
+      *)
+        echo "{{\"address\":\"$addr\",\"status\":\"done\"}}"
+        ;;
+    esac
+    ;;
+  read)
+    printf '\033[33mPrompt: confirm action\033[0m\nexport API_KEY=sk-CanarySecret9876543210\nready?\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            log = log_file.display(),
+            auth = auth_repo.display(),
+            unauth = unauth_dir.display()
+        );
+        std::fs::write(&fake_hc, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_hc).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_hc, perms).unwrap();
+
+        let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let rt = Arc::new(HostV2Runtime::new(slot, Some("dev_inspect_p1".to_owned())));
+        *rt.hc_bin_override.write().unwrap() = Some(fake_hc.to_string_lossy().into_owned());
+        let (_tx, cancel_rx) = watch::channel(false);
+
+        // read_only when no authorized workspaces and not full_access.
+        let ro_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({ "id": 1, "params": { "name": "mmmux_inspect", "arguments": { "include_tail_lines": 5, "include_git": true } } }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        let ro = &ro_res["structuredContent"];
+        assert_eq!(ro["guard_mode"], "read_only");
+        assert_eq!(ro["kill_switch"], false);
+        assert_eq!(ro["total_terminals"], 7);
+        assert_eq!(ro["filtered_terminals"], 7);
+        assert_eq!(ro["enrichment_skipped_reason"], "too_many_terminals");
+        let calls_after_capped = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(!calls_after_capped.contains("get "));
+        assert!(!calls_after_capped.contains("read "));
+
+        // Authorize workspace -> sandbox mode; target t101 gets status_msg + tail + git.
+        rt.guard.authorize_workspace(&auth_repo).unwrap();
+        let target_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({
+                "id": 2,
+                "params": {
+                    "name": "mmmux_inspect",
+                    "arguments": {
+                        "targets": ["alpha"],
+                        "status_filter": ["blocked"],
+                        "local_only": true,
+                        "include_tail_lines": 10,
+                        "include_git": true
+                    }
+                }
+            }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        let tr = &target_res["structuredContent"];
+        assert_eq!(tr["guard_mode"], "sandbox");
+        assert_eq!(tr["filtered_terminals"], 1);
+        let t0 = &tr["hc_terminals"][0];
+        assert_eq!(t0["topology"], "local");
+        assert_eq!(t0["where"], "ws / alpha");
+        let msg = t0["status_msg"].as_str().unwrap();
+        assert!(msg.contains("Allow write"));
+        assert!(!msg.contains("ghp_SecretCanary1234567890"));
+        let tail = t0["tail"].as_str().unwrap();
+        assert!(!tail.contains('\x1b'));
+        assert!(!tail.contains("sk-CanarySecret9876543210"));
+        assert!(tail.contains("Prompt: confirm action"));
+        if init_ok {
+            assert_eq!(t0["git"]["ok"], true);
+            assert_eq!(t0["git"]["dirty_count"], 1);
+            assert!(!t0["git"]["head"].as_str().unwrap_or("").is_empty());
+        }
+
+        // Unauthorized cwd refuses both git and tail inspection without calling hc read.
+        let unauth_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({
+                "id": 3,
+                "params": {
+                    "name": "mmmux_inspect",
+                    "arguments": { "targets": ["t102"], "include_tail_lines": 10, "include_git": true }
+                }
+            }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        let ut0 = &unauth_res["structuredContent"]["hc_terminals"][0];
+        assert_eq!(ut0["git"]["reason"], "unauthorized_workspace");
+        assert!(ut0.get("tail").is_none());
+        assert_eq!(
+            ut0["tail_skipped_reason"],
+            "cwd_outside_authorized_workspace"
+        );
+
+        // Local terminal without cwd refuses tail inspection with missing_cwd.
+        let nocwd_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({
+                "id": 31,
+                "params": {
+                    "name": "mmmux_inspect",
+                    "arguments": { "targets": ["t106"], "include_tail_lines": 10 }
+                }
+            }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        let nt0 = &nocwd_res["structuredContent"]["hc_terminals"][0];
+        assert!(nt0.get("tail").is_none());
+        assert_eq!(nt0["tail_skipped_reason"], "missing_cwd");
+
+        // local_only excludes remote terminals; without local_only remote is tagged hc_remote and skips tail/git.
+        let remote_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({
+                "id": 4,
+                "params": {
+                    "name": "mmmux_inspect",
+                    "arguments": { "targets": ["t9"], "include_tail_lines": 10, "include_git": true }
+                }
+            }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        let rt0 = &remote_res["structuredContent"]["hc_terminals"][0];
+        assert_eq!(rt0["topology"], "hc_remote");
+        assert_eq!(rt0["host_machine"], "macbookair");
+        assert_eq!(rt0["git"]["reason"], "remote_terminal_not_local_fs");
+        assert!(rt0.get("tail").is_none());
+        assert_eq!(rt0["tail_skipped_reason"], "remote_terminal");
+        let calls_before_fa = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(!calls_before_fa.contains("read t102"));
+        assert!(!calls_before_fa.contains("read t106"));
+        assert!(!calls_before_fa.contains("read macbookair/t9"));
+
+        // full_access + kill_switch reflected.
+        rt.guard.set_local_full_access(true);
+        let fa_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({ "id": 5, "params": { "name": "mmmux_inspect", "arguments": { "local_only": true } } }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        assert_eq!(fa_res["structuredContent"]["guard_mode"], "full_access");
+        assert_eq!(fa_res["structuredContent"]["filtered_terminals"], 6);
+
+        rt.guard.kill_switch.engage();
+        let ks_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({ "id": 6, "params": { "name": "mmmux_inspect", "arguments": {} } }),
+            &rt,
+            None,
+            cancel_rx,
+        )
+        .await;
+        assert_eq!(ks_res["structuredContent"]["kill_switch"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_hc_transitions_enriches_blocked_and_done_and_skips_unchanged_ticks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mmmux_hc_summary_p1_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("hc_calls.log");
+        let state_file = dir.join("state.txt");
+        let turn_file = dir.join("turn.txt");
+        std::fs::write(&state_file, "working").unwrap();
+        std::fs::write(&turn_file, "1").unwrap();
+
+        let fake_hc = dir.join("hc");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+echo "$*" >> "{log}"
+ST=$(cat "{state}")
+TN=$(cat "{turn}")
+case "${{1:-}}" in
+  ls)
+    cat <<EOF
+{{"machines":[],"terminals":[{{"address":"t701","agent":"claude-code","name":"w1","state":"live","status":"$ST","turn":$TN,"cwd":"/tmp/no-git","where":"proj / task"}}]}}
+EOF
+    ;;
+  get)
+    if [ "$ST" = "blocked" ]; then
+      echo '{{"address":"t701","status":{{"app":"claude-code","state":"blocked","title":"Confirm deploy","msg":"Need approval for key=sk-TopSecret1234567890abcd"}}}}'
+    else
+      echo '{{"address":"t701","status":{{"app":"claude-code","state":"done"}}}}'
+    fi
+    ;;
+  read)
+    printf '\033[32mAll 14 checks passed\033[0m\nsecret=ghp_TailSecret1234567890abcd\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            log = log_file.display(),
+            state = state_file.display(),
+            turn = turn_file.display()
+        );
+        std::fs::write(&fake_hc, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_hc).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_hc, perms).unwrap();
+
+        let slot: crate::pool_slot::CrossDevicePoolSlot = Arc::new(RwLock::new(None));
+        let rt = Arc::new(HostV2Runtime::new(slot, Some("dev_summary_p1".to_owned())));
+        *rt.hc_bin_override.write().unwrap() = Some(fake_hc.to_string_lossy().into_owned());
+        let hc = discover_hc_adapter(&rt).unwrap();
+
+        // Tick 1: working -> no hc get/read calls.
+        let _ = refresh_hc_transitions(&rt, &hc);
+        // Tick 2: still working -> still no hc get/read calls.
+        let _ = refresh_hc_transitions(&rt, &hc);
+        let calls_working = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(!calls_working.contains("get "));
+        assert!(!calls_working.contains("read "));
+
+        // Tick 3: working -> blocked -> fetches hc get, redacts secret, <= 280B.
+        std::fs::write(&state_file, "blocked").unwrap();
+        let _ = refresh_hc_transitions(&rt, &hc);
+        let calls_after_blocked = std::fs::read_to_string(&log_file).unwrap_or_default();
+        let blocked_get_count = calls_after_blocked.matches("get t701").count();
+        assert_eq!(blocked_get_count, 1);
+
+        // Tick 4: remains blocked -> ZERO extra get/read calls.
+        let _ = refresh_hc_transitions(&rt, &hc);
+        let calls_still_blocked = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert_eq!(calls_still_blocked.matches("get t701").count(), 1);
+
+        // Tick 5: turn advances to 2 and completes as done (no status_msg) -> fetches hc read tail snippet.
+        std::fs::write(&turn_file, "2").unwrap();
+        std::fs::write(&state_file, "done").unwrap();
+        let _ = refresh_hc_transitions(&rt, &hc);
+
+        let (_cursor, _has_more, events) = rt.ipc_state.query_local_task_events(0, true, None, 20);
+        let blocked_ev = events
+            .iter()
+            .find(|e| e.status == mmmux_proto::orchestration::TaskExecutionStatus::Blocked)
+            .expect("blocked event");
+        let b_sum = blocked_ev.summary.as_deref().unwrap_or("");
+        assert!(b_sum.contains("Confirm deploy"));
+        assert!(b_sum.contains("Need approval"));
+        assert!(!b_sum.contains("sk-TopSecret1234567890abcd"));
+        assert!(b_sum.len() <= 280);
+        assert!(blocked_ev.validate().is_ok());
+
+        let done_ev = events
+            .iter()
+            .find(|e| e.status == mmmux_proto::orchestration::TaskExecutionStatus::Done)
+            .expect("done event");
+        let d_sum = done_ev.summary.as_deref().unwrap_or("");
+        assert!(d_sum.contains("All 14 checks passed"));
+        assert!(!d_sum.contains('\x1b'));
+        assert!(!d_sum.contains("ghp_TailSecret1234567890abcd"));
+        assert!(d_sum.len() <= 280);
+        assert!(done_ev.validate().is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completed_bg_cache_enforces_lru_ttl_cap_and_utf8_slicing() {
+        let rt = HostV2Runtime::new(
+            crate::pool_slot::CrossDevicePoolSlot::default(),
+            Some("dev_bg_cache".to_owned()),
+        );
+        let now = unix_now();
+        // Expired TTL entry is evicted on store and lookup.
+        rt.prune_and_store_completed_bg(
+            "bg_expired".to_owned(),
+            CompletedBackgroundCommand {
+                tenant_id: "ten".to_owned(),
+                session_epoch: 1,
+                caller_principal: "alice".to_owned(),
+                workspace_root: None,
+                status: "completed".to_owned(),
+                exit_code: Some(0),
+                duration_ms: 10,
+                completed_at_unix: now.saturating_sub(COMPLETED_BG_COMMAND_TTL_SEC + 10),
+                access_seq: 0,
+                output_bytes: "old".to_owned(),
+                raw_result: json!({"content": [], "structuredContent": {"status": "completed"}}),
+            },
+        );
+        assert!(
+            rt.lookup_completed_bg("bg_expired", "ten", Some(1), "alice")
+                .is_none()
+        );
+
+        // Insert 33 fresh entries -> max 32 retained (LRU evicted).
+        for i in 0..=MAX_COMPLETED_BG_COMMANDS {
+            let id = format!("bg_{i}");
+            rt.prune_and_store_completed_bg(
+                id,
+                CompletedBackgroundCommand {
+                    tenant_id: "ten".to_owned(),
+                    session_epoch: 1,
+                    caller_principal: "alice".to_owned(),
+                    workspace_root: None,
+                    status: "completed".to_owned(),
+                    exit_code: Some(0),
+                    duration_ms: i as u64,
+                    completed_at_unix: now,
+                    access_seq: 0,
+                    output_bytes: format!("line-{i}"),
+                    raw_result: json!({"content": [], "structuredContent": {"status": "completed"}}),
+                },
+            );
+            if i == 5 {
+                // Touch bg_0 after bg_1..=bg_5 so bg_1 becomes LRU instead of bg_0.
+                let _ = rt.lookup_completed_bg("bg_0", "ten", Some(1), "alice");
+            }
+        }
+        assert_eq!(
+            rt.completed_bg_commands.lock().unwrap().len(),
+            MAX_COMPLETED_BG_COMMANDS
+        );
+        assert!(
+            rt.lookup_completed_bg("bg_0", "ten", Some(1), "alice")
+                .is_some()
+        );
+        assert!(
+            rt.lookup_completed_bg("bg_1", "ten", Some(1), "alice")
+                .is_none()
+        );
+
+        // UTF-8 safe head cap and offset/max_bytes slice pagination.
+        let utf8_text = "你好世界-ABC-测试输出";
+        let capped = cap_utf8_bytes_head(utf8_text, 7);
+        assert!(capped.len() <= 7);
+        assert!(std::str::from_utf8(capped.as_bytes()).is_ok());
+
+        let completed = CompletedBackgroundCommand {
+            tenant_id: "ten".to_owned(),
+            session_epoch: 1,
+            caller_principal: "alice".to_owned(),
+            workspace_root: None,
+            status: "completed".to_owned(),
+            exit_code: Some(0),
+            duration_ms: 42,
+            completed_at_unix: now,
+            access_seq: 0,
+            output_bytes: utf8_text.to_owned(),
+            raw_result: json!({"content": [{"type":"text","text":utf8_text}], "structuredContent": {"status":"completed","exit_code":0,"output":utf8_text}}),
+        };
+        let mut offset = 0usize;
+        let mut reassembled = String::new();
+        for _ in 0..10 {
+            let page = format_bg_exec_read_result(
+                "bg_utf8",
+                &completed,
+                &json!({ "offset": offset, "max_bytes": 5 }),
+            );
+            let sc = &page["structuredContent"];
+            reassembled.push_str(sc["output"].as_str().unwrap());
+            offset = sc["next_offset"].as_u64().unwrap() as usize;
+            if sc["has_more"] == false {
+                break;
+            }
+        }
+        assert_eq!(reassembled, utf8_text);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stdio_exec_start_emits_exec_task_events_and_supports_read_slicing() {
+        let root = std::env::temp_dir().join(format!(
+            "mmmux_exec_events_p2a_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_canon = std::fs::canonicalize(&ws).unwrap();
+        let db_path = root.join("events.db");
+
+        let rt = Arc::new(HostV2Runtime::new(
+            crate::pool_slot::CrossDevicePoolSlot::default(),
+            Some("dev_exec_p2a".to_owned()),
+        ));
+        rt.ipc_state.set_event_ledger_path(&db_path).unwrap();
+        rt.authorize_workspace(&ws_canon).unwrap();
+        rt.guard
+            .automation_rules
+            .lock()
+            .unwrap()
+            .push(mmmux_core::guard::ScopedAutomationRule {
+                rule_id: "rule_exec_p2a".to_owned(),
+                path_prefix: ws_canon.clone(),
+                allowed_tools: vec!["mmmux_exec_start".to_owned()],
+                command_prefixes: vec!["sh".to_owned()],
+                expires_at_unix: unix_now() + 3600,
+                remaining_uses: 10,
+            });
+
+        // 1. Passing command with ANSI + secret token -> Done event + paginated exec_read.
+        let ok_cmd = "sh -c 'printf \"\\033[32mhello-slice-0123456789\\033[0m token=ghp_CanarySecret9876543210\\nfinal-ok\\n\"'";
+        let start_resp = crate::mcp_stdio::handle_jsonrpc_request(
+            &rt,
+            "dev_exec_p2a",
+            Some(ToolProfile::Pro18),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mmmux_exec_start",
+                    "arguments": { "command": ok_cmd, "root": ws_canon.display().to_string() }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let run_id = start_resp["result"]["structuredContent"]["run_id"]
+            .as_str()
+            .expect("run_id present")
+            .to_owned();
+
+        let wait_resp = crate::mcp_stdio::handle_jsonrpc_request(
+            &rt,
+            "dev_exec_p2a",
+            Some(ToolProfile::Pro18),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "task_wait",
+                    "arguments": { "task_ids": [run_id], "since_cursor": 0, "timeout_ms": 5000 }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wait_resp["result"]["structuredContent"]["outcome"],
+            "terminal"
+        );
+        let term_ev = &wait_resp["result"]["structuredContent"]["events"][0];
+        assert_eq!(term_ev["channel"], "exec");
+        assert_eq!(term_ev["status"], "done");
+        let sum = term_ev["summary"].as_str().unwrap();
+        assert!(sum.contains("exit=0"));
+        assert!(sum.contains("ms"));
+        assert!(!sum.contains('\x1b'));
+        assert!(!sum.contains("ghp_CanarySecret9876543210"));
+        assert!(sum.len() <= 280);
+
+        // Verify both Working and Done events persisted in SQLite.
+        let evs_resp = crate::mcp_stdio::handle_jsonrpc_request(
+            &rt,
+            "dev_exec_p2a",
+            Some(ToolProfile::Pro18),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "task_events",
+                    "arguments": { "task_ids": [run_id], "since_cursor": 0 }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let evs = evs_resp["result"]["structuredContent"]["events"]
+            .as_array()
+            .unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0]["status"], "working");
+        assert_eq!(evs[1]["status"], "done");
+
+        // Paginate output with offset + max_bytes on completed cache.
+        let p1 = crate::mcp_stdio::handle_jsonrpc_request(
+            &rt,
+            "dev_exec_p2a",
+            Some(ToolProfile::Pro18),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "mmmux_exec_read",
+                    "arguments": { "run_id": run_id, "offset": 0, "max_bytes": 12 }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let p1_sc = &p1["result"]["structuredContent"];
+        assert_eq!(p1_sc["has_more"], true);
+        assert_eq!(p1_sc["offset"], 0);
+        assert_eq!(p1_sc["returned_bytes"], 12);
+        let next_off = p1_sc["next_offset"].as_u64().unwrap();
+        let p2 = crate::mcp_stdio::handle_jsonrpc_request(
+            &rt,
+            "dev_exec_p2a",
+            Some(ToolProfile::Pro18),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "mmmux_exec_read",
+                    "arguments": { "run_id": run_id, "offset": next_off, "max_bytes": 512 }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let combined = format!(
+            "{}{}",
+            p1_sc["output"].as_str().unwrap(),
+            p2["result"]["structuredContent"]["output"]
+                .as_str()
+                .unwrap()
+        );
+        assert!(combined.contains("hello-slice-0123456789"));
+        assert!(combined.contains("final-ok"));
+        assert_eq!(p2["result"]["structuredContent"]["has_more"], false);
+
+        // 2. Failing command (exit 7) -> Failed event in task_wait.
+        let fail_start = crate::mcp_stdio::handle_jsonrpc_request(
+            &rt,
+            "dev_exec_p2a",
+            Some(ToolProfile::Pro18),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "mmmux_exec_start",
+                    "arguments": { "command": "sh -c 'echo boom; exit 7'", "root": ws_canon.display().to_string() }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let fail_id = fail_start["result"]["structuredContent"]["run_id"]
+            .as_str()
+            .expect("fail run_id")
+            .to_owned();
+        let fail_wait = crate::mcp_stdio::handle_jsonrpc_request(
+            &rt,
+            "dev_exec_p2a",
+            Some(ToolProfile::Pro18),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "task_wait",
+                    "arguments": { "task_ids": [fail_id], "since_cursor": 0, "timeout_ms": 5000 }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let fail_ev = &fail_wait["result"]["structuredContent"]["events"][0];
+        assert_eq!(fail_ev["channel"], "exec");
+        assert_eq!(fail_ev["status"], "failed");
+        assert!(fail_ev["summary"].as_str().unwrap().contains("exit=7"));
+
+        // 3. Revoking workspace purges completed_bg_commands for that workspace and blocks mmmux_exec_read.
+        let other_ws = root.join("other_ws");
+        std::fs::create_dir_all(&other_ws).unwrap();
+        let other_ws_canon = std::fs::canonicalize(&other_ws).unwrap();
+        rt.authorize_workspace(&other_ws_canon).unwrap();
+        rt.prune_and_store_completed_bg(
+            "bg_other_ws".to_owned(),
+            CompletedBackgroundCommand {
+                tenant_id: "local_standalone".to_owned(),
+                session_epoch: 0,
+                caller_principal: "local_stdio".to_owned(),
+                workspace_root: Some(other_ws_canon.clone()),
+                status: "completed".to_owned(),
+                exit_code: Some(0),
+                duration_ms: 5,
+                completed_at_unix: unix_now(),
+                access_seq: 0,
+                output_bytes: "other-ws-ok".to_owned(),
+                raw_result: json!({"content": [{"type":"text","text":"other-ws-ok"}], "structuredContent": {"status":"completed","exit_code":0,"output":"other-ws-ok"}}),
+            },
+        );
+        assert!(rt.revoke_workspace(&ws_canon).unwrap());
+        let after_revoke_read = crate::mcp_stdio::handle_jsonrpc_request(
+            &rt,
+            "dev_exec_p2a",
+            Some(ToolProfile::Pro18),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "mmmux_exec_read",
+                    "arguments": { "run_id": run_id }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_revoke_read["result"]["isError"], true);
+        assert_eq!(
+            after_revoke_read["result"]["structuredContent"]["code"],
+            "unknown_run_id"
+        );
+        // Unrelated workspace entry survives revocation.
+        assert!(
+            rt.lookup_completed_bg("bg_other_ws", "local_standalone", Some(0), "local_stdio")
+                .is_some()
+        );
+        // Async revocation also purges completed entries under the revoked workspace.
+        assert!(
+            rt.revoke_workspace_async(&other_ws_canon, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rt.lookup_completed_bg("bg_other_ws", "local_standalone", Some(0), "local_stdio")
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

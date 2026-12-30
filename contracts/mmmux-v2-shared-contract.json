@@ -138,6 +138,14 @@
         "supports_approval_id": true
       },
       {
+        "name": "mmmux_exec_read",
+        "read_only": true,
+        "required_args": [
+          "run_id"
+        ],
+        "supports_approval_id": false
+      },
+      {
         "name": "mmmux_exec_kill",
         "read_only": false,
         "required_args": [

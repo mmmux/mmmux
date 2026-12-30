@@ -548,6 +548,18 @@ impl DaemonIpcState {
         (latest_seq, has_more, events)
     }
 
+    pub fn max_local_task_seq(&self) -> u64 {
+        if let Ok(ledger_guard) = self.event_ledger.lock()
+            && let Some(ref ledger) = *ledger_guard
+        {
+            return ledger.max_local_seq().unwrap_or(0);
+        }
+        self.task_events
+            .read()
+            .map(|q| q.iter().map(|e| e.local_seq).max().unwrap_or(0))
+            .unwrap_or(0)
+    }
+
     pub fn ack_task_event_ids(&self, event_ids: &[String]) {
         if event_ids.is_empty() {
             return;
