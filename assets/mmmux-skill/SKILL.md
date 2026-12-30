@@ -1,10 +1,10 @@
 ---
 name: mmmux
-version: 26.1228.25
+version: 26.1228.26
 description: Unified mmmux middleware orchestration skill for Run / Task / Dispatch / Decision Gate / SessionStream across hc, rex, and tmux backends, with self-check, multi-client onboarding, cross-machine routing, and 10-14 step budget rules.
 ---
 
-# mmmux Orchestration Skill (`26.1228.25`)
+# mmmux Orchestration Skill (`26.1228.26`)
 
 `mmmux` is the **middleware control plane** between any upper orchestrator (Web Chat, IDE/ADE, Bot, or Webhook) and local or remote execution backends (`hc`, `rex`, `tmux`). Keep this entrypoint compact; load `references/*.md` on demand via `mmmux_skill(action="load", name="references/<file>.md")`.
 
@@ -55,7 +55,7 @@ description: Unified mmmux middleware orchestration skill for Run / Task / Dispa
   - Issue independent read-only probes in parallel; strip ANSI; resolve interactive blocks in `/supervisor` or tray.
   - Offload long tasks to `mmmux_prompt` / `mmmux_exec_start` -> `task_wait(task_ids, timeout_ms<=45000)` -> `mmmux_exec_read(run_id, offset, max_bytes)` or `task_events(since_cursor)`. Never run shell `sleep` polling loops; yield to `[mmmux wake]`.
 
-## On-Demand References (Server `26.1228.25`)
+## On-Demand References (Server `26.1228.26`)
 
 - `references/bootstrap-and-self-optimization.md` — Self-install/health check, multi-client & PAT setup, cross-machine routing, 10–14 step budget playbook
 - `references/middleware-backends.md` — `hc` / `rex` / `tmux` normalization matrix, `direct_enrolled` vs `hc_remote`, and `SessionStream`

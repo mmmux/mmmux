@@ -2569,3 +2569,191 @@ test("user sees Notebook mode blocking hint when Gemini is in a Notebook route o
   }
 });
 
+test("user picks custom_mcp connector from real Gemini at-mentions v2 grouped menu while skipping Notebooks, Styles, and unconnected tools | Given .cdk-overlay-pane.at-mentions-menu-redesign-panel with Notebooks, Styles, unconnected Connectors, custom_mcp__abc123 Mmmux, and an unrelated overlay | When getComposerOwnedPopup and inspectComposerAppCandidates run | Then v2 panel is selected, custom_mcp wins uniquely, Styles-only sets maskedByNotebook false, and Notebooks-only sets maskedByNotebook true", () => {
+  const { adapter, doc, root } = loadGeminiRuntime({ url: "https://gemini.google.com/u/1/app/cf27d19e03a95aff" });
+  const editor = makeNode({ tag: "div", attrs: { contenteditable: "true" }, text: "@mmmux" });
+  const scope = makeNode({ tag: "input-area-v2", children: [editor] });
+  root.appendChild(scope);
+  doc.activeElement = editor;
+  adapter.elementVisible = () => true;
+  adapter.getInputEl = () => editor;
+  adapter.getComposerScope = () => scope;
+  adapter.getComposerTextWithoutAppPills = () => "@mmmux";
+
+  const makeItem = ({ id, key, title, iconSrc = "", extraChildren = [] }) => makeNode({
+    tag: "button",
+    attrs: {
+      type: "button",
+      role: "menuitem",
+      class: "at-mentions-v2-item ng-star-inserted",
+      id,
+      "data-item-key": key,
+      "aria-label": title,
+    },
+    children: [
+      ...(iconSrc ? [makeNode({ tag: "img", attrs: { class: "at-mentions-v2-item-icon", src: iconSrc } })] : []),
+      makeNode({ tag: "span", attrs: { class: "at-mentions-v2-item-title" }, text: title }),
+      ...extraChildren,
+    ],
+  });
+  const makeGroup = (headerText, items) => makeNode({
+    tag: "div",
+    attrs: { class: "at-mentions-v2-group" },
+    children: [
+      makeNode({ tag: "div", attrs: { class: "at-mentions-v2-group-header" }, text: headerText }),
+      ...items,
+    ],
+  });
+
+  // Unrelated overlay tooltip/menu should not cause ambiguity against .at-mentions-menu-redesign-panel.
+  const unrelatedOverlay = makeNode({
+    tag: "div",
+    attrs: { class: "cdk-overlay-pane" },
+    children: [makeNode({ tag: "button", text: "Dismiss" })],
+  });
+
+  const nbItem = makeItem({ id: "at-mentions-v2-item-nb", key: "3:notebook__3df8f10c::MMmux", title: "MMmux" });
+  const styleItem = makeItem({ id: "at-mentions-v2-item-st", key: "6:uuid-123::MMmux", title: "MMmux" });
+  const unconnectedItem = makeItem({
+    id: "at-mentions-v2-item-uc",
+    key: "0:mmmux_tool::Mmmux",
+    title: "Mmmux",
+    extraChildren: [makeNode({ tag: "span", text: "Connect" })],
+  });
+  const customMcpItem = makeItem({
+    id: "at-mentions-v2-item-0",
+    key: "1:custom_mcp__abc123::Mmmux",
+    title: "Mmmux",
+    iconSrc: "https://www.google.com/s2/favicons?domain=mmmux.com&sz=32",
+  });
+
+  const v2Panel = makeNode({
+    tag: "div",
+    attrs: { class: "cdk-overlay-pane at-mentions-menu-redesign-panel" },
+    children: [
+      makeGroup("Notebooks", [nbItem]),
+      makeGroup("Styles", [styleItem]),
+      makeGroup("Connectors", [unconnectedItem, customMcpItem]),
+    ],
+  });
+  root.appendChild(unrelatedOverlay);
+  root.appendChild(v2Panel);
+
+  assert.equal(adapter.getComposerOwnedPopup(editor), v2Panel);
+  const fullRes = adapter.inspectComposerAppCandidates("mmmux");
+  assert.equal(fullRes.rawMatchCount, 4);
+  assert.equal(fullRes.blockedResourceCount, 2);
+  assert.equal(fullRes.blockedNotebookCount, 1);
+  assert.equal(fullRes.maskedByNotebook, false);
+  assert.deepEqual([...fullRes.candidates], [customMcpItem]);
+  assert.deepEqual([...adapter.getComposerAppCandidates("mmmux")], [customMcpItem]);
+
+  // Styles-only popup -> empty candidates, maskedByNotebook false.
+  v2Panel.remove();
+  const stylesOnlyPanel = makeNode({
+    tag: "div",
+    attrs: { class: "cdk-overlay-pane at-mentions-menu-redesign-panel" },
+    children: [makeGroup("Styles", [makeItem({ id: "st-only", key: "6:uuid-123::MMmux", title: "MMmux" })])],
+  });
+  root.appendChild(stylesOnlyPanel);
+  const stylesRes = adapter.inspectComposerAppCandidates("mmmux");
+  assert.deepEqual([...stylesRes.candidates], []);
+  assert.equal(stylesRes.blockedResourceCount, 1);
+  assert.equal(stylesRes.blockedNotebookCount, 0);
+  assert.equal(stylesRes.maskedByNotebook, false);
+
+  // Notebooks-only popup -> empty candidates, maskedByNotebook true.
+  stylesOnlyPanel.remove();
+  const nbOnlyPanel = makeNode({
+    tag: "div",
+    attrs: { class: "cdk-overlay-pane at-mentions-menu-redesign-panel" },
+    children: [makeGroup("Notebooks", [makeItem({ id: "nb-only", key: "3:notebook__3df8f10c::MMmux", title: "MMmux" })])],
+  });
+  root.appendChild(nbOnlyPanel);
+  const nbRes = adapter.inspectComposerAppCandidates("mmmux");
+  assert.deepEqual([...nbRes.candidates], []);
+  assert.equal(nbRes.blockedResourceCount, 1);
+  assert.equal(nbRes.blockedNotebookCount, 1);
+  assert.equal(nbRes.maskedByNotebook, true);
+});
+
+test("user verifies real Gemini v2 custom_mcp inline and query chips while rejecting notebooklm and tool-less chips | Given Gemini composer and user-query with data-at-mention-chip and data-mention-tool-name markup | When getSelectedComposerApps, getComposerTextWithoutAppPills, composerHasOnlyAppPills, getVerifiedAppChipNodes, and getLatestUserAppKeywords run | Then custom_mcp__abc123 resolves mmmux with empty plain text while notebooklm and tool-less chips return empty", () => {
+  const { adapter } = loadGeminiRuntime({ url: "https://gemini.google.com/u/1/app/cf27d19e03a95aff" });
+  adapter.elementVisible = () => true;
+  adapter.isSendButton = () => false;
+
+  // 1. Composer real custom_mcp chip.
+  const inlineChip = makeNode({
+    tag: "span",
+    attrs: {
+      class: "inline-chip-pill",
+      dir: "auto",
+      "data-at-mention-chip": "true",
+      "data-mention-tool-name": "custom_mcp__abc123",
+      "data-doc-chip-title": "Mmmux",
+    },
+    children: [
+      makeNode({ tag: "span", attrs: { class: "inline-chip-leading inline-chip-leading--custom-icon" } }),
+      makeNode({ tag: "span", attrs: { class: "inline-chip-label" }, text: "Mmmux" }),
+    ],
+  });
+  const outerWrap = makeNode({ tag: "span", attrs: { contenteditable: "false" }, children: [inlineChip] });
+  const editor = makeNode({ tag: "div", attrs: { contenteditable: "true" }, children: [outerWrap] });
+  const scope = makeNode({ tag: "input-area-v2", children: [editor] });
+  adapter.getInputEl = () => editor;
+  adapter.getComposerScope = () => scope;
+
+  assert.deepEqual([...adapter.getSelectedComposerApps()], ["mmmux"]);
+  assert.equal(adapter.getComposerTextWithoutAppPills(), "");
+  assert.equal(adapter.composerHasOnlyAppPills(["mmmux"]), true);
+
+  // 2. user-query real custom_mcp chip.
+  const queryChip = makeNode({
+    tag: "span",
+    attrs: {
+      "data-at-mention-chip": "true",
+      class: "query-mention-chip",
+      "data-mention-tool-name": "custom_mcp__abc123",
+    },
+    children: [makeNode({ tag: "span", attrs: { class: "query-mention-chip-title" }, text: "Mmmux" })],
+  });
+  const userEl = makeNode({ tag: "user-query", children: [queryChip] });
+  assert.deepEqual([...adapter.getVerifiedAppChipNodes(userEl)], [queryChip]);
+  assert.deepEqual([...adapter.getLatestUserAppKeywords(userEl)], ["mmmux"]);
+
+  // 3. Negative chips: notebooklm and tool-less doc/notebook chip fail closed.
+  const notebookChip = makeNode({
+    tag: "span",
+    attrs: {
+      class: "inline-chip-pill",
+      "data-at-mention-chip": "true",
+      "data-mention-tool-name": "notebooklm",
+      "data-doc-chip-title": "MMmux",
+    },
+    children: [makeNode({ tag: "span", attrs: { class: "inline-chip-label" }, text: "MMmux" })],
+  });
+  const toolLessChip = makeNode({
+    tag: "span",
+    attrs: {
+      class: "inline-chip-pill",
+      "data-at-mention-chip": "true",
+      "data-doc-chip-title": "MMmux",
+    },
+    children: [makeNode({ tag: "span", attrs: { class: "inline-chip-label" }, text: "MMmux" })],
+  });
+  const negEditor = makeNode({
+    tag: "div",
+    attrs: { contenteditable: "true" },
+    children: [
+      makeNode({ tag: "span", attrs: { contenteditable: "false" }, children: [notebookChip] }),
+      makeNode({ tag: "span", attrs: { contenteditable: "false" }, children: [toolLessChip] }),
+    ],
+  });
+  const negScope = makeNode({ tag: "input-area-v2", children: [negEditor] });
+  adapter.getInputEl = () => negEditor;
+  adapter.getComposerScope = () => negScope;
+  assert.deepEqual([...adapter.getSelectedComposerApps()], []);
+  assert.deepEqual([...adapter.getVerifiedAppChipNodes(makeNode({ tag: "user-query", children: [notebookChip, toolLessChip] }))], []);
+});
+
+
