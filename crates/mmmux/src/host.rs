@@ -3028,6 +3028,7 @@ impl HostV2Runtime {
                 let operation_summary = match tool_name {
                     "mmmux_fs_list" => "List files",
                     "read_files" | "mmmux_fs_read" => "Read files",
+                    "mmmux_fs_image" => "Read image",
                     "browse_files" | "mmmux_fs_grep" => "Browse or search files",
                     "write_file" | "mmmux_fs_write" | "mmmux_fs_edit" | "mmmux_fs_patch" => {
                         "Modify files"
@@ -5356,6 +5357,88 @@ fn expand_full_host_path(raw: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(trimmed))
 }
 
+const MAX_FS_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+fn detect_image_mime(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn read_capped_image_path(path: &Path) -> Result<Vec<u8>, (&'static str, String)> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(|e| ("io_error", format!("open: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ("io_error", format!("metadata: {e}")))?;
+    if !meta.is_file() {
+        return Err(("path_not_file", "target path is not a regular file".to_owned()));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_FS_IMAGE_BYTES));
+    file.take((MAX_FS_IMAGE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ("io_error", format!("read: {e}")))?;
+    Ok(bytes)
+}
+
+fn build_fs_image_mcp_result(
+    path_display: &str,
+    bytes: &[u8],
+    path: &Path,
+) -> Result<Value, (&'static str, String)> {
+    if bytes.is_empty() {
+        return Err(("invalid_image", "image file is empty".to_owned()));
+    }
+    if bytes.len() > MAX_FS_IMAGE_BYTES {
+        return Err((
+            "image_too_large",
+            format!("image exceeds maximum size of {MAX_FS_IMAGE_BYTES} bytes"),
+        ));
+    }
+    let Some(mime) = detect_image_mime(path, bytes) else {
+        return Err((
+            "unsupported_image_type",
+            "unsupported image format (expected PNG, JPEG, GIF, or WebP)".to_owned(),
+        ));
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(json!({
+        "content": [
+            {
+                "type": "image",
+                "data": encoded,
+                "mimeType": mime
+            },
+            {
+                "type": "text",
+                "text": format!("Loaded image {} ({} bytes, {})", path_display, bytes.len(), mime)
+            }
+        ]
+    }))
+}
+
 async fn execute_full_host_access_tool(
     req_id: Value,
     name: &str,
@@ -5500,6 +5583,27 @@ async fn execute_full_host_access_tool(
                 "content": [{ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_else(|_| "[]".to_owned()) }],
                 "structuredContent": { "files": out }
             }))
+        }
+        "mmmux_fs_image" => {
+            let Some(raw) = args.get("path").and_then(Value::as_str) else {
+                return Some(mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "mmmux_fs_image requires path",
+                ));
+            };
+            let target = match expand_full_host_path(raw) {
+                Ok(p) => p,
+                Err(e) => return Some(mcp_tool_error(req_id, "invalid_params", e)),
+            };
+            let bytes = match read_capped_image_path(&target) {
+                Ok(b) => b,
+                Err((code, msg)) => return Some(mcp_tool_error(req_id, code, msg)),
+            };
+            match build_fs_image_mcp_result(&target.display().to_string(), &bytes, &target) {
+                Ok(val) => Some(val),
+                Err((code, msg)) => Some(mcp_tool_error(req_id, code, msg)),
+            }
         }
         "mmmux_fs_write" => {
             let (Some(raw), Some(content)) = (
@@ -6127,6 +6231,65 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                     req_id,
                     "unsupported_platform",
                     "descriptor-relative fs_read requires Unix",
+                )
+            }
+        }
+        "mmmux_fs_image" => {
+            #[cfg(unix)]
+            {
+                use std::io::Read as _;
+
+                let Some(raw) = args.get("path").and_then(Value::as_str) else {
+                    return mcp_tool_error(
+                        req_id,
+                        "invalid_params",
+                        "mmmux_fs_image requires path",
+                    );
+                };
+                let (pinned, segs) = match resolve_workspace_root_and_rel_segments(raw, runtime) {
+                    Ok(v) => v,
+                    Err(e) => return mcp_tool_error(req_id, "path_denied", e),
+                };
+                let Some((leaf, parent_segs)) = segs.split_last() else {
+                    return mcp_tool_error(
+                        req_id,
+                        "path_not_file",
+                        "cannot read workspace root as file",
+                    );
+                };
+                let parent_fd = match open_dir_chain_nofollow(&pinned, parent_segs, false) {
+                    Ok(fd) => fd,
+                    Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+                };
+                let (file, _) = match open_leaf_file_nofollow(&parent_fd, leaf) {
+                    Ok(f) => f,
+                    Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+                };
+                let mut bytes = Vec::new();
+                if let Err(e) = file
+                    .take((MAX_FS_IMAGE_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+                {
+                    return mcp_tool_error(req_id, "io_error", format!("read: {e}"));
+                }
+                let display_path = segs
+                    .iter()
+                    .fold(pinned.canonical_path.clone(), |acc, s| acc.join(s));
+                match build_fs_image_mcp_result(
+                    &display_path.display().to_string(),
+                    &bytes,
+                    &display_path,
+                ) {
+                    Ok(val) => val,
+                    Err((code, msg)) => mcp_tool_error(req_id, code, msg),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                mcp_tool_error(
+                    req_id,
+                    "unsupported_platform",
+                    "descriptor-relative fs_image requires Unix",
                 )
             }
         }
