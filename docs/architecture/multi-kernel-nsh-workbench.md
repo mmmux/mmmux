@@ -1,6 +1,6 @@
 # MMMux Phase 1 M1 Architecture Specification: Multi-Kernel Control Plane & NSH Workbench
 
-> **Status**: Draft for Chief Architect Review (Phase 1 · M1)
+> **Status**: Signed Off by Chief Architect (Phase 1 · M1, decisions locked & amendments applied)
 > **Scope**: `mmmux` local runtime (`crates/mmmux-proto`, `crates/mmmux-core`, `crates/mmmux`), NSH Desktop Workbench (`desktop/mmmux-tray` → `mmmux.app`), Cross-Surface Design Tokens (`DESIGN.md` / NSH / Web Console / Extension), and Cloud-to-Local Supervisor Action Dispatch Protocol.
 > **Boundary**: Open-core architecture specification. Legacy `1.x` repositories are strictly out of scope.
 
@@ -91,7 +91,7 @@ Default auto-detection and spawn recommendation order: **`herdr-core` → `rex` 
 | **1** | `herdr-core` (`hc`) | Direct local Unix socket (`HC_SOCKET` / default socket) + JSON Schema RPC + event stream | Yes | Yes | Yes | Yes | Yes | Yes | Unifies into `SessionGraph` & `PtyAttachV2`; CLI fallback only if socket absent |
 | **2** | `rex` | Local Server API Unix socket (`rex api call`) + `rex events` stream + OSC 7501 | Yes | Yes | Yes | Partial (env) | Yes | Yes | Env-var ancestry (`MMMUX_PARENT_SESSION_ID`) + `SessionGraph` edges |
 | **3** | `tmux` (3.3+) | Persistent `tmux -CC` Control Mode channel (`%output`, `%window-*`, `%session-*`) | Partial (`-CC`) | Partial (`-CC`) | Passthrough (`allow-passthrough`) | No | Yes | Yes | Dual-track status engine (**OSC 7501 → TOML Screen Manifests → 15s quiescence debounce**) + env ancestry |
-| **4** | `mm-native` | Built-in `mmmuxd` lightweight PTY/Exec host (evolves `LocalPtySessionRegistry` + `PtyAttachHostManager`) | In-process | In-process | Built-in VT/OSC parser | Yes | Optional (flat/split) | Optional (detached sidecar in M2) | Zero external dependency fallback; guarantees `mm` works out-of-the-box with zero external multiplexers |
+| **4** | `mm-native` | Built-in `mmmuxd` lightweight PTY/Exec host (evolves `LocalPtySessionRegistry` + `PtyAttachHostManager`) | In-process | In-process | Built-in VT/OSC parser | Yes | Optional (flat/split) | M1: in-daemon (`mmmuxd`); M2: detached `mmmux-pty-sidecar` | Zero external dependency fallback; sessions survive NSH window/CLI close in M1, independent sidecar persistence in M2 |
 
 ### 1.3 Dual-Track Status Perception & Coexistence Rules
 
@@ -199,8 +199,16 @@ Supports all 4 caller classes (`WebChat`, `Online Bot`, `Local Bot` such as Mira
 2. **Local Loopback SSE (`http://127.0.0.1:<port>/v2/events/stream`, bearer-authenticated with local daemon token)**:
    - Standard `text/event-stream` with monotonic `id: <local_seq>` and `Last-Event-ID` lossless resume from SQLite WAL (`local_task_events` + `session_comms`), plus `retry: 2000` and `: heartbeat` every `15s`.
    - Local Bots (Mira / OrcaBot) subscribe once and react with zero polling; interventions call `POST /v2/sessions/{session_id}/action` or `mm` MCP tools.
-3. **Cloud Uplift Boundary**:
-   - Only `session_nodes` metadata (`session_id`, `kernel`, `lifecycle_state`, `exec_status`, `decision_gate_kind`, `compact_summary <= 280B` after `SecretRedactor`) and anonymized edge topology (`from_node_kind -> to_node_kind`, hashed IDs where needed) uplift via `TaskEventsUpliftV2`. Raw terminal buffers, file paths, and unredacted prompts never leave the device.
+3. **Local Bot Proactive Wake Hook (`mm wake-hook`)**:
+   - Layered directly atop `graph.subscribe` / SSE `/v2/events/stream`, `mm wake-hook` provides declarative local callbacks triggered whenever a tracked session transitions to `blocked` or `done` (e.g., invoking a local command or loopback webhook to resume the originating Mira/OrcaBot thread automatically).
+   - Configured in `~/.config/mmmux/config.toml` (`[[wake_hooks]]` with `on = ["blocked", "done"]`, `kind = "command" | "loopback_webhook"`, bounded timeout, deduplicated by `(event_id, hook_id)`, and redacted `<= 280B` payload).
+4. **Cross-Machine Topology Fusion (`direct_enrolled` vs. `bridged_via_hc`)**:
+   - `mmmux_inspect`, `SessionGraph`, and NSH `<Window id="main">` explicitly classify every remote node's enrollment mode:
+     - `direct_enrolled`: machine running its own enrolled `mmmuxd` (addressed via `computer="<device>"`, full sandbox/PAT/kill-switch enforcement);
+     - `bridged_via_hc`: remote host reachable through a local host's `hc` bridge (e.g. `target="<machine>/<pane>"`, read/dispatch proxied via the bridging host).
+   - `mm runtime adopt <machine>` provides one-click guided enrollment to promote a `bridged_via_hc` host into a `direct_enrolled` device, eliminating dual-network fragmentation.
+5. **Cloud Uplift Boundary**:
+   - Only `session_nodes` metadata (`session_id`, `kernel`, `enrollment_mode`, `lifecycle_state`, `exec_status`, `decision_gate_kind`, `compact_summary <= 280B` after `SecretRedactor`) and anonymized edge topology (`from_node_kind -> to_node_kind`, hashed IDs where needed) uplift via `TaskEventsUpliftV2`. Raw terminal buffers, file paths, and unredacted prompts never leave the device.
 
 ---
 
@@ -218,8 +226,9 @@ mm
 ├── 2. runtime
 │     ├── check [--json]                    # Matrix of kernels + Agent CLIs + versions
 │     ├── install <hc|rex|tmux> [--yes]     # Guided/automated install (brew/cargo/release)
-│     └── upgrade <hc|rex|tmux|all> [--yes] # Upgrades selected kernel(s); pairs with `mm upgrade`
-│   (Companion: `mm upgrade [--version <v>]` for self-upgrading the `mm`/`mmmuxd` binary)
+│     ├── upgrade <hc|rex|tmux|all> [--yes] # Upgrades selected kernel(s); pairs with `mm upgrade`
+│     └── adopt <hc-machine>                # One-click enrollment guide promoting `bridged_via_hc` -> `direct_enrolled`
+│   (Companions: `mm upgrade [--version <v>]` self-upgrade; `mm wake-hook <list|add|remove|test>` local Bot proactive callback)
 │
 ├── 3. exec [--workspace <dir>] [--timeout <sec>] [--json] -- <cmd> [args...]
 │     Synchronous sandboxed command execution (or consented full-access) via mmmuxd;
@@ -442,8 +451,9 @@ Replaces the green-tinted Porcelain `2.1.0` backgrounds (`#f4f7f5`, `#eaf1ee`, `
 3. **M1c (Real WSS Action & CLI Fallback)**: Wire real `SupervisorActionDispatchV2` in `mmmux-cloud` + `mmmuxd`; land `mm doctor`, `mm runtime`, `mm exec`, `mm command`, `mm skill`, and `mm ls|spawn|send|wait|attach|graph`.
 4. **M2 (Rex/Tmux Adapters & NSH `<Window id="main">`)**: Add `rex` Server API & `tmux -CC` + TOML screen rules; build NSH `<Window id="main">` + 6 base components + `<Canvas>` VT escape hatch.
 
-### Items Flagged for Chief Architect Decision
+### Locked Chief Architect Decisions (Applied)
 
-1. **`ControlFrameV2` E2E Encryption for `SupervisorActionDispatchV2`**: Confirm whether Phase 1b reuses the existing device Noise/relay session key (when P2P/session key is established) with TLS-only fallback for `Approve`/`Deny`/`Stop`/`SelectOption` (no freeform text) vs. requiring client-side WebCrypto sealing for `Steer` text in the browser console.
-2. **`mm-native` Persistence Scope in M1 vs. M2**: Confirm whether M1 `mm-native` runs in-process inside `mmmuxd` (sessions survive NSH window close, reset only on `mmmuxd` restart) and defers the independent detached `mmmux-pty-sidecar` daemon to M2.
-3. **Neutral Palette Calibration**: Confirm exact neutral hex values (`#f5f6f7` / `#ffffff` light, `#0e1012` / `#181b1f` dark) and whether `DESIGN.md` bumps to `2.2.0-neutral` in M1a before any component refactor.
+1. **`SupervisorActionDispatchV2` Encryption Strategy (Locked)**: In M1, `Steer` freeform text is sealed with the device-level Noise/Relay session key, while body-less enum actions (`Approve`, `Deny`, `Stop`, `Interrupt`, `SelectOption`, `SetAutoContinue`) traverse authenticated WSS/TLS verified by `instruction_sha256` and `kill_switch_epoch_hint`. M1 does not require a browser-side WebCrypto key ceremony, and the Hub must immediately `drop` plaintext from memory upon WSS enqueue (`content_retained: false`).
+2. **`mm-native` M1 Persistence Scope (Locked)**: In M1, `mm-native` runs in-process inside the `mmmuxd` daemon (sessions survive NSH window close and CLI exit; reset only on `mmmuxd` restart). The independent detached `mmmux-pty-sidecar` daemon is scheduled for M2.
+3. **Neutral Palette & `DESIGN.md` Rollout (Locked)**: Confirmed Light `#f5f6f7 / #eef0f2 / #ffffff`, Dark `#0e1012 / #14171a / #181b1f`, restrained brand green (Primary CTA & key active state only; status soft tints `<= 10%` opacity strictly inside `Badge`). Bump `DESIGN.md` to `2.2.0-neutral` and land `scripts/sync-design-tokens.mjs` first in M1a.
+4. **Additional M1/M2 Scope Locked**: Added `mm wake-hook` (local Bot proactive callback bridge atop UDS/SSE) and explicit cross-machine topology fusion (`direct_enrolled` vs. `bridged_via_hc` + `mm runtime adopt`).
