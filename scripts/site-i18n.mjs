@@ -74,9 +74,9 @@ export const UI = {
     docsIndex: "Documentation index",
     editSource: "Edit on GitHub",
     indexEyebrow: "mmmux v2.0 Documentation",
-    indexTitle: "MM MUX — Multi-Model × Multi-Machine Multiplexer",
+    indexTitle: "Every AI you already use, securely connected to every machine you own",
     indexLead:
-      "Connect any MCP-capable AI client to your own machines over local loopback, tun-less user-space P2P, or your own free Cloudflare Worker.",
+      "MM MUX converges N AI entries × M heterogeneous machines and kernels (hc → rex → tmux → mm-native) into one zero-trust control and supervision narrow waist.",
     catalogEyebrow: "Directory",
     catalogTitle: "Browse guides by topic",
     catalogLead: "Use the sidebar or ⌘K search from any page, or jump directly into a track below.",
@@ -115,9 +115,9 @@ export const UI = {
     docsIndex: "文档索引",
     editSource: "在 GitHub 编辑此页",
     indexEyebrow: "mmmux v2.0 文档中心",
-    indexTitle: "MM MUX — 多模型 × 多机器复用器",
+    indexTitle: "你已有的每一个 AI，安全连上你的每一台电脑",
     indexLead:
-      "通过本地回环、无网卡用户态 P2P 或自部署免费 Cloudflare Worker，将任意支持 MCP 的 AI 客户端安全接入你的工作站。",
+      "MM MUX 将 N 类 AI 入口 × M 台异构机器与内核（hc → rex → tmux → mm-native）收敛为一条零信任控制与监工窄腰。",
     catalogEyebrow: "分类目录",
     catalogTitle: "按主题浏览指南",
     catalogLead: "随时使用左侧导航或 ⌘K 搜索，或从下方直接进入对应章节。",

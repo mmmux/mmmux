@@ -1,22 +1,22 @@
 :root {
   color-scheme: light dark;
-  --bg: #f4f7f5;
-  --bg-elevated: #eaf1ee;
+  --bg: #f5f6f7;
+  --bg-elevated: #eef0f2;
   --surface: #ffffff;
-  --surface-soft: #eaf1ee;
-  --surface-hover: #dfeae5;
+  --surface-soft: #f0f2f4;
+  --surface-hover: #e6e9ec;
   --code-bg: var(--bg-elevated);
   --code-text: var(--text);
   --code-border: var(--line);
-  --text: #10201b;
-  --text-secondary: #5f716a;
+  --text: #111315;
+  --text-secondary: #525860;
   --muted-strong: var(--text-secondary);
   --muted: var(--text-secondary);
-  --dim: #7a8b84;
-  --line: rgba(16, 32, 27, 0.085);
-  --line-strong: rgba(16, 32, 27, 0.16);
+  --dim: #7a828c;
+  --line: rgba(17, 24, 39, 0.08);
+  --line-strong: rgba(17, 24, 39, 0.16);
   --accent: #087f5b;
-  --accent-soft: color-mix(in oklab, var(--accent) 12%, transparent);
+  --accent-soft: color-mix(in oklab, var(--accent) 9%, transparent);
   --done: #16a34a;
   --blocked: #b45309;
   --alert: #dc2626;
@@ -33,16 +33,16 @@
 
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0a1512;
-  --bg-elevated: #0e1d18;
-  --surface: #10201b;
-  --surface-soft: #0e1d18;
-  --surface-hover: #162a24;
-  --text: #edf5f1;
-  --text-secondary: #9db4aa;
-  --dim: #7e968b;
-  --line: rgba(237, 245, 241, 0.085);
-  --line-strong: rgba(237, 245, 241, 0.16);
+  --bg: #0e1012;
+  --bg-elevated: #14171a;
+  --surface: #181b1f;
+  --surface-soft: #20242a;
+  --surface-hover: #282d35;
+  --text: #f3f4f6;
+  --text-secondary: #9ca3af;
+  --dim: #6b7280;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.16);
   --accent: #2fbf8f;
   --done: #3ecf8e;
   --blocked: #f2a33c;
@@ -1794,14 +1794,14 @@ pre.agent-prompt code {
   }
 }
 
-/* Porcelain Landing Uplift */
+/* Neutral-First Landing Uplift */
 :root {
   --mm-motion-approval-enter: 180ms cubic-bezier(0.2, 0.9, 0.2, 1);
   --mm-motion-queue-shift: 220ms cubic-bezier(0.22, 1, 0.36, 1);
   --mm-motion-status-color: 150ms ease-out;
   --amber: #f2a33c;
-  --amber-soft: color-mix(in oklab, var(--amber) 16%, transparent);
-  --ok-soft: color-mix(in oklab, var(--done) 14%, transparent);
+  --amber-soft: color-mix(in oklab, var(--amber) 10%, transparent);
+  --ok-soft: color-mix(in oklab, var(--done) 10%, transparent);
 }
 
 .mm-num {
@@ -1921,6 +1921,16 @@ pre.agent-prompt code {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
 }
+.pillars-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+}
+.paths-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
 .support-matrix-grid,
 .dual-mode-grid {
   display: grid;
@@ -1934,6 +1944,8 @@ pre.agent-prompt code {
 }
 
 .tier-card,
+.pillar-card,
+.path-card,
 .support-card,
 .mode-card,
 .price-card,
@@ -1948,6 +1960,8 @@ pre.agent-prompt code {
   transition: border-color var(--mm-motion-status-color), transform var(--mm-motion-queue-shift);
 }
 .tier-card:hover,
+.pillar-card:hover,
+.path-card:hover,
 .support-card:hover,
 .mode-card:hover,
 .price-card:hover {
@@ -1955,8 +1969,21 @@ pre.agent-prompt code {
 }
 .price-card-featured,
 .arch-node-core {
-  border-color: color-mix(in oklab, var(--accent) 48%, var(--line));
-  background: color-mix(in oklab, var(--accent) 4%, var(--surface));
+  border-color: var(--line-strong);
+  background: var(--surface);
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+
+.path-card-link {
+  margin-top: auto;
+  padding-top: 8px;
+  color: var(--accent);
+  font-size: 13.5px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.path-card-link:hover {
+  text-decoration: underline;
 }
 
 .tier-head {
@@ -1967,6 +1994,8 @@ pre.agent-prompt code {
   flex-wrap: wrap;
 }
 .tier-card h3,
+.pillar-card h3,
+.path-card h3,
 .support-card h3,
 .mode-card h3,
 .price-card h3,
@@ -1977,6 +2006,8 @@ pre.agent-prompt code {
   color: var(--text);
 }
 .tier-card p,
+.pillar-card p,
+.path-card p,
 .support-card p {
   margin: 0;
   font-size: 14px;
@@ -2101,7 +2132,8 @@ pre.agent-prompt code {
 }
 
 @media (max-width: 1080px) {
-  .pricing-grid {
+  .pricing-grid,
+  .pillars-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .arch-diagram {
@@ -2115,6 +2147,8 @@ pre.agent-prompt code {
 
 @media (max-width: 760px) {
   .tier-grid,
+  .pillars-grid,
+  .paths-grid,
   .support-matrix-grid,
   .dual-mode-grid,
   .pricing-grid {

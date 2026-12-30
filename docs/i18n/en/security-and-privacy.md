@@ -1,6 +1,6 @@
 # Security & Privacy
 
-`mmmux` enforces deterministic local boundaries regardless of which AI model or transport calls it.
+`mmmux` enforces deterministic local zero-trust boundaries regardless of which AI model, kernel, or transport calls it.
 
 ## 1. Workspace & Execution Containment
 
@@ -11,15 +11,15 @@
 
 - **Tier 1**: Fast-pass inside authorized workspace roots.
 - **Tier 2**: Unattended `Scoped Automation Rules` bound to path globs, verbs, and expiry/use budgets.
-- **Tier 3**: Native `NSH` approval card (`20s` `approval_hold_v2`, `5`-minute single-use canonical-args grant) plus an instant **Kill Switch** tracked by `(daemon_instance_id, kill_switch_epoch)`.
+- **Tier 3**: Native `NSH` approval card (`20s` `approval_hold_v2`, `5`-minute / `300s` single-use canonical-args grant) plus an instant **Kill Switch** tracked by `(daemon_instance_id, kill_switch_epoch)`.
 
 ## 3. Credential Boundaries
 
-Web pages and browser extensions never hold long-lived workstation bearer credentials. Local IPC sockets use `0600` permissions, and remote WSS connections require TLS (`wss://`).
+Web pages and browser extensions never hold long-lived workstation bearer credentials. Local IPC sockets use `0600` permissions, and remote WSS connections require TLS (`wss://`). Fine-grained PATs restrict allowed devices, directory scopes, and MCP tools per caller.
 
 ## 4. Chrome Extension Permissions
 
-The optional Chrome MV3 extension declares only the permissions needed for Side Panel Control Center, local Native IPC fallback, and owned WebChat tab routing:
+The optional Chrome MV3 `26.1228.22` extension declares only the permissions needed for Side Panel Control Center, local Native IPC fallback, and owned WebChat tab routing:
 
 - `storage`: persist extension options, endpoint mode, and local session state.
 - `scripting`: inject and coordinate content scripts on supported WebChat origins.
@@ -28,14 +28,20 @@ The optional Chrome MV3 extension declares only the permissions needed for Side 
 - `debugger`: attach DevTools protocol commands strictly to mmmux-owned pages with a fixed set of commands without reading unrelated navigation history.
 - `sidePanel`: render the mmmux Side Panel Control Center UI.
 
-## 5. Managed Cloud Relay vs. DIY Cloudflare Worker
+## 5. Security Whitepaper: Local vs. Managed Relay vs. DIY Cloudflare
 
-| Dimension | Managed Cloud Relay (`app.mmmux.com`) | DIY Cloudflare Worker (`edge/cloudflare/`) |
-| --- | --- | --- |
-| **What it sees** | Device IDs, `conn_epoch`, byte/latency counters, plan tier, redacted `<=280`B task transition metadata | Same minimal routing metadata inside your own Cloudflare account |
-| **Never retained** | File bodies, diffs, command arguments, prompts, raw terminal history | File bodies, diffs, command arguments, prompts, raw terminal history |
-| **Write & exec gate** | Read-only free; Personal/Pro ticket required for write/exec | Full write & exec free on Cloudflare Workers Free (single-tenant) |
-| **P2P & hosted push** | Multi-region relay, P2P UDP signaling, hosted SSE/WebSocket push & webhook wake | Single-tenant outbound WSS only; no multi-region managed P2P rendezvous or hosted push |
+| Dimension | Local Device (`mmmuxd`) | Managed Cloud Relay (`app.mmmux.com`, Zero Plaintext) | DIY Cloudflare Worker (`edge/cloudflare/`) |
+| --- | --- | --- | --- |
+| **Data residency** | Workstation only (`~/.config/mmmux/`, IPC `0600`, SQLite WAL `SessionGraph`) | Multi-region relay + OAuth 2.1 Hub with `content_retained: false` | Your own Cloudflare Durable Object account (Workers Free, no card required) |
+| **Visible metadata** | Full files, PTY buffers, local audit ledger & redacted summaries | Device IDs, `conn_epoch`, byte/latency counters, redacted `<= 280B` `SecretRedactor` transitions | Same minimal routing metadata inside your own Cloudflare account |
+| **Never retained in cloud** | N/A (stays strictly on device) | File bodies, diffs, command arguments, prompts, raw terminal history | File bodies, diffs, command arguments, prompts, raw terminal history |
+| **Access & isolation** | `openat`, `env_clear()`, `sandbox-exec`, Kill Switch epoch | Fine-grained PATs (device/path/tool), approval holds & instant revocation push | Single-tenant outbound WSS (`device_rank = 1`) + full local `mmmuxd` guardrails |
+| **Transport & wake** | Local UDS (`mmmuxd.sock`), loopback SSE (`/v2/events/stream`) & `mm wake-hook` | Multi-region relay, tun-less UDP P2P signaling, hosted SSE/WS push & HMAC webhooks | Single-tenant outbound WSS only; no managed multi-region P2P rendezvous or hosted push |
+
+### Encryption Rollout & Honest Non-E2E Boundaries
+
+- **M1 Supervisor Action Protocol (`SupervisorActionDispatchV2`)**: Freeform `Steer` text is sealed with the device-level Noise/Relay session key while enum actions (`Approve`, `Deny`, `Stop`, `Interrupt`, `SelectOption`, `SetAutoContinue`) traverse authenticated WSS/TLS verified by `instruction_sha256` and `kill_switch_epoch_hint`. The Hub immediately drops plaintext from memory on enqueue (`content_retained: false`).
+- **4 Honest Non-E2E Boundaries**: (1) The AI model you explicitly authorize sees the tool inputs/outputs it requests; (2) local audit ledgers stored inside `~/.config/mmmux/` remain on your workstation; (3) third-party cloud OAuth MCP connectors terminating HTTPS at `/mcp` require in-memory gateway routing (zero disk retention, distinct from relay-blind device ciphertext); (4) routing metadata (device IDs, online timestamps, byte counts, and RTT) remains visible to the transport layer.
 
 ## 6. Default Sandboxed Mode vs. Explicit Consented Full Access Mode
 
