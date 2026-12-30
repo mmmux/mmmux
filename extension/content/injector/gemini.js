@@ -305,9 +305,119 @@ class GeminiAdapter extends BaseAdapter {
     return null;
   }
 
+  _parseAtMentionItemKey(el) {
+    if (!el || el.nodeType !== 1 || typeof el.getAttribute !== "function") return null;
+    const raw = String(el.getAttribute("data-item-key") || "").trim();
+    if (!raw) return null;
+    const colonIdx = raw.indexOf(":");
+    const dblColonIdx = raw.indexOf("::");
+    if (colonIdx < 0 || dblColonIdx < 0 || dblColonIdx <= colonIdx) return null;
+    const kind = raw.slice(0, colonIdx).trim();
+    const id = raw.slice(colonIdx + 1, dblColonIdx).trim();
+    const title = raw.slice(dblColonIdx + 2).trim();
+    const isCustomMcp = /^custom_mcp__/i.test(id);
+    const isNotebook = /(?:^|[:_/-])(?:notebook|notebooklm|knowledge|source)(?:$|[:_/-])/i.test(id);
+    const isStyle = kind === "6" || /(?:^|[:_/-])styles?(?:$|[:_/-])/i.test(id);
+    const isResource = isStyle || isNotebook || /(?:^|[:_/-])(?:google_?drive|drive|file|files|doc|docs|gem|gems)(?:$|[:_/-])/i.test(id);
+    const isBuiltInTool = !isCustomMcp && !isResource && /(?:_mcp|_tool|_connector|_extension)$/i.test(id);
+    return { raw, kind, id, title, isCustomMcp, isBuiltInTool, isStyle, isNotebook, isResource };
+  }
+
+  _getMentionGroupHeaderText(el) {
+    if (!el || el.nodeType !== 1) return "";
+    const group = typeof el.closest === "function"
+      ? el.closest('.at-mentions-v2-group, [role="group"]')
+      : null;
+    if (!group || typeof group.querySelector !== "function") return "";
+    const header = group.querySelector(".at-mentions-v2-group-header");
+    if (!header) return "";
+    return String(header.textContent || "")
+      .replace(/[\u200b-\u200d\u2060\uFEFF]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  _isNotebookResourceElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const NOTEBOOK_HEADER_RE = /^(?:notebooks?|notebooklm|sources?|knowledge(?:\s+sources?)?|笔记本|知识库|来源|ノートブック|ソース)$/i;
+    const groupHeader = this._getMentionGroupHeaderText(el);
+    if (groupHeader && NOTEBOOK_HEADER_RE.test(groupHeader)) return true;
+    const parsed = this._parseAtMentionItemKey(el);
+    if (parsed?.isNotebook) return true;
+    const getAttr = (name) => (typeof el.getAttribute === "function" ? el.getAttribute(name) : null);
+    if (String(getAttr("data-notebook-id") || "").trim() || String(getAttr("data-source-id") || "").trim()) return true;
+    const toolName = String(getAttr("data-mention-tool-name") || "").trim();
+    if (toolName && /(?:^|[_-])(?:notebook|notebooklm)(?:$|[_-])/i.test(toolName)) return true;
+    const NOTEBOOK_TOKEN_RE = /(?:^|[^a-z])(?:notebook|notebooks|notebooklm)(?:[^a-z]|$)|笔记本|ノートブック/i;
+    const inspect = (node) => {
+      if (!node || node.nodeType !== 1) return false;
+      const ng = (name) => (typeof node.getAttribute === "function" ? node.getAttribute(name) : null);
+      const tag = String(node.tagName || "").toUpperCase();
+      if (tag === "NOTEBOOK-CHIP" || tag === "NOTEBOOK-ITEM" || tag === "KNOWLEDGE-SOURCE-CHIP") return true;
+      if (String(ng("data-notebook-id") || "").trim() || String(ng("data-source-id") || "").trim()) return true;
+      const nt = String(ng("data-mention-tool-name") || "").trim();
+      if (nt && /(?:^|[_-])(?:notebook|notebooklm)(?:$|[_-])/i.test(nt)) return true;
+      const cls = String(ng("class") || node.className || "");
+      if (cls && NOTEBOOK_TOKEN_RE.test(cls)) return true;
+      for (const attr of ["href", "data-href", "data-url"]) {
+        const val = String(ng(attr) || "").trim();
+        if (val && /(?:^|\/)notebooks?(?:\/|$|\?)/i.test(val)) return true;
+      }
+      for (const attr of ["fonticon", "data-icon", "data-mat-icon-name"]) {
+        const val = String(ng(attr) || "").trim();
+        if (val && /(?:^|[_-])(?:book|books|menu_book|auto_stories|library_books|notebook|source_notes)(?:$|[_-])/i.test(val)) return true;
+      }
+      for (const attr of ["aria-label", "title", "aria-description", "data-subtitle", "data-description"]) {
+        const val = String(ng(attr) || "").trim();
+        if (val && NOTEBOOK_TOKEN_RE.test(val)) return true;
+      }
+      return false;
+    };
+    if (inspect(el)) return true;
+    if (typeof el.querySelectorAll === "function") {
+      for (const child of el.querySelectorAll("[data-notebook-id], [data-source-id], [data-mention-tool-name], notebook-chip, notebook-item, knowledge-source-chip, mat-icon, [href], [data-href], [data-url], [aria-label], [title], [data-subtitle], [data-description], span, div, small, p")) {
+        if (inspect(child)) return true;
+        const cTag = String(child?.tagName || "").toUpperCase();
+        if (cTag === "SPAN" || cTag === "DIV" || cTag === "SMALL" || cTag === "P") {
+          const ownText = String(child?.textContent || "")
+            .replace(/[\u200b-\u200d\u2060\uFEFF]/g, "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (ownText && ownText.length <= 48 && /^(?:notebook|notebooks|notebooklm|source|sources|knowledge|笔记本|知识库|来源|ノートブック|ソース)$/i.test(ownText)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  _isUnconnectedToolOption(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (this._parseAtMentionItemKey(el)?.isCustomMcp) return false;
+    const aria = String(el.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+    if (aria && /\bconnect$/i.test(aria)) return true;
+    if (typeof el.querySelectorAll === "function") {
+      for (const node of el.querySelectorAll("span, div, small")) {
+        const txt = String(node?.textContent || "")
+          .replace(/[\u200b-\u200d\u2060\uFEFF]/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (txt && /^(?:connect|连接|接続)$/i.test(txt)) return true;
+      }
+    }
+    return false;
+  }
+
   _isNonConnectorResourceElement(el) {
     if (!el || el.nodeType !== 1) return false;
     const getAttr = (name) => (typeof el.getAttribute === "function" ? el.getAttribute(name) : null);
+    const RESOURCE_GROUP_HEADER_RE = /^(?:notebooks?|notebooklm|styles?|gems?|files?|google\s+drive|drive|sources?|knowledge(?:\s+sources?)?|documents?|docs?|笔记本|样式|风格|文件|云端硬盘|来源|知识库|ノートブック|スタイル|ファイル|ドライブ|ソース)$/i;
+    const groupHeader = this._getMentionGroupHeaderText(el);
+    if (groupHeader && RESOURCE_GROUP_HEADER_RE.test(groupHeader)) return true;
+    const parsedKey = this._parseAtMentionItemKey(el);
+    if (parsedKey?.isResource) return true;
+    const RESOURCE_TOOL_NAME_RE = /(?:^|[_-])(?:notebook|notebooklm|google_?drive|drive|file|files|doc|docs|gem|gems|style|styles|source|sources|knowledge)(?:$|[_-])/i;
     const RESOURCE_TAG_RE = /^(?:NOTEBOOK-CHIP|FILE-CHIP|SOURCE-CHIP|DRIVE-CHIP|GEM-CHIP|ATTACHMENT-CHIP|NOTEBOOK-ITEM|UPLOADED-FILE|KNOWLEDGE-SOURCE-CHIP)$/;
     const RESOURCE_TYPE_ATTRS = [
       "data-item-type",
@@ -328,12 +438,12 @@ class GeminiAdapter extends BaseAdapter {
       "data-gem-id",
       "data-source-id",
     ];
-    const RESOURCE_TYPE_RE = /(?:^|[^a-z])(?:notebook|notebooks|google[-_]?drive|drive|file|files|attachment|attachments|knowledge|source|sources|document|doc|pdf|gem|gems)(?:[^a-z]|$)/i;
-    const RESOURCE_CLASS_RE = /(?:^|[^a-z])(?:notebook|notebooks|google[-_]?drive|drive[-_]?(?:file|item|chip|icon|option)|file[-_]?(?:chip|item|icon|attachment|option)|attachment[-_]?(?:chip|item|option)|knowledge[-_]?(?:source|chip|base|option)|source[-_]?(?:chip|item|pill|option)|gem[-_]?(?:chip|item|icon|option))|(?:^|[-_\s])(?:notebook|notebooks)(?:[-_\s]|$)/i;
+    const RESOURCE_TYPE_RE = /(?:^|[^a-z])(?:notebook|notebooks|notebooklm|google[-_]?drive|drive|file|files|attachment|attachments|knowledge|source|sources|document|doc|pdf|gem|gems|style|styles)(?:[^a-z]|$)/i;
+    const RESOURCE_CLASS_RE = /(?:^|[^a-z])(?:notebook|notebooks|notebooklm|google[-_]?drive|drive[-_]?(?:file|item|chip|icon|option)|file[-_]?(?:chip|item|icon|attachment|option)|attachment[-_]?(?:chip|item|option)|knowledge[-_]?(?:source|chip|base|option)|source[-_]?(?:chip|item|pill|option)|gem[-_]?(?:chip|item|icon|option))|(?:^|[-_\s])(?:notebook|notebooks)(?:[-_\s]|$)/i;
     const RESOURCE_HREF_RE = /(?:^|\/)notebooks?(?:\/|$|\?)|drive\.google\.com|docs\.google\.com|(?:^|\/)gems?(?:\/|$|\?)/i;
     const RESOURCE_ICON_RE = /(?:^|[_-])(?:book|books|menu_book|auto_stories|library_books|notebook|description|article|draft|insert_drive_file|drive_file|drive_folder|drive_pdf|folder|folder_open|attach_file|attachment|sticky_note|sticky_note_2|note|docs|topic|diamond|snippet_folder|source_notes|newsstand)(?:$|[_-])/i;
-    const RESOURCE_TEXT_RE = /\b(?:notebook|notebooks|google\s+drive|drive\s+file|knowledge\s+base|knowledge\s+source|notebook\s+source|source\s+file|file\s+attachment|uploaded\s+file|gem|gems)\b|(?:笔记本|云端硬盘|知识库|上传的文件|文件附件|来源文件|附件|ノートブック|ドキュメント|ソース|ファイル)/i;
-    const RESOURCE_BADGE_EXACT_RE = /^(?:notebook|notebooks|drive|google\s+drive|file|files|attachment|source|sources|document|doc|pdf|gem|gems|笔记本|文档|文件|附件|来源|知识库|ノートブック|ファイル|ソース|ドキュメント)$/i;
+    const RESOURCE_TEXT_RE = /\b(?:notebook|notebooks|notebooklm|google\s+drive|drive\s+file|knowledge\s+base|knowledge\s+source|notebook\s+source|source\s+file|file\s+attachment|uploaded\s+file|gem|gems)\b|(?:笔记本|云端硬盘|知识库|上传的文件|文件附件|来源文件|附件|ノートブック|ドキュメント|ソース|ファイル)/i;
+    const RESOURCE_BADGE_EXACT_RE = /^(?:notebook|notebooks|notebooklm|drive|google\s+drive|file|files|attachment|source|sources|document|doc|pdf|gem|gems|style|styles|笔记本|样式|风格|文档|文件|附件|来源|知识库|ノートブック|スタイル|ファイル|ソース|ドキュメント)$/i;
 
     const inspectNode = (node) => {
       if (!node || node.nodeType !== 1) return false;
@@ -343,6 +453,8 @@ class GeminiAdapter extends BaseAdapter {
       for (const attr of RESOURCE_ID_ATTRS) {
         if (String(ng(attr) || "").trim()) return true;
       }
+      const toolName = String(ng("data-mention-tool-name") || "").trim();
+      if (toolName && RESOURCE_TOOL_NAME_RE.test(toolName)) return true;
       for (const attr of RESOURCE_TYPE_ATTRS) {
         const val = String(ng(attr) || "").trim();
         if (val && RESOURCE_TYPE_RE.test(val)) return true;
@@ -377,7 +489,7 @@ class GeminiAdapter extends BaseAdapter {
     if (inspectNode(el)) return true;
     if (typeof el.querySelectorAll === "function") {
       const descendants = el.querySelectorAll(
-        "notebook-chip, file-chip, source-chip, drive-chip, gem-chip, attachment-chip, mat-icon, img, [data-notebook-id], [data-file-id], [data-drive-id], [data-gem-id], [data-source-id], [data-item-type], [data-resource-type], [data-source-type], [data-entity-type], [data-chip-type], [data-mention-type], [data-mention-kind], [data-category], [data-kind], [data-type], [data-icon], [data-mat-icon-name], [fonticon], [href], [data-href], [data-url], [aria-label], [title], [data-subtitle], [data-description], span, div, small, p",
+        "notebook-chip, file-chip, source-chip, drive-chip, gem-chip, attachment-chip, mat-icon, img, [data-mention-tool-name], [data-notebook-id], [data-file-id], [data-drive-id], [data-gem-id], [data-source-id], [data-item-type], [data-resource-type], [data-source-type], [data-entity-type], [data-chip-type], [data-mention-type], [data-mention-kind], [data-category], [data-kind], [data-type], [data-icon], [data-mat-icon-name], [fonticon], [href], [data-href], [data-url], [aria-label], [title], [data-subtitle], [data-description], span, div, small, p",
       );
       for (const child of descendants) {
         if (inspectNode(child)) return true;
@@ -420,6 +532,12 @@ class GeminiAdapter extends BaseAdapter {
   _isExplicitConnectorElement(el) {
     if (!el || el.nodeType !== 1) return false;
     if (this._isNonConnectorResourceElement(el)) return false;
+    const parsedKey = this._parseAtMentionItemKey(el);
+    if (parsedKey && (parsedKey.isCustomMcp || parsedKey.isBuiltInTool)) return true;
+    const CONNECTOR_GROUP_HEADER_RE = /^(?:connectors?|extensions?|apps?|tools?|mcp(?:\s+servers?)?|integrations?|connected\s+apps?|连接器|扩展程序|应用|工具|コネクタ|拡張機能|アプリ|ツール)$/i;
+    const groupHeader = this._getMentionGroupHeaderText(el);
+    if (groupHeader && CONNECTOR_GROUP_HEADER_RE.test(groupHeader)) return true;
+    const CONNECTOR_TOOL_NAME_RE = /^(?:custom_mcp__[a-z0-9_-]+|[a-z0-9_-]+_(?:mcp|tool|connector|extension))$/i;
     const CONNECTOR_TAG_RE = /^(?:EXTENSION-OPTION|CONNECTOR-OPTION|TOOL-OPTION|APP-OPTION|EXTENSION-CHIP|CONNECTOR-CHIP|TOOL-CHIP|MCP-CHIP|APP-CHIP)$/;
     const CONNECTOR_ID_ATTRS = ["data-extension-id", "data-tool-id", "data-connector-id", "data-app-id", "app-mention-name"];
     const CONNECTOR_TYPE_ATTRS = [
@@ -448,6 +566,12 @@ class GeminiAdapter extends BaseAdapter {
       for (const attr of CONNECTOR_ID_ATTRS) {
         if (String(ng(attr) || "").trim()) return true;
       }
+      const toolName = String(ng("data-mention-tool-name") || "").trim();
+      if (toolName && CONNECTOR_TOOL_NAME_RE.test(toolName)) return true;
+      if (tag === "IMG") {
+        const src = String(ng("src") || "").trim();
+        if (src && /domain=mmmux\.com/i.test(src)) return true;
+      }
       for (const attr of CONNECTOR_TYPE_ATTRS) {
         const val = String(ng(attr) || "").trim();
         if (val && CONNECTOR_TYPE_RE.test(val)) return true;
@@ -472,7 +596,7 @@ class GeminiAdapter extends BaseAdapter {
     if (inspectNode(el)) return true;
     if (typeof el.querySelectorAll === "function") {
       const descendants = el.querySelectorAll(
-        "mat-icon, [data-extension-id], [data-tool-id], [data-connector-id], [data-app-id], [app-mention-name], [data-item-type], [data-resource-type], [data-source-type], [data-entity-type], [data-chip-type], [data-mention-type], [data-mention-kind], [data-category], [data-kind], [data-type], [data-icon], [data-mat-icon-name], [fonticon], [aria-label], [title], [data-subtitle], [data-description], span, div, small, p",
+        "mat-icon, img, [data-mention-tool-name], [data-extension-id], [data-tool-id], [data-connector-id], [data-app-id], [app-mention-name], [data-item-type], [data-resource-type], [data-source-type], [data-entity-type], [data-chip-type], [data-mention-type], [data-mention-kind], [data-category], [data-kind], [data-type], [data-icon], [data-mat-icon-name], [fonticon], [aria-label], [title], [data-subtitle], [data-description], span, div, small, p",
       );
       for (const child of descendants) {
         if (inspectNode(child)) return true;
@@ -493,6 +617,16 @@ class GeminiAdapter extends BaseAdapter {
 
   _extractCandidateRawLabel(el, wantedLower) {
     const clean = (s) => String(s || "").replace(/[\u200b-\u200d\u2060\uFEFF]/g, "").replace(/\s+/g, " ").trim().replace(/^@+/, "");
+    const parsedKey = this._parseAtMentionItemKey(el);
+    if (parsedKey?.title) {
+      const val = clean(parsedKey.title);
+      if (val && val.toLowerCase() === wantedLower) return val;
+    }
+    const titleEl = el?.querySelector?.(".at-mentions-v2-item-title");
+    if (titleEl) {
+      const val = clean(titleEl.textContent);
+      if (val && val.toLowerCase() === wantedLower) return val;
+    }
     const nodes = [el, ...(el?.querySelectorAll?.("[data-keyword], [data-value], [app-mention-name]") || [])];
     for (const n of nodes) {
       for (const attr of ["data-keyword", "data-value", "app-mention-name"]) {
@@ -500,6 +634,8 @@ class GeminiAdapter extends BaseAdapter {
         if (val && val.toLowerCase() === wantedLower) return val;
       }
     }
+    const ariaVal = clean(el?.getAttribute?.("aria-label"));
+    if (ariaVal && ariaVal.toLowerCase() === wantedLower) return ariaVal;
     const labelNodes = [...(el?.querySelectorAll?.("span, div, button, strong, b") || []), el];
     let best = "";
     for (const n of labelNodes) {
@@ -571,6 +707,10 @@ class GeminiAdapter extends BaseAdapter {
     if (this._hasNonConnectorResourceAncestor(el)) return null;
     const getAttr = (name) => (typeof el.getAttribute === "function" ? el.getAttribute(name) : null);
     if (String(getAttr("contenteditable") || "").trim().toLowerCase() === "true") return null;
+    const cls = String(getAttr("class") || el.className || "");
+    const toolName = String(getAttr("data-mention-tool-name") || "").trim();
+    const isAtMentionChip = String(getAttr("data-at-mention-chip") || "").trim().toLowerCase() === "true"
+      || /\b(?:inline-chip-pill|query-mention-chip)\b/i.test(cls);
     const attrKeys = [
       "data-keyword",
       "app-mention-name",
@@ -580,12 +720,27 @@ class GeminiAdapter extends BaseAdapter {
       "data-tool-id",
       "data-connector-id",
     ];
+    if (toolName) {
+      if (!/^(?:custom_mcp__[a-z0-9_-]+|[a-z0-9_-]+_(?:mcp|tool|connector|extension)|mmmux|herdr)$/i.test(toolName)) {
+        return null;
+      }
+      const titleNode = typeof el.querySelector === "function"
+        ? el.querySelector(".inline-chip-label, .query-mention-chip-title")
+        : null;
+      const rawTitle = String(
+        getAttr("data-doc-chip-title")
+        || titleNode?.textContent
+        || el.textContent
+        || "",
+      ).replace(/[\u200b-\u200d\u2060\uFEFF]/g, "").trim().replace(/^@+/, "").toLowerCase();
+      return /^[a-z0-9_-]{1,64}$/.test(rawTitle) ? rawTitle : null;
+    }
     for (const attr of attrKeys) {
       const raw = String(getAttr(attr) || "").trim().replace(/^@+/, "").toLowerCase();
       if (/^[a-z0-9_-]{1,64}$/.test(raw)) return raw;
     }
+    if (isAtMentionChip) return null;
     const tag = String(el.tagName || "").toUpperCase();
-    const cls = String(getAttr("class") || el.className || "");
     const isStructuredChip = (
       (typeof el.matches === "function" && (() => {
         try { return el.matches(".ql-mention, mat-chip, mat-chip-row"); } catch (_) { return false; }
@@ -608,6 +763,10 @@ class GeminiAdapter extends BaseAdapter {
     const selector = [
       "[data-inline-selection-pill][data-keyword]",
       'span[data-appearance="inline-mention"][app-mention-name]',
+      '[data-at-mention-chip="true"]',
+      "[data-mention-tool-name]",
+      ".inline-chip-pill",
+      ".query-mention-chip",
       "[data-mention]",
       "[data-app-id]",
       "[data-extension-id]",
@@ -780,15 +939,23 @@ class GeminiAdapter extends BaseAdapter {
     if (document.hidden === true) return null;
     if (!/^@[a-z0-9_-]{0,64}$/i.test(this.getComposerTextWithoutAppPills())) return null;
 
-    const optionSelector = '[role="option"], mat-option, [role="menuitem"], button, [role="button"]';
-    const rawContainers = [...document.querySelectorAll('.cdk-overlay-pane, mat-autocomplete-panel, [role="listbox"], [role="menu"]')];
+    const optionSelector = '.at-mentions-v2-item, [role="option"], mat-option, [role="menuitem"], button, [role="button"]';
+    const rawContainers = [...document.querySelectorAll('.at-mentions-menu-redesign-panel, .cdk-overlay-pane, mat-autocomplete-panel, [role="listbox"], [role="menu"]')];
     const visibleContainers = rawContainers.filter((el) => {
       if (!isPopupVisible(el)) return false;
       const opts = [...(el.querySelectorAll?.(optionSelector) || [])];
       return opts.some((opt) => this.elementVisible(opt));
     });
     const topContainers = visibleContainers.filter((el) => !visibleContainers.some((other) => other !== el && other.contains?.(el)));
-    return topContainers.length === 1 ? topContainers[0] : null;
+    if (topContainers.length === 1) return topContainers[0];
+    if (topContainers.length > 1) {
+      const v2Containers = topContainers.filter((el) => (
+        this.hasClassToken(el, "at-mentions-menu-redesign-panel")
+        || Boolean(el.querySelector?.(".at-mentions-v2-item"))
+      ));
+      if (v2Containers.length === 1) return v2Containers[0];
+    }
+    return null;
   }
 
   inspectComposerAppCandidates(keyword) {
@@ -818,7 +985,7 @@ class GeminiAdapter extends BaseAdapter {
         notebookLocked,
       };
     }
-    const optionSelector = '[role="option"], mat-option, [role="menuitem"], button, [role="button"]';
+    const optionSelector = '.at-mentions-v2-item, [role="option"], mat-option, [role="menuitem"], button, [role="button"]';
     const seen = new Set();
     const matches = [];
     const isEnabledVisible = (el) => {
@@ -827,6 +994,12 @@ class GeminiAdapter extends BaseAdapter {
       return true;
     };
     const matchesKeyword = (el) => {
+      const parsedKey = this._parseAtMentionItemKey(el);
+      if (parsedKey?.title && parsedKey.title.replace(/^@+/, "").toLowerCase() === wanted) return true;
+      const titleNode = typeof el.querySelector === "function" ? el.querySelector(".at-mentions-v2-item-title") : null;
+      if (titleNode && String(titleNode.textContent || "").replace(/\s+/g, " ").trim().replace(/^@+/, "").toLowerCase() === wanted) return true;
+      const ariaLabel = String(el.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim().replace(/^@+/, "").toLowerCase();
+      if (ariaLabel && ariaLabel === wanted) return true;
       const nodes = [el, ...(el.querySelectorAll?.("[data-keyword], [data-value]") || [])];
       for (const n of nodes) {
         for (const attr of ["data-keyword", "data-value"]) {
@@ -849,15 +1022,26 @@ class GeminiAdapter extends BaseAdapter {
     const collapsed = matches.filter((el) => !matches.some((other) => other !== el && other.contains?.(el)));
     const nonResource = [];
     let blockedResourceCount = 0;
+    let blockedNotebookCount = 0;
     for (const el of collapsed) {
       if (this._isNonConnectorResourceElement(el)) {
         blockedResourceCount += 1;
+        if (this._isNotebookResourceElement(el)) blockedNotebookCount += 1;
         continue;
       }
       nonResource.push(el);
     }
+    const customMcpItems = nonResource.filter((el) => this._parseAtMentionItemKey(el)?.isCustomMcp === true);
     const explicitConnectors = nonResource.filter((el) => this._isExplicitConnectorElement(el));
-    let narrowed = explicitConnectors.length > 0 ? explicitConnectors : nonResource;
+    let narrowed;
+    if (customMcpItems.length > 0) {
+      narrowed = customMcpItems;
+    } else if (explicitConnectors.length > 0) {
+      const connectedOnly = explicitConnectors.filter((el) => !this._isUnconnectedToolOption(el));
+      narrowed = connectedOnly.length > 0 ? connectedOnly : explicitConnectors;
+    } else {
+      narrowed = nonResource;
+    }
     const ambiguousRemainingCount = narrowed.length;
     if (narrowed.length > 1) {
       const canonicalExact = wanted === "mmmux"
@@ -873,8 +1057,9 @@ class GeminiAdapter extends BaseAdapter {
       rawMatchCount: collapsed.length,
       connectorCount: explicitConnectors.length,
       blockedResourceCount,
+      blockedNotebookCount,
       ambiguousRemainingCount,
-      maskedByNotebook: narrowed.length === 0 && blockedResourceCount > 0,
+      maskedByNotebook: narrowed.length === 0 && blockedNotebookCount > 0,
       notebookLocked,
     };
   }
