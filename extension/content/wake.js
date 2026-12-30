@@ -12331,22 +12331,22 @@ function normalizeHerdrMentionAlias(value) {
           display: flex; flex-direction: row-reverse; align-items: center; gap: 6px;
           font: 12px/1.35 "Geist",-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
           --mm-panel: #ffffff;
-          --mm-surface: #f4f7f5;
-          --mm-raised: #eaf1ee;
-          --mm-border: #cbd6d1;
-          --mm-text: #10201b;
-          --mm-muted: #5f716a;
-          --mm-dim: #7a8b84;
+          --mm-surface: #f5f6f7;
+          --mm-raised: #f0f2f4;
+          --mm-border: #d1d5db;
+          --mm-text: #111315;
+          --mm-muted: #525860;
+          --mm-dim: #7a828c;
           --mm-primary: #087f5b;
           --mm-working: #087f5b;
-          --mm-working-soft: #e3f4ee;
+          --mm-working-soft: rgba(8, 127, 91, 0.08);
           --mm-done: #16a34a;
-          --mm-done-soft: #e5f6eb;
+          --mm-done-soft: rgba(22, 163, 74, 0.08);
           --mm-blocked: #b45309;
-          --mm-blocked-soft: #fef3e2;
+          --mm-blocked-soft: rgba(180, 83, 9, 0.09);
           --mm-alert: #dc2626;
-          --mm-alert-soft: #fdeaea;
-          --mm-float-shadow: 0 4px 16px rgba(16, 32, 27, 0.12);
+          --mm-alert-soft: rgba(220, 38, 38, 0.08);
+          --mm-float-shadow: 0 4px 16px rgba(17, 24, 39, 0.12);
           --logo-1: #2563eb;
           --logo-2: #0891b2;
           --logo-3: #0d9488;
@@ -12386,7 +12386,7 @@ function normalizeHerdrMentionAlias(value) {
           font-weight: 700;
           letter-spacing: 0.05em;
           pointer-events: none;
-          box-shadow: 0 1px 3px rgba(16, 32, 27, 0.18);
+          box-shadow: 0 1px 3px rgba(17, 24, 39, 0.18);
         }
         .handle::after {
           content: ""; position: absolute; right: -2px; top: -2px;
@@ -12458,7 +12458,7 @@ function normalizeHerdrMentionAlias(value) {
           height: 14px;
           border-radius: 999px;
           background: #ffffff;
-          box-shadow: 0 1px 2px rgba(16, 32, 27, 0.22);
+          box-shadow: 0 1px 2px rgba(17, 24, 39, 0.22);
           transition: transform 180ms cubic-bezier(0.2, 0.7, 0.2, 1);
         }
         .quick.on::before { background: var(--mm-done); }
@@ -12472,42 +12472,42 @@ function normalizeHerdrMentionAlias(value) {
         .toast {
           position: fixed; z-index: 2147483646; right: 8px; top: 8px; pointer-events: none;
           max-width: min(420px, calc(100vw - 40px)); overflow-wrap: anywhere; padding: 6px 10px;
-          border: 1px solid #cbd6d1; border-radius: 6px; background: #ffffff; color: #10201b;
-          box-shadow: 0 4px 16px rgba(16, 32, 27, 0.12);
+          border: 1px solid #d1d5db; border-radius: 6px; background: #ffffff; color: #111315;
+          box-shadow: 0 4px 16px rgba(17, 24, 39, 0.12);
           font: 11.5px/1.35 "Geist",-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
         }
-        .toast.ok { border-color: #16a34a; background: #e5f6eb; color: #16a34a; }
-        .toast.warn { border-color: #b45309; background: #fef3e2; color: #b45309; }
-        .toast.err { border-color: #dc2626; background: #fdeaea; color: #dc2626; }
+        .toast.ok { border-color: #16a34a; background: rgba(22, 163, 74, 0.08); color: #16a34a; }
+        .toast.warn { border-color: #b45309; background: rgba(180, 83, 9, 0.09); color: #b45309; }
+        .toast.err { border-color: #dc2626; background: rgba(220, 38, 38, 0.08); color: #dc2626; }
         @media (prefers-color-scheme: dark) {
           .dock {
-            --mm-panel: #10201b;
-            --mm-surface: #162a24;
-            --mm-raised: #1d362e;
-            --mm-border: #284239;
-            --mm-text: #edf5f1;
-            --mm-muted: #9db4aa;
-            --mm-dim: #7e968b;
+            --mm-panel: #181b1f;
+            --mm-surface: #20242a;
+            --mm-raised: #282d35;
+            --mm-border: #2f353f;
+            --mm-text: #f3f4f6;
+            --mm-muted: #9ca3af;
+            --mm-dim: #6b7280;
             --mm-primary: #2fbf8f;
             --mm-working: #2fbf8f;
-            --mm-working-soft: #122d24;
+            --mm-working-soft: rgba(47, 191, 143, 0.10);
             --mm-done: #3ecf8e;
-            --mm-done-soft: #122f22;
+            --mm-done-soft: rgba(62, 207, 142, 0.10);
             --mm-blocked: #f2a33c;
-            --mm-blocked-soft: #2e2212;
+            --mm-blocked-soft: rgba(242, 163, 60, 0.10);
             --mm-alert: #ff6b6b;
-            --mm-alert-soft: #311717;
+            --mm-alert-soft: rgba(255, 107, 107, 0.10);
             --mm-float-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
             --logo-1: #6ea8ff;
             --logo-2: #38bdf8;
             --logo-3: #2dd4bf;
             --logo-4: #3ecf8e;
           }
-          .toast { color: #edf5f1; background: #10201b; border-color: #284239; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42); }
-          .toast.ok { border-color: #3ecf8e; background: #122f22; color: #3ecf8e; }
-          .toast.warn { border-color: #f2a33c; background: #2e2212; color: #f2a33c; }
-          .toast.err { border-color: #ff6b6b; background: #311717; color: #ff6b6b; }
-          .handle.auto-on::before { color: #0a1512; }
+          .toast { color: #f3f4f6; background: #181b1f; border-color: #2f353f; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42); }
+          .toast.ok { border-color: #3ecf8e; background: rgba(62, 207, 142, 0.10); color: #3ecf8e; }
+          .toast.warn { border-color: #f2a33c; background: rgba(242, 163, 60, 0.10); color: #f2a33c; }
+          .toast.err { border-color: #ff6b6b; background: rgba(255, 107, 107, 0.10); color: #ff6b6b; }
+          .handle.auto-on::before { color: #0b1210; }
         }
         @media (prefers-reduced-motion: reduce) {
           .handle, .bar, .handle::before, .handle::after, .quick, .quick::before, .quick::after, .manual { transition-duration: 0.01ms !important; }
