@@ -703,6 +703,273 @@ pub fn spawn_wake_hook_bridge(
     })
 }
 
+/// Filename under `socket_dir` holding the loopback SSE endpoint and Bearer token (`0600`).
+pub const LOCAL_EVENTS_RUNTIME_FILE: &str = "local-events.json";
+
+/// Runtime state written (`0600`) by `mmmuxd serve` for Local Bot and CLI SSE clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalEventsRuntimeInfo {
+    pub bind_addr: String,
+    pub port: u16,
+    pub events_url: String,
+    pub bearer_token: String,
+    pub pid: u32,
+    pub updated_at_unix: u64,
+}
+
+pub fn generate_local_bearer_token() -> String {
+    let mut raw = [0u8; 32];
+    let _ = getrandom::fill(&mut raw);
+    let mut tok = String::with_capacity(6 + 64);
+    tok.push_str("mm_ev_");
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut tok, "{b:02x}");
+    }
+    tok
+}
+
+pub fn write_local_events_runtime_info(
+    socket_dir: &std::path::Path,
+    info: &LocalEventsRuntimeInfo,
+) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(socket_dir)
+        .map_err(|e| format!("create socket_dir {}: {e}", socket_dir.display()))?;
+    let path = socket_dir.join(LOCAL_EVENTS_RUNTIME_FILE);
+    let tmp = socket_dir.join(format!(
+        "{LOCAL_EVENTS_RUNTIME_FILE}.tmp.{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    let bytes = serde_json::to_vec_pretty(info)
+        .map_err(|e| format!("serialize local-events runtime info: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(&bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+pub fn read_local_events_runtime_info(
+    socket_dir: &std::path::Path,
+) -> Result<Option<LocalEventsRuntimeInfo>, String> {
+    let path = socket_dir.join(LOCAL_EVENTS_RUNTIME_FILE);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw =
+        std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let info: LocalEventsRuntimeInfo =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    Ok(Some(info))
+}
+
+fn parse_toml_string(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        return Some(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
+    }
+    if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        return Some(inner.to_owned());
+    }
+    None
+}
+
+fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
+    let s = raw.trim();
+    let inner = s.strip_prefix('[')?.strip_suffix(']')?;
+    let mut out = Vec::new();
+    for item in inner.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(parse_toml_string(trimmed)?);
+    }
+    Some(out)
+}
+
+/// Zero-dependency parser for `[[wake_hooks]]` blocks in `config.toml`.
+pub fn parse_wake_hooks_toml(raw: &str) -> Vec<WakeHookConfig> {
+    #[derive(Default)]
+    struct DraftHook {
+        hook_id: Option<String>,
+        kind: Option<String>,
+        url: Option<String>,
+        argv: Option<Vec<String>>,
+        on: Option<Vec<String>>,
+        timeout_ms: Option<u64>,
+        enabled: Option<bool>,
+    }
+    fn finalize(d: DraftHook) -> Option<WakeHookConfig> {
+        let hook_id = d.hook_id?;
+        let target = match d.kind.as_deref() {
+            Some("loopback_webhook") => WakeHookKind::LoopbackWebhook { url: d.url? },
+            Some("command") => WakeHookKind::Command { argv: d.argv? },
+            _ => return None,
+        };
+        let cfg = WakeHookConfig {
+            hook_id,
+            on: d.on.unwrap_or_else(default_hook_statuses),
+            target,
+            timeout_ms: d.timeout_ms.unwrap_or_else(default_hook_timeout_ms),
+            enabled: d.enabled.unwrap_or(true),
+        };
+        cfg.validate().ok().map(|()| cfg)
+    }
+
+    let mut hooks = Vec::new();
+    let mut current: Option<DraftHook> = None;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if let Some(d) = current.take()
+                && let Some(cfg) = finalize(d)
+            {
+                hooks.push(cfg);
+            }
+            if line == "[[wake_hooks]]" {
+                current = Some(DraftHook::default());
+            }
+            continue;
+        }
+        let Some(draft) = current.as_mut() else {
+            continue;
+        };
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "hook_id" | "id" => draft.hook_id = parse_toml_string(val),
+            "kind" => draft.kind = parse_toml_string(val),
+            "url" => draft.url = parse_toml_string(val),
+            "argv" => draft.argv = parse_toml_string_array(val),
+            "on" => draft.on = parse_toml_string_array(val),
+            "timeout_ms" => draft.timeout_ms = val.parse::<u64>().ok(),
+            "enabled" => draft.enabled = val.parse::<bool>().ok(),
+            _ => {}
+        }
+    }
+    if let Some(d) = current.take()
+        && let Some(cfg) = finalize(d)
+    {
+        hooks.push(cfg);
+    }
+    hooks
+}
+
+pub fn load_wake_hooks_from_config(config_path: &std::path::Path) -> Vec<WakeHookConfig> {
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return Vec::new();
+    };
+    parse_wake_hooks_toml(&raw)
+}
+
+/// Start the loopback SSE/action HTTP server (`127.0.0.1:<port>`), persist
+/// `local-events.json` (`0600`), and spawn the `[[wake_hooks]]` bridge.
+pub async fn start_local_events_server(
+    socket_dir: &std::path::Path,
+    ipc_state: Arc<DaemonIpcState>,
+    config_dir: &std::path::Path,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<(LocalEventsRuntimeInfo, tokio::task::JoinHandle<()>), String> {
+    let requested_port: u16 = std::env::var("MMMUX_LOCAL_EVENTS_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", requested_port))
+        .await
+        .map_err(|e| format!("bind local events loopback port {requested_port}: {e}"))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("read local events bound addr: {e}"))?;
+    let port = local_addr.port();
+    let bearer_token = generate_local_bearer_token();
+    let info = LocalEventsRuntimeInfo {
+        bind_addr: local_addr.to_string(),
+        port,
+        events_url: format!("http://127.0.0.1:{port}/v2/events/stream"),
+        bearer_token: bearer_token.clone(),
+        pid: std::process::id(),
+        updated_at_unix: now_ms() / 1000,
+    };
+    let runtime_file = write_local_events_runtime_info(socket_dir, &info)?;
+
+    let hooks = load_wake_hooks_from_config(&config_dir.join("config.toml"));
+    let bridge_handle = if !hooks.is_empty() {
+        match WakeHookDispatcher::new(Arc::clone(&ipc_state), hooks) {
+            Ok(dispatcher) => Some(spawn_wake_hook_bridge(
+                Arc::clone(&ipc_state),
+                Arc::new(dispatcher),
+                stop_rx.clone(),
+            )),
+            Err(err) => {
+                eprintln!("warn: invalid wake_hooks configuration ignored: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let router = build_local_events_router(LocalEventsState::new(
+        Arc::clone(&ipc_state),
+        Some(bearer_token),
+    ));
+    let info_pid = info.pid;
+    let task = tokio::spawn(async move {
+        let mut stop_srv = stop_rx.clone();
+        let serve_fut = axum::serve(listener, router);
+        tokio::select! {
+            _ = serve_fut => {}
+            _ = async move {
+                while !*stop_srv.borrow() {
+                    if stop_srv.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {}
+        }
+        if let Some(h) = bridge_handle {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+        // Only remove runtime file if it still belongs to this daemon PID.
+        if let Ok(raw) = std::fs::read_to_string(&runtime_file)
+            && serde_json::from_str::<LocalEventsRuntimeInfo>(&raw)
+                .is_ok_and(|cur| cur.pid == info_pid)
+        {
+            let _ = std::fs::remove_file(&runtime_file);
+        }
+    });
+
+    Ok((info, task))
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

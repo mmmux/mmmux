@@ -202,12 +202,12 @@ pub async fn run_fallback_cli_with_ctx(
         "exec" => run_exec(rest, ctx),
         "command" => run_command(rest, ctx),
         "skill" => run_skill(rest, ctx),
-        "ls" => run_session_ls(rest, ctx),
-        "spawn" => run_session_spawn(rest, ctx),
-        "send" => run_session_send(rest, ctx),
-        "wait" => run_session_wait(rest, ctx),
-        "stop" => run_session_stop(rest, ctx),
-        "graph" => run_session_graph(rest, ctx),
+        "ls" => run_session_ls(rest, ctx).await,
+        "spawn" => run_session_spawn(rest, ctx).await,
+        "send" => run_session_send(rest, ctx).await,
+        "wait" => run_session_wait(rest, ctx).await,
+        "stop" => run_session_stop(rest, ctx).await,
+        "graph" => run_session_graph(rest, ctx).await,
         other => Err(FallbackCliError::usage(format!(
             "unrecognized fallback command '{other}'"
         ))),
@@ -2171,7 +2171,22 @@ fn list_all_sessions(ctx: &CliContext) -> Vec<Value> {
     rows
 }
 
-fn run_session_ls(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
+async fn connect_daemon_if_running(ctx: &CliContext) -> Option<IpcClient> {
+    #[cfg(unix)]
+    {
+        if !ctx.socket_path.exists() {
+            return None;
+        }
+        IpcClient::connect_unix(&ctx.socket_path).await.ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ctx;
+        None
+    }
+}
+
+async fn run_session_ls(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
     let mut kernel_filter: Option<String> = None;
     let mut state_filter: Option<String> = None;
     let mut json_mode = false;
@@ -2203,25 +2218,35 @@ fn run_session_ls(args: &[String], ctx: &CliContext) -> Result<String, FallbackC
             }
         }
     }
-    let sessions: Vec<Value> = list_all_sessions(ctx)
-        .into_iter()
-        .filter(|s| {
-            kernel_filter
-                .as_deref()
-                .is_none_or(|k| s["kernel"].as_str() == Some(k))
-        })
-        .filter(|s| {
-            let Some(sf) = state_filter.as_deref() else {
-                return true;
-            };
-            let st = s["state"].as_str().unwrap_or("");
-            if sf == "needs-input" {
-                matches!(st, "blocked" | "needs_input" | "waiting_approval")
-            } else {
-                st == sf
-            }
-        })
-        .collect();
+    let sessions: Vec<Value> = if let Some(mut client) = connect_daemon_if_running(ctx).await {
+        match client
+            .sessions_list(kernel_filter.as_deref(), state_filter.as_deref())
+            .await
+        {
+            Ok(val) => val["sessions"].as_array().cloned().unwrap_or_default(),
+            Err(_) => list_all_sessions(ctx),
+        }
+    } else {
+        list_all_sessions(ctx)
+    }
+    .into_iter()
+    .filter(|s| {
+        kernel_filter
+            .as_deref()
+            .is_none_or(|k| s["kernel"].as_str() == Some(k))
+    })
+    .filter(|s| {
+        let Some(sf) = state_filter.as_deref() else {
+            return true;
+        };
+        let st = s["state"].as_str().unwrap_or("");
+        if sf == "needs-input" {
+            matches!(st, "blocked" | "needs_input" | "waiting_approval")
+        } else {
+            st == sf
+        }
+    })
+    .collect();
     let val = json!({ "sessions": sessions });
     let human = if sessions.is_empty() {
         "0 session(s)".to_owned()
@@ -2246,7 +2271,7 @@ fn run_session_ls(args: &[String], ctx: &CliContext) -> Result<String, FallbackC
     format_output(json_mode, &val, human)
 }
 
-fn run_session_spawn(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
+async fn run_session_spawn(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
     let mut kernel = "auto".to_owned();
     let mut workspace: Option<PathBuf> = None;
     let mut parent: Option<String> = std::env::var("MMMUX_SESSION_ID")
@@ -2326,40 +2351,48 @@ fn run_session_spawn(args: &[String], ctx: &CliContext) -> Result<String, Fallba
         )));
     };
 
+    // Prefer mmmuxd's live SessionKernelRegistry when daemon socket is online.
+    if let Some(mut client) = connect_daemon_if_running(ctx).await
+        && matches!(selected_kernel.as_str(), "hc" | "mm_native")
+    {
+        let resp = client
+            .sessions_spawn(json!({
+                "kernel": selected_kernel,
+                "command": cmd_parts,
+                "cwd": cwd.as_ref().map(|p| p.display().to_string()),
+                "parent_session_id": parent,
+                "name": name,
+            }))
+            .await
+            .map_err(|e| {
+                FallbackCliError::runtime(format!("daemon sessions.spawn failed: {}", e.message))
+            })?;
+        let sid = resp["session_id"].as_str().unwrap_or("").to_owned();
+        return format_output(json_mode, &resp, sid);
+    }
+
     // Route to mm_native whenever no external multiplexer is available or explicitly requested.
     let use_native = selected_kernel == "mm_native" || ctx.find_bin(&selected_kernel).is_none();
     if !use_native && selected_kernel == "hc" {
         let hc_bin = ctx.find_bin("hc").expect("checked above");
-        let mut hc_args = vec!["spawn".to_owned()];
-        if let Some(ref lbl) = name {
-            hc_args.push("--name".to_owned());
-            hc_args.push(lbl.clone());
-        }
-        if let Some(ref dir) = cwd {
-            hc_args.push("--cwd".to_owned());
-            hc_args.push(dir.display().to_string());
-        }
-        hc_args.push("--".to_owned());
-        hc_args.extend(cmd_parts.clone());
-        let out = Command::new(hc_bin)
-            .args(&hc_args)
-            .output()
-            .map_err(|e| FallbackCliError::runtime(format!("hc spawn failed: {e}")))?;
-        if !out.status.success() {
-            return Err(FallbackCliError::runtime(format!(
-                "hc spawn failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        let native_id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let adapter = HcCliAdapter {
+            binary: hc_bin.display().to_string(),
+        };
+        let parent_native = parent
+            .as_deref()
+            .map(|p| p.strip_prefix("hc:").unwrap_or(p));
+        let info = adapter
+            .run_bg_json(&cmd_parts, name.as_deref(), cwd.as_deref(), parent_native)
+            .map_err(|e| FallbackCliError::runtime(format!("hc run --bg --json failed: {e}")))?;
+        let native_id = info.address;
         let session_id = format!("hc:{native_id}");
         let val = json!({
             "session_id": session_id,
             "kernel": "hc",
             "native_id": native_id,
             "parent_session_id": parent,
-            "name": name,
-            "state": "working",
+            "name": info.name.or(name),
+            "state": info.status.unwrap_or_else(|| "working".to_owned()),
         });
         return format_output(json_mode, &val, session_id);
     }
@@ -2456,7 +2489,7 @@ fn run_session_spawn(args: &[String], ctx: &CliContext) -> Result<String, Fallba
     )
 }
 
-fn run_session_send(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
+async fn run_session_send(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
     let mut no_submit = false;
     let mut queue = false;
     let mut idempotency_key: Option<String> = None;
@@ -2502,6 +2535,25 @@ fn run_session_send(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
     let session_id = &positional[0];
     let text = positional[1..].join(" ");
     let _ = queue;
+
+    if let Some(mut client) = connect_daemon_if_running(ctx).await
+        && let Ok(val) = client
+            .sessions_send(json!({
+                "session_id": session_id,
+                "text": text,
+                "submit": !no_submit,
+                "idempotency_key": idempotency_key,
+            }))
+            .await
+    {
+        let dup = val["duplicate_ignored"].as_bool().unwrap_or(false);
+        let human = if dup {
+            format!("duplicate send ignored for {session_id}")
+        } else {
+            format!("sent to {session_id}")
+        };
+        return format_output(json_mode, &val, human);
+    }
 
     if let Some(native_id) = session_id.strip_prefix("mm_native:") {
         let mut meta = load_native_session(ctx, native_id)?;
@@ -2600,7 +2652,7 @@ fn run_session_send(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
     )))
 }
 
-fn run_session_wait(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
+async fn run_session_wait(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
     let mut session_id: Option<String> = None;
     let mut until = "done".to_owned();
     let mut timeout_sec = DEFAULT_WAIT_TIMEOUT_SEC;
@@ -2647,6 +2699,19 @@ fn run_session_wait(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
         return Err(FallbackCliError::usage(
             "invalid --until value (expected done|blocked|any)",
         ));
+    }
+
+    if let Some(mut client) = connect_daemon_if_running(ctx).await
+        && let Ok(val) = client.sessions_wait(&session_id, &until, timeout_sec).await
+    {
+        let timed_out = val["timed_out"].as_bool().unwrap_or(false);
+        let final_state = val["state"].as_str().unwrap_or("unknown");
+        if timed_out && !json_mode {
+            return Err(FallbackCliError::runtime(format!(
+                "timed out waiting for {session_id} (last state={final_state})"
+            )));
+        }
+        return format_output(json_mode, &val, format!("{session_id}: {final_state}"));
     }
 
     let deadline = Instant::now() + Duration::from_secs(timeout_sec);
@@ -2716,7 +2781,7 @@ fn run_session_wait(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
     format_output(json_mode, &val, format!("{session_id}: {final_state}"))
 }
 
-fn run_session_stop(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
+async fn run_session_stop(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
     let mut session_id: Option<String> = None;
     let mut force = false;
     let mut json_mode = false;
@@ -2735,6 +2800,13 @@ fn run_session_stop(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
             "usage: mm stop <session_id> [--force] [--json]",
         ));
     };
+
+    if let Some(mut client) = connect_daemon_if_running(ctx).await
+        && let Ok(val) = client.sessions_stop(&session_id, force).await
+    {
+        let state = val["state"].as_str().unwrap_or("stopped");
+        return format_output(json_mode, &val, format!("stopped {session_id} ({state})"));
+    }
 
     if let Some(native_id) = session_id.strip_prefix("mm_native:") {
         let mut meta = load_native_session(ctx, native_id)?;
@@ -2768,16 +2840,22 @@ fn run_session_stop(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
         let adapter = HcCliAdapter {
             binary: hc_bin.display().to_string(),
         };
-        adapter
-            .interrupt(hc_addr)
-            .map_err(FallbackCliError::runtime)?;
+        let state = if force {
+            adapter.kill(hc_addr).map_err(FallbackCliError::runtime)?;
+            "killed"
+        } else {
+            adapter
+                .interrupt(hc_addr)
+                .map_err(FallbackCliError::runtime)?;
+            "interrupted"
+        };
         let val = json!({
             "ok": true,
             "session_id": session_id,
             "force": force,
-            "state": "interrupted",
+            "state": state,
         });
-        return format_output(json_mode, &val, format!("interrupted {session_id}"));
+        return format_output(json_mode, &val, format!("{state} {session_id}"));
     }
 
     Err(FallbackCliError::runtime(format!(
@@ -2841,7 +2919,7 @@ fn render_graph_tree(
     }
 }
 
-fn run_session_graph(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
+async fn run_session_graph(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
     let mut format = "tree".to_owned();
     let mut root_filter: Option<String> = None;
     let mut force_json = false;
@@ -2876,8 +2954,44 @@ fn run_session_graph(args: &[String], ctx: &CliContext) -> Result<String, Fallba
     if force_json {
         format = "json".to_owned();
     }
-    let nodes = list_all_sessions(ctx);
-    let mut edges = Vec::new();
+    let (nodes, mut edges): (Vec<Value>, Vec<Value>) = if let Some(mut client) =
+        connect_daemon_if_running(ctx).await
+        && let Ok(snap) = client.graph_snapshot().await
+    {
+        let ns: Vec<Value> = snap["nodes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| {
+                json!({
+                    "session_id": n["session_id"],
+                    "kernel": n["kernel"],
+                    "native_id": n["native_id"],
+                    "enrollment_mode": n["enrollment_mode"],
+                    "name": n["title"],
+                    "state": n["exec_status"],
+                    "lifecycle_state": n["lifecycle_state"],
+                })
+            })
+            .collect();
+        let es: Vec<Value> = snap["edges"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "from": e["from_node_id"],
+                    "to": e["to_node_id"],
+                    "kind": e["edge_kind"],
+                })
+            })
+            .collect();
+        (ns, es)
+    } else {
+        (list_all_sessions(ctx), Vec::new())
+    };
     let mut by_id: BTreeMap<String, &Value> = BTreeMap::new();
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut has_parent: BTreeSet<String> = BTreeSet::new();
@@ -2885,17 +2999,28 @@ fn run_session_graph(args: &[String], ctx: &CliContext) -> Result<String, Fallba
     for n in &nodes {
         let sid = n["session_id"].as_str().unwrap_or("").to_owned();
         by_id.insert(sid.clone(), n);
-        if let Some(pid) = n["parent_session_id"].as_str().filter(|s| !s.is_empty()) {
-            edges.push(json!({
-                "from": pid,
-                "to": sid,
-                "kind": "spawned_by",
-            }));
+    }
+    if edges.is_empty() {
+        for n in &nodes {
+            let sid = n["session_id"].as_str().unwrap_or("").to_owned();
+            if let Some(pid) = n["parent_session_id"].as_str().filter(|s| !s.is_empty()) {
+                edges.push(json!({
+                    "from": pid,
+                    "to": sid,
+                    "kind": "spawned_by",
+                }));
+            }
+        }
+    }
+    for e in &edges {
+        let pid = e["from"].as_str().unwrap_or("");
+        let sid = e["to"].as_str().unwrap_or("");
+        if !pid.is_empty() && !sid.is_empty() {
             children
                 .entry(pid.to_owned())
                 .or_default()
-                .push(sid.clone());
-            has_parent.insert(sid);
+                .push(sid.to_owned());
+            has_parent.insert(sid.to_owned());
         }
     }
     for kids in children.values_mut() {

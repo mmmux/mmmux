@@ -170,7 +170,7 @@ async fn herdr_core_kernel_prefers_unix_socket_and_falls_back_to_cli_with_topolo
     let sock_path = root.join("hc.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
     let srv = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..4 {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
@@ -648,5 +648,158 @@ async fn ipc_graph_snapshot_subscribe_and_session_act_enforce_dedupe_and_kill_sw
     drop(sub_w);
     drop(sub_reader);
     handle.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn herdr_core_kernel_openrpc_singular_methods_and_full_cli_fallback() {
+    use mmmux_core::session_kernel::discover_herdr_core_socket_from_home;
+
+    let root = temp_dir("openrpc");
+    // 1. Default socket discovery from home directory.
+    let sock_dir = root.join(".local/state/herdr-core/default");
+    fs::create_dir_all(&sock_dir).unwrap();
+    let default_sock = sock_dir.join("default.sock");
+    assert_eq!(discover_herdr_core_socket_from_home(&root), None);
+    let listener = UnixListener::bind(&default_sock).unwrap();
+    assert_eq!(
+        discover_herdr_core_socket_from_home(&root),
+        Some(default_sock.clone())
+    );
+
+    // 2. Mock server speaking real singular OpenRPC (`machine.list`, `terminal.list`, `terminal.run`, `terminal.send`, `terminal.read`, `terminal.kill`).
+    let srv = tokio::spawn(async move {
+        for _ in 0..6 {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let (r, mut w) = tokio::io::split(stream);
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(line.trim()).unwrap();
+            let resp = match req["method"].as_str() {
+                Some("machine.list") => {
+                    json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "machines": [] } })
+                }
+                Some("terminal.list") => json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": { "terminals": [{ "address": "t7", "agent": "codex", "status": "idle" }] }
+                }),
+                Some("terminal.run") => json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": { "address": "t8", "name": "worker", "status": "working" }
+                }),
+                Some("terminal.send") | Some("terminal.kill") => {
+                    json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} })
+                }
+                Some("terminal.read") => json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": { "text": "hello openrpc\n", "complete": true, "how": "screen" }
+                }),
+                _ => json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": { "code": -32601, "message": "method not found" }
+                }),
+            };
+            let mut out = serde_json::to_vec(&resp).unwrap();
+            out.push(b'\n');
+            w.write_all(&out).await.unwrap();
+        }
+    });
+
+    let hc = HerdrCoreKernel::new("dev_m1d", Some(default_sock), None, None);
+    let health = hc.health_check().await.unwrap();
+    assert_eq!(health.transport, "unix_socket");
+    let list = hc.list_sessions().await.unwrap();
+    assert_eq!(list[0].session_id.as_str(), "hc:t7");
+    let spawned = hc
+        .spawn(SpawnSessionRequest {
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "sleep 1".to_owned()],
+            cwd: None,
+            parent_session_id: None,
+            title: Some("worker".to_owned()),
+            agent_kind: None,
+            cols: 80,
+            rows: 24,
+            extra_env: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(spawned.session_id.as_str(), "hc:t8");
+    hc.send_text(&spawned.session_id, "echo hi", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        hc.read_tail(&spawned.session_id, 10).await.unwrap(),
+        "hello openrpc\n"
+    );
+    hc.kill(&spawned.session_id, false).await.unwrap();
+    let _ = srv.await;
+
+    // 3. Full CLI fallback for spawn (`hc run --bg --json`), send, interrupt, read, kill.
+    let log_file = root.join("hc_cli.log");
+    let fake_hc = root.join("fake_hc_m1d");
+    fs::write(
+        &fake_hc,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\ncase \"$1\" in\n  run) printf '%s\\n' '{{\"address\":\"t42\",\"name\":\"cli-w\",\"status\":\"working\"}}' ;;\n  read) printf '%s\\n' 'from cli tail' ;;\n  kill) printf '%s\\n' '{{\"address\":\"t42\"}}' ;;\n  *) printf '%s\\n' '{{}}' ;;\nesac\n",
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_hc).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_hc, perms).unwrap();
+
+    let hc_cli = HerdrCoreKernel::new(
+        "dev_m1d",
+        Some(root.join("missing.sock")),
+        Some(fake_hc.to_string_lossy().into_owned()),
+        None,
+    );
+    let cli_spawned = hc_cli
+        .spawn(SpawnSessionRequest {
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "echo ok".to_owned()],
+            cwd: None,
+            parent_session_id: None,
+            title: Some("cli-w".to_owned()),
+            agent_kind: None,
+            cols: 80,
+            rows: 24,
+            extra_env: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(cli_spawned.session_id.as_str(), "hc:t42");
+    hc_cli
+        .send_text(&cli_spawned.session_id, "hi", true)
+        .await
+        .unwrap();
+    hc_cli.interrupt(&cli_spawned.session_id).await.unwrap();
+    assert!(
+        hc_cli
+            .read_tail(&cli_spawned.session_id, 5)
+            .await
+            .unwrap()
+            .contains("from cli tail")
+    );
+    hc_cli.kill(&cli_spawned.session_id, true).await.unwrap();
+
+    let logged = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        logged.contains("run --bg --json --name cli-w -- /bin/sh -c echo ok"),
+        "log={logged}"
+    );
+    assert!(logged.contains("send t42 hi"), "log={logged}");
+    assert!(logged.contains("interrupt t42"), "log={logged}");
+    assert!(logged.contains("kill --json t42"), "log={logged}");
+
     let _ = fs::remove_dir_all(&root);
 }

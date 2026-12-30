@@ -1811,6 +1811,40 @@ impl PtyTerminalBackend for LocalPtySessionRegistry {
     }
 }
 
+/// Composite PTY backend unifying legacy [`LocalPtySessionRegistry`] entries
+/// and live in-process [`mmmux_core::session_kernel::MmNativeKernel`] PTY sessions
+/// behind one [`PtyAttachHostManager`] single-writer lease table.
+pub struct CompositePtyBackend {
+    legacy: Arc<LocalPtySessionRegistry>,
+    mm_native: Arc<mmmux_core::session_kernel::MmNativeKernel>,
+}
+
+impl PtyTerminalBackend for CompositePtyBackend {
+    fn terminal_generation(&self, terminal_id: &str) -> Result<u64, String> {
+        if self.legacy.get_session(terminal_id).is_some() {
+            return self.legacy.terminal_generation(terminal_id);
+        }
+        let stripped = strip_kernel_prefix(terminal_id);
+        if stripped != terminal_id && self.legacy.get_session(stripped).is_some() {
+            return self.legacy.terminal_generation(stripped);
+        }
+        self.mm_native.terminal_generation(terminal_id)
+    }
+
+    fn open_session(&self, spec: PtyOpenSpec) -> Result<Arc<dyn PtyTerminalHandle>, String> {
+        if self.legacy.get_session(&spec.terminal_id).is_some() {
+            return self.legacy.open_session(spec);
+        }
+        let stripped = strip_kernel_prefix(&spec.terminal_id).to_owned();
+        if stripped != spec.terminal_id && self.legacy.get_session(&stripped).is_some() {
+            let mut adjusted = spec;
+            adjusted.terminal_id = stripped;
+            return self.legacy.open_session(adjusted);
+        }
+        self.mm_native.open_session(spec)
+    }
+}
+
 /// Shared Host-owned `v2.0` runtime state: single `LocalGuardPipeline`,
 /// verified `EntitlementTicket`, live pool adapter, and `mmmuxd.sock` IPC state.
 pub struct HostV2Runtime {
@@ -1823,6 +1857,7 @@ pub struct HostV2Runtime {
     pub pool_adapter: Arc<HostCrossDevicePoolAdapter>,
     pub ipc_state: Arc<DaemonIpcState>,
     pub pty_backend: Arc<LocalPtySessionRegistry>,
+    pub kernel_registry: Arc<mmmux_core::session_kernel::SessionKernelRegistry>,
     pub pty_attach: Arc<PtyAttachHostManager>,
     pub bg_commands: Mutex<BTreeMap<String, BackgroundCommandEntry>>,
     pub completed_bg_commands: Mutex<BTreeMap<String, CompletedBackgroundCommand>>,
@@ -1880,20 +1915,36 @@ impl HostV2Runtime {
             ConnectMode::DiyCloudflare,
         ));
         let entitlement = Arc::new(RwLock::new(default_ticket));
+        let resolved_dev_id = local_device_id
+            .clone()
+            .unwrap_or_else(|| "dev_local".to_owned());
         let pty_backend = Arc::new(LocalPtySessionRegistry::new());
+        let default_sock = default_mmmux_config_dir()
+            .map(|d| d.join(BRAND_IPC_SOCKET_NAME))
+            .unwrap_or_else(|_| PathBuf::from(BRAND_IPC_SOCKET_NAME));
+        let default_tmp_root = std::env::temp_dir().join("mmmux-native-pty");
+        let kernel_registry = Arc::new(mmmux_core::session_kernel::SessionKernelRegistry::new(
+            resolved_dev_id.clone(),
+            default_sock,
+            default_tmp_root,
+            None,
+            None,
+            None,
+        ));
+        ipc_state.set_session_registry(Some(Arc::clone(&kernel_registry)));
+        let composite_pty = Arc::new(CompositePtyBackend {
+            legacy: Arc::clone(&pty_backend),
+            mm_native: kernel_registry.mm_native(),
+        });
         let pty_attach = Arc::new(PtyAttachHostManager::new(
             Arc::clone(&guard),
             Arc::clone(&entitlement),
-            local_device_id
-                .clone()
-                .unwrap_or_else(|| "dev_local".to_owned()),
-            Arc::clone(&pty_backend) as Arc<dyn PtyTerminalBackend>,
+            resolved_dev_id.clone(),
+            composite_pty as Arc<dyn PtyTerminalBackend>,
         ));
         ipc_state.set_pty_attach(Some(Arc::clone(&pty_attach)));
         let hc_monitor = Mutex::new(TransitionMonitor::new(
-            local_device_id
-                .clone()
-                .unwrap_or_else(|| "dev_local".to_owned()),
+            resolved_dev_id,
             5_000,
             15_000,
             mmmux_proto::orchestration::TaskEventPayloadMode::CompactSummaryRedacted,
@@ -1909,6 +1960,7 @@ impl HostV2Runtime {
             pool_adapter,
             ipc_state,
             pty_backend,
+            kernel_registry,
             pty_attach,
             bg_commands: Mutex::new(BTreeMap::new()),
             completed_bg_commands: Mutex::new(BTreeMap::new()),
@@ -5557,6 +5609,28 @@ impl HostV2Runtime {
         None
     }
 
+    fn resolve_mm_native_id(
+        &self,
+        target: &str,
+    ) -> Option<mmmux_core::session_kernel::CanonicalSessionId> {
+        let cid = if target.contains(':') {
+            mmmux_core::session_kernel::CanonicalSessionId::parse(target).ok()?
+        } else {
+            mmmux_core::session_kernel::CanonicalSessionId::new(
+                mmmux_core::session_kernel::KernelKind::MmNative,
+                target,
+            )
+            .ok()?
+        };
+        if cid.kernel() == Some(mmmux_core::session_kernel::KernelKind::MmNative)
+            && self.kernel_registry.mm_native().has_session(&cid)
+        {
+            Some(cid)
+        } else {
+            None
+        }
+    }
+
     fn resolve_hc_adapter_opt(&self) -> Option<HcCliAdapter> {
         if let Ok(g) = self.hc_bin_override.read()
             && let Some(ref explicit) = *g
@@ -5814,6 +5888,13 @@ impl HostV2Runtime {
                         line.as_bytes_mut().fill(0);
                     }
                     r.map(|()| format!("steered {target}"))
+                } else if let Some(cid) = self.resolve_mm_native_id(target) {
+                    dedupe_guard.mark_side_effect_started();
+                    self.kernel_registry
+                        .mm_native()
+                        .send_text_sync(&cid, trimmed, true)
+                        .map(|()| format!("steered {target}"))
+                        .map_err(|e| e.to_string())
                 } else if let Some(hc) = self.resolve_hc_adapter_opt() {
                     let addr = strip_kernel_prefix(target);
                     dedupe_guard.mark_side_effect_started();
@@ -5861,6 +5942,13 @@ impl HostV2Runtime {
                     dedupe_guard.mark_side_effect_started();
                     pty.write_raw_input(format!("{payload}\n").as_bytes())
                         .map(|()| format!("selected option {idx} on {target}"))
+                } else if let Some(cid) = self.resolve_mm_native_id(target) {
+                    dedupe_guard.mark_side_effect_started();
+                    self.kernel_registry
+                        .mm_native()
+                        .send_text_sync(&cid, &payload, true)
+                        .map(|()| format!("selected option {idx} on {target}"))
+                        .map_err(|e| e.to_string())
                 } else if let Some(hc) = self.resolve_hc_adapter_opt() {
                     dedupe_guard.mark_side_effect_started();
                     hc.dispatch(strip_kernel_prefix(target), &payload)
@@ -5897,6 +5985,13 @@ impl HostV2Runtime {
                     dedupe_guard.mark_side_effect_started();
                     pty.write_raw_input(b"\x03")
                         .map(|()| format!("interrupted {target}"))
+                } else if let Some(cid) = self.resolve_mm_native_id(target) {
+                    dedupe_guard.mark_side_effect_started();
+                    self.kernel_registry
+                        .mm_native()
+                        .interrupt_sync(&cid)
+                        .map(|()| format!("interrupted {target}"))
+                        .map_err(|e| e.to_string())
                 } else if let Some(hc) = self.resolve_hc_adapter_opt() {
                     dedupe_guard.mark_side_effect_started();
                     hc.interrupt(strip_kernel_prefix(target))
@@ -5952,6 +6047,35 @@ impl HostV2Runtime {
                         Some(&format!("stopped background command {target}")),
                         now_unix,
                     )
+                } else if let Some(cid) = self.resolve_mm_native_id(target) {
+                    dedupe_guard.mark_side_effect_started();
+                    match self.kernel_registry.mm_native().kill_sync(&cid, false) {
+                        Ok(()) => {
+                            if let Some(snap) = self.kernel_registry.mm_native().get_snapshot(&cid)
+                            {
+                                let _ = self.ipc_state.upsert_graph_node(
+                                    mmmux_core::session_kernel::snapshot_to_node_record(
+                                        self.kernel_registry.device_id(),
+                                        &snap,
+                                    ),
+                                );
+                            }
+                            self.build_supervisor_receipt(
+                                &dispatch,
+                                SupervisorActionOutcome::Executed,
+                                None,
+                                Some(&format!("stopped {target}")),
+                                now_unix,
+                            )
+                        }
+                        Err(err) => self.build_supervisor_receipt(
+                            &dispatch,
+                            SupervisorActionOutcome::ExecutionFailed,
+                            Some("stop_failed"),
+                            Some(&err.to_string()),
+                            now_unix,
+                        ),
+                    }
                 } else if let Some(hc) = self.resolve_hc_adapter_opt() {
                     dedupe_guard.mark_side_effect_started();
                     match hc.interrupt(strip_kernel_prefix(target)) {
@@ -11858,8 +11982,54 @@ async fn run_prepared_serve(
     }
 
     let sock_path = args.socket_dir.join(BRAND_IPC_SOCKET_NAME);
+    runtime
+        .kernel_registry
+        .mm_native()
+        .set_socket_path(sock_path.clone());
+    runtime
+        .kernel_registry
+        .mm_native()
+        .set_tmp_root(args.socket_dir.join("native-tmp"));
     let server = IpcServer::bind_unix(&sock_path, Arc::clone(&runtime.ipc_state)).await?;
     let ipc_handle = server.spawn();
+
+    // Start authenticated loopback SSE (`/v2/events/stream`) + `[[wake_hooks]]` bridge.
+    let (events_info, events_task) = crate::local_events::start_local_events_server(
+        &args.socket_dir,
+        Arc::clone(&runtime.ipc_state),
+        &args.socket_dir,
+        stop_rx.clone(),
+    )
+    .await?;
+    log_daemon_line(
+        Some(&args.socket_dir),
+        &format!("local events SSE listening on {}", events_info.events_url),
+    );
+
+    // Periodically sync discovered kernel sessions into SQLite SessionGraph.
+    let ipc_sync = Arc::clone(&runtime.ipc_state);
+    let mut stop_sync = stop_rx.clone();
+    let sync_task = tokio::spawn(async move {
+        let _ = ipc_sync.sync_session_registry_to_graph().await;
+        let mut ticker = tokio::time::interval(Duration::from_secs(10));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        while !*stop_sync.borrow() {
+            tokio::select! {
+                changed = stop_sync.changed() => {
+                    if changed.is_err() || *stop_sync.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    if *stop_sync.borrow() {
+                        break;
+                    }
+                    let _ = ipc_sync.sync_session_registry_to_graph().await;
+                }
+            }
+        }
+    });
 
     let ipc_maint = Arc::clone(&runtime.ipc_state);
     let mut stop_maint = stop_rx.clone();
@@ -11956,6 +12126,9 @@ async fn run_prepared_serve(
         Ok(())
     };
 
+    sync_task.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(2), sync_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), events_task).await;
     maint_task.abort();
     let _ = tokio::time::timeout(Duration::from_secs(2), maint_task).await;
     runtime.ipc_state.checkpoint_event_ledger_wal();
