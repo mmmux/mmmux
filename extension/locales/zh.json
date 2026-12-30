@@ -472,6 +472,8 @@
   "cc_page_auto_label": "自动",
   "cc_page_auto_aria": "切换当前会话自动续跑",
   "cc_page_diag_reg_blocked": "注册受阻：{reason}",
+  "cc_page_diag_connector_masked_by_notebook": "同名 Notebook 遮蔽了 @Mmmux 连接器；请关闭右侧 Notebook 面板或切换至普通对话页。",
+  "cc_page_diag_notebook_locked": "当前 Notebook 上下文限制了 @Mmmux 连接器；请关闭右侧 Notebook 面板或切换至普通对话页。",
   "cc_page_diag_wake_failed": "上次唤醒未送达：{reason}",
   "cc_native_host_setup_title": "尚未安装本机桥接宿主",
   "cc_native_host_setup_hint": "在终端运行以下命令以连接本机 mmmuxd 守护进程，然后点击重试。",

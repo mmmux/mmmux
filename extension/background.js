@@ -76,7 +76,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.24";
+const H2W_SCRIPT_VERSION = "26.1228.25";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -8872,6 +8872,7 @@ function recordWakeDiagnostic(rawConvKey, patch = {}) {
       site: sanitizeDiagToken(patch.site) ?? sanitizeDiagToken(prev.site),
       tabId: Number.isInteger(patch.tabId) ? patch.tabId : (Number.isInteger(prev.tabId) ? prev.tabId : null),
       registration: prev.registration || null,
+      connector: prev.connector || null,
       lastWake: prev.lastWake || null,
     };
     if (patch.registration && typeof patch.registration === "object") {
@@ -8888,6 +8889,27 @@ function recordWakeDiagnostic(rawConvKey, patch = {}) {
         containerCount: sanitizeDiagInt(r.containerCount),
         hydratedContainerCount: sanitizeDiagInt(r.hydratedContainerCount),
       };
+    }
+    if (patch.connector && typeof patch.connector === "object") {
+      const c = patch.connector;
+      const incomingAt = Number.isFinite(Number(c.at)) ? Math.trunc(Number(c.at)) : Date.now();
+      const incomingOk = Boolean(c.ok);
+      const incomingReason = incomingOk ? null : sanitizeDiagToken(c.reason);
+      const prevConnector = prev.connector && typeof prev.connector === "object" ? prev.connector : null;
+      const keepRecentMasked = !incomingOk
+        && incomingReason === "notebook-context-blocks-connector"
+        && prevConnector?.ok === false
+        && prevConnector?.reason === "connector-masked-by-notebook"
+        && (incomingAt - Number(prevConnector.at || 0)) < 60_000;
+      if (!keepRecentMasked) {
+        next.connector = {
+          at: incomingAt,
+          ok: incomingOk,
+          reason: incomingReason,
+          notebookLocked: Boolean(c.notebookLocked),
+          blockedResourceCount: Math.max(0, sanitizeDiagInt(c.blockedResourceCount) || 0),
+        };
+      }
     }
     if (patch.lastWake && typeof patch.lastWake === "object") {
       const w = patch.lastWake;
@@ -19512,6 +19534,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           registration: msg.registration && typeof msg.registration === "object"
             ? msg.registration
             : { at: Date.now(), ok: false, status: "unknown", reason: "unknown" },
+        });
+      }
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  if (msg?.type === "h2w_report_connector_diag") {
+    void (async () => {
+      if (typeof recordWakeDiagnostic === "function" && msg?.convKey) {
+        await recordWakeDiagnostic(msg.convKey, {
+          site: msg.site || null,
+          tabId: Number.isInteger(sender?.tab?.id) ? sender.tab.id : null,
+          connector: msg.connector && typeof msg.connector === "object"
+            ? msg.connector
+            : { at: Date.now(), ok: false, reason: "unknown", notebookLocked: false, blockedResourceCount: 0 },
         });
       }
       sendResponse({ ok: true });
