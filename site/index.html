@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="MM MUX (mmmux) — Not a terminal. Beyond terminals, beyond multiplexers. Connect personal Bots, daily Web Chats, and local ADEs to every machine you own in 30 seconds.">
+  <meta name="description" content="Every AI you already use, securely connected to every machine you own. MM MUX converges N AI entries and M heterogeneous machines/kernels into one zero-trust control and supervision narrow waist.">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" type="image/png" href="./favicon.png">
-  <title>mmmux · MM MUX — Multi-Model × Multi-Machine Multiplexer</title>
+  <title>mmmux · Every AI you already use, securely connected to every machine you own</title>
   <link rel="canonical" href="https://mmmux.com/">
   <link rel="alternate" hreflang="en" href="https://mmmux.com/">
   <link rel="alternate" hreflang="zh-CN" href="https://mmmux.com/zh-CN/index.html">
@@ -19,8 +19,9 @@
     <div class="brand-cell"><a class="brand" href="./" aria-label="mmmux home">mmmux</a><!--MMMUX_VERSION_BADGE--></div>
     <nav class="topnav" aria-label="Primary">
       <a href="./docs/en/">Docs</a>
+      <a href="#paths">Paths</a>
+      <a href="#security">Security</a>
       <a href="./docs/en/self-hosting.html">Self-Hosting</a>
-      <a href="#pricing">Pricing</a>
       <a href="https://app.mmmux.com" rel="noopener">Console</a>
       <a href="https://github.com/mmmux/mmmux">GitHub</a>
     </nav>
@@ -36,25 +37,25 @@
     <section class="landing-hero-split" aria-labelledby="landing-heading">
       <header class="hero landing-hero">
         <span class="eyebrow">MM MUX · Multi-Model × Multi-Machine</span>
-        <h1 id="landing-heading">Not a terminal.<br>Beyond terminals, beyond multiplexers.</h1>
-        <p class="lead"><strong>Connect the personal Bots, daily Web Chats, and Coding ADEs you already use to every computer you own in 30 seconds.</strong> Read-only by default, explicit approval before writes, and zero-polling completion wakeups with zero open inbound ports.</p>
+        <h1 id="landing-heading">Every AI you already use,<br>securely connected to every machine you own.</h1>
+        <p class="lead"><strong>Not a terminal. Beyond terminal, beyond multiplexer.</strong> Converge <em>N</em> AI entry surfaces × <em>M</em> heterogeneous machines and kernels (<code>hc → rex → tmux → mm-native</code>) into one zero-trust control and supervision narrow waist — read-only by default, explicit approval before writes, zero open inbound ports.</p>
         <div class="hero-pills" aria-label="Core guarantees">
-          <span class="mm-pill">Read-only by default</span>
-          <span class="mm-pill">Approve before write</span>
-          <span class="mm-pill">Cross-turn handoff</span>
-          <span class="mm-pill">Zero inbound ports</span>
+          <span class="mm-pill">Shared live workspace</span>
+          <span class="mm-pill">Proactive [mmmux wake]</span>
+          <span class="mm-pill">Zero-trust guardrails</span>
+          <span class="mm-pill">Optional multi-kernel</span>
           <span class="mm-pill">MIT · Self-hostable</span>
         </div>
         <div class="actions">
           <a class="primary" href="./docs/en/quick-start.html">Quick Start</a>
           <a href="https://app.mmmux.com" rel="noopener">Open Console</a>
-          <a href="#pricing">Compare Plans</a>
+          <a href="#paths">Choose Your Path</a>
         </div>
       </header>
 
       <aside class="terminal-card" aria-labelledby="terminal-title">
         <div class="terminal-card-bar">
-          <span class="terminal-meta" id="terminal-title">30-second setup · live telemetry</span>
+          <span class="terminal-meta" id="terminal-title">30-second setup · multi-kernel radar</span>
           <span class="status-pill status-ok">Online</span>
         </div>
         <div class="terminal-card-body">
@@ -63,20 +64,20 @@ mm login
 mm status</code></pre>
           <div class="live-preview-card" aria-label="Example mm status output">
             <div class="live-preview-row">
-              <span class="mono-strong">studio-arm64</span>
-              <span class="mm-pill mm-pill-mono">v26.1228.1 (2026-12-28)</span>
+              <span class="mono-strong">studio-arm64 · hc</span>
+              <span class="mm-pill mm-pill-mono">v26.1228.22</span>
               <span class="mm-pill mm-pill-ok">LAN Direct</span>
               <span class="mm-num">14 ms</span>
             </div>
             <div class="live-preview-row">
-              <span class="mono-strong">linux-build-01</span>
-              <span class="mm-pill mm-pill-mono">v26.1228.1 (2026-12-28)</span>
+              <span class="mono-strong">linux-build-01 · tmux</span>
+              <span class="mm-pill mm-pill-mono">v26.1228.22</span>
               <span class="mm-pill mm-pill-accent">P2P UDP</span>
               <span class="mm-num">28 ms</span>
             </div>
             <div class="live-preview-row">
-              <span class="mono-strong">vps-edge-ap</span>
-              <span class="mm-pill mm-pill-mono">v26.1228.1 (2026-12-28)</span>
+              <span class="mono-strong">vps-edge-ap · mm-native</span>
+              <span class="mm-pill mm-pill-mono">v26.1228.22</span>
               <span class="mm-pill">Cloud Relay</span>
               <span class="mm-num">52 ms</span>
             </div>
@@ -96,12 +97,46 @@ mm status</code></pre>
       </aside>
     </section>
 
-    <!-- 2. Three Parallel Entry Tiers -->
+    <!-- 2. Four Core Value Pillars -->
+    <section id="pillars" class="landing-section" aria-labelledby="pillars-heading">
+      <div class="landing-section-header">
+        <span class="eyebrow">Four Core Pillars</span>
+        <h2 id="pillars-heading">One zero-trust narrow waist for N AI brains × M machines</h2>
+        <p>Keep every subscription, browser tab, and local coding tool you love — unified behind shared live state, low-token wakeups, local guardrails, and optional multiplexers.</p>
+      </div>
+      <div class="grid pillars-grid">
+        <article class="pillar-card">
+          <span class="eyebrow">01 · Shared State</span>
+          <h3>Any AI Shares One Live Workspace</h3>
+          <p>Dispatch from a mobile Bot in the morning, review code in Web Gemini at noon, and take over in Mira, Cursor, or NSH Workbench at night — swap brains without losing hands.</p>
+        </article>
+
+        <article class="pillar-card">
+          <span class="eyebrow">02 · Token Economy</span>
+          <h3>Proactive Wake &amp; Composite Snapshot</h3>
+          <p>Cursor-based <code>task_events</code>, composite <code>mmmux_inspect</code>, <code>[mmmux wake]</code>, and <code>mm wake-hook</code> cut primary-chat turns and token spend by over half — zero spin-polling.</p>
+        </article>
+
+        <article class="pillar-card">
+          <span class="eyebrow">03 · Private Compute</span>
+          <h3>Zero-Trust Guardrails</h3>
+          <p>Zero open inbound ports, read-only default, explicit approval before writes (<code>20s → 300s</code>), fine-grained PAT path/tool isolation, <code>&lt;= 280B</code> secret redaction with zero cloud plaintext, and a one-click Kill Switch.</p>
+        </article>
+
+        <article class="pillar-card">
+          <span class="eyebrow">04 · Multi-Kernel</span>
+          <h3>Optional Kernels &amp; <code>mm</code> Fallback</h3>
+          <p>Automatic priority synergy across <code>hc → rex → tmux → mm-native</code>. Install any single multiplexer you prefer — or none at all — and run out of the box.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- 3. Three Parallel Entry Tiers -->
     <section id="entries" class="landing-section" aria-labelledby="entries-heading">
       <div class="landing-section-header">
         <span class="eyebrow">Parallel Collaboration · Not Pick-One</span>
         <h2 id="entries-heading">Three entry tiers working side by side every day</h2>
-        <p>Use autonomous Bots on mobile, native Web Chat tabs for research, and local ADEs for deep coding — all sharing the same machines, approvals, and history.</p>
+        <p>Use autonomous Bots on mobile, native Web Chat tabs for research, and local ADEs for deep coding — all sharing the same machines, approvals, and session graph.</p>
       </div>
       <div class="grid tier-grid">
         <article class="tier-card">
@@ -110,11 +145,11 @@ mm status</code></pre>
             <span class="status-pill status-ok">Long-horizon</span>
           </div>
           <h3>Autonomous Cloud Agents &amp; Bots</h3>
-          <p><strong>Muse, GrokBot, ChatGPT Dot, Gemini Agent</strong> orchestrate multi-step tasks across your machines from phone or web via OAuth 2.1 MCP + HMAC Webhook Wake + Desktop Supervisor.</p>
+          <p><strong>Muse, GrokBot, ChatGPT Dot, Gemini Agent</strong> orchestrate multi-step tasks across your machines from phone or web via OAuth 2.1 MCP + HMAC Webhook Wake + NSH Supervisor.</p>
           <ul class="compact-list">
             <li>Continuous task supervision &amp; push wake</li>
             <li>Zero polling overhead via <code>[mmmux wake]</code></li>
-            <li>Approve writes from tray or console</li>
+            <li>Approve writes from tray, workbench, or console</li>
           </ul>
         </article>
 
@@ -126,7 +161,7 @@ mm status</code></pre>
           <h3>Native Browser Tabs, Zero Lock-In</h3>
           <p>Stay inside native <strong>ChatGPT, Grok, Gemini, Perplexity, Notion AI, DeepSeek, and Doubao</strong> tabs — strictly <strong>no wrapper browser</strong>. Free read-only access with in-session hot unlock.</p>
           <ul class="compact-list">
-            <li>Chrome MV3 26.1228.2 extension bridges native tabs</li>
+            <li>Chrome MV3 26.1228.22 extension bridges native tabs</li>
             <li><code>SemiAutoDraft</code> default / idle-guarded <code>AutoSendWhenIdle</code></li>
             <li>Compact <code>[mmmux wake]</code> receipts keep context lean</li>
           </ul>
@@ -135,10 +170,10 @@ mm status</code></pre>
         <article class="tier-card">
           <div class="tier-head">
             <span class="eyebrow">Tier 3 · Development ADEs</span>
-            <span class="status-pill">Pro 20-Tool</span>
+            <span class="status-pill">21-Tool /mcp</span>
           </div>
           <h3>Cross-Machine Coding Command</h3>
-          <p>Connect <strong>Cursor, Antigravity, Codex, Trae, Qoder, Orca, T3 Code, or BB</strong> to the unified <code>/mcp</code> endpoint (20-tool catalog) while passing through your own Skills and external MCP servers.</p>
+          <p>Connect <strong>Cursor, Mira, Antigravity, Codex, Trae, Qoder, Orca, T3 Code, BB, or Cline</strong> to the unified <code>/mcp</code> endpoint (21-tool catalog) while passing through your own Skills and external MCP servers.</p>
           <ul class="compact-list">
             <li>Direct remote file, git, exec, and prompt routing</li>
             <li>Tun-less UDP P2P + outbound WSS relay fallback</li>
@@ -148,82 +183,82 @@ mm status</code></pre>
       </div>
     </section>
 
-    <!-- 3. Structured Architecture Diagram -->
+    <!-- 4. Narrow-Waist Multi-Kernel Architecture Diagram -->
     <section id="architecture" class="landing-section" aria-labelledby="arch-heading">
       <div class="landing-section-header">
-        <span class="eyebrow">Layered Architecture</span>
-        <h2 id="arch-heading">Upper entries ⇄ mmmux middleware ⇄ Execution runtimes ⇄ Machines</h2>
-        <p>mmmux coordinates routing, authorization, approvals, and wake signals — pairing with lower-layer terminal multiplexers rather than replacing them.</p>
+        <span class="eyebrow">Narrow-Waist Architecture</span>
+        <h2 id="arch-heading">N AI entries ⇄ mmmux zero-trust narrow waist ⇄ Multi-kernel layer ⇄ M machines</h2>
+        <p>mmmux coordinates routing, authorization, approvals, and wake signals — uniting existing multiplexers and providing built-in <code>mm-native</code> fallback rather than forcing a single terminal.</p>
       </div>
-      <div class="arch-diagram" role="img" aria-label="Layered architecture diagram showing 3 upper entry tiers connected through mmmux middleware to herdr, hc, rex, and tmux execution runtimes and your machines">
+      <div class="arch-diagram" role="img" aria-label="Layered architecture diagram showing N AI entries connected through the mmmux zero-trust narrow waist to the hc, rex, tmux, and mm-native multi-kernel layer and M machines">
         <div class="arch-node">
-          <span class="arch-step">01 · Upper Entries</span>
+          <span class="arch-step">01 · N AI Entries</span>
           <h3>3 Parallel AI Tiers</h3>
           <ul>
             <li>Bots: Muse · GrokBot · Dot · Gemini</li>
             <li>Web Chats: Native browser tabs</li>
-            <li>ADEs: Cursor · Antigravity · Codex</li>
+            <li>ADEs: Cursor · Mira · Orca · Codex</li>
           </ul>
         </div>
         <div class="arch-link" aria-hidden="true">
           <svg viewBox="0 0 40 24"><path d="M4 8h32m-6-5 6 5-6 5M36 16H4m6-5-6 5 6 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
         <div class="arch-node arch-node-core">
-          <span class="arch-step">02 · mmmux Middleware</span>
-          <h3>Routing · Guardrails · Wake</h3>
+          <span class="arch-step">02 · Zero-Trust Narrow Waist</span>
+          <h3>Control · Guard · Wake</h3>
           <ul>
-            <li>OAuth 2.1 MCP &amp; fine-grained PATs</li>
+            <li>OAuth 2.1 MCP &amp; scoped PAT isolation</li>
             <li>20s hold → 300s approval resume ticket</li>
-            <li><code>[mmmux wake]</code> 3-channel router &amp; Kill Switch</li>
+            <li><code>[mmmux wake]</code>, <code>mm wake-hook</code> &amp; Kill Switch</li>
           </ul>
         </div>
         <div class="arch-link" aria-hidden="true">
           <svg viewBox="0 0 40 24"><path d="M4 8h32m-6-5 6 5-6 5M36 16H4m6-5-6 5 6 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
         <div class="arch-node">
-          <span class="arch-step">03 · Execution Base</span>
-          <h3>Session Persistence</h3>
+          <span class="arch-step">03 · Multi-Kernel Layer</span>
+          <h3>Optional + Built-In Fallback</h3>
           <ul>
-            <li><code>herdr</code> / <code>hc</code> / <code>rex</code> / <code>tmux</code></li>
-            <li>Non-destructive pane takeover</li>
-            <li>Native terminal escape hatch anytime</li>
+            <li><code>hc → rex → tmux → mm-native</code></li>
+            <li>Shared <code>SessionGraph</code> &amp; lossless takeover</li>
+            <li>External terminal &amp; VT escape hatch</li>
           </ul>
         </div>
         <div class="arch-link" aria-hidden="true">
           <svg viewBox="0 0 40 24"><path d="M4 8h32m-6-5 6 5-6 5M36 16H4m6-5-6 5 6 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
         <div class="arch-node">
-          <span class="arch-step">04 · Your Fleet</span>
-          <h3>Every Machine You Own</h3>
+          <span class="arch-step">04 · M Machines</span>
+          <h3>Unified Topology Fusion</h3>
           <ul>
-            <li>macOS · Linux · Windows workstations</li>
-            <li>Office desktop &amp; home Mac mini</li>
-            <li>Cloud VPS &amp; GPU boxes (0 inbound ports)</li>
+            <li><code>direct_enrolled</code> (own <code>mmmuxd</code>)</li>
+            <li><code>bridged_via_hc</code> → <code>mm runtime adopt</code></li>
+            <li>macOS · Linux · Windows (0 inbound ports)</li>
           </ul>
         </div>
       </div>
     </section>
 
-    <!-- 4. Honest 4-Tier Client Support Matrix -->
+    <!-- 5. Honest 4-Tier Client Support Matrix -->
     <section id="clients" class="landing-section" aria-labelledby="clients-heading">
       <div class="landing-section-header">
         <span class="eyebrow">Honest Compatibility Matrix</span>
         <h2 id="clients-heading">Four verification tiers — never conflated</h2>
-        <p>We distinguish what is verified in production today from connectors currently undergoing live testing.</p>
+        <p>We distinguish what is verified in production today from connectors and local heavy clients currently undergoing live testing.</p>
       </div>
       <div class="grid support-matrix-grid">
         <article class="support-card">
           <div class="tier-head">
             <h3>1. Native OAuth MCP Verified</h3>
-            <span class="status-pill status-ok">6 Verified</span>
+            <span class="status-pill status-ok">Verified</span>
           </div>
-          <p class="support-list"><strong>ChatGPT</strong> (Plus/Pro/Team) · <strong>Grok</strong> · <strong>Perplexity</strong> · <strong>Notion AI</strong> · <strong>Gemini Enterprise</strong> · <strong>Claude</strong> (Pro/Max/Team)</p>
-          <p class="support-note">Direct OAuth 2.1 MCP connection to <code>https://app.mmmux.com/mcp</code>; provider-side MCP plan requirements apply.</p>
+          <p class="support-list"><strong>ChatGPT</strong> (Plus/Pro/Team) · <strong>Grok</strong> · <strong>Perplexity</strong> · <strong>Notion AI</strong> · <strong>Gemini Enterprise</strong> · <strong>Cursor</strong></p>
+          <p class="support-note">Direct OAuth 2.1 MCP connection to <code>https://app.mmmux.com/mcp</code>; provider-side MCP plan and admin policies apply.</p>
         </article>
 
         <article class="support-card">
           <div class="tier-head">
-            <h3>2. Chrome MV3 26.1228.2 Bridged</h3>
+            <h3>2. Chrome MV3 26.1228.22 Bridged</h3>
             <span class="status-pill status-accent">4 Verified</span>
           </div>
           <p class="support-list"><strong>ChatGPT</strong> · <strong>Gemini</strong> · <strong>DeepSeek</strong> · <strong>Doubao</strong></p>
@@ -244,17 +279,17 @@ mm status</code></pre>
             <h3>4. Personal Bots &amp; ADEs Verifying</h3>
             <span class="status-pill status-amber">In Verification</span>
           </div>
-          <p class="support-list"><strong>Muse</strong> · <strong>GrokBot</strong> · <strong>ChatGPT Dot</strong> · <strong>Gemini Agent</strong> · <strong>Antigravity</strong> · <strong>Codex</strong> · <strong>Trae</strong> · <strong>Qoder</strong> · <strong>Orca</strong> · <strong>T3 Code</strong> · <strong>BB</strong></p>
-          <p class="support-note">Expanding end-to-end wake receipts and 20-tool <code>/mcp</code> verification across emerging agents and ADEs.</p>
+          <p class="support-list"><strong>Muse</strong> · <strong>GrokBot</strong> · <strong>ChatGPT Dot</strong> · <strong>Gemini Agent</strong> · <strong>Mira</strong> · <strong>Antigravity</strong> · <strong>Codex</strong> · <strong>Trae</strong> · <strong>Qoder</strong> · <strong>Orca</strong> · <strong>T3 Code</strong> · <strong>BB</strong> · <strong>Cline</strong></p>
+          <p class="support-note">Expanding end-to-end wake receipts, <code>mm wake-hook</code> local callbacks, and 21-tool <code>/mcp</code> verification.</p>
         </article>
       </div>
     </section>
 
-    <!-- 5. Security Dual-Mode & Managed vs DIY Honest Table -->
+    <!-- 6. Security Dual-Mode & 3-Way Comparison -->
     <section id="security" class="landing-section" aria-labelledby="security-heading">
       <div class="landing-section-header">
-        <span class="eyebrow">Security &amp; Honest Boundaries</span>
-        <h2 id="security-heading">Two explicit guardrail modes · Managed vs DIY</h2>
+        <span class="eyebrow">Security Whitepaper &amp; Honest Boundaries</span>
+        <h2 id="security-heading">Two explicit guardrail modes · Local vs. Managed Relay vs. DIY</h2>
         <p>Start with strict read-only workspace confinement; opt into Full Access only with explicit human consent and instant rollback.</p>
       </div>
       <div class="grid dual-mode-grid">
@@ -279,99 +314,76 @@ mm status</code></pre>
             <li>Requires human acknowledgment of verbatim risk disclosure &amp; confirmation phrase</li>
             <li>Removes per-write prompts &amp; sandbox boundaries for trusted automation boxes</li>
             <li><strong>Kill Switch</strong> or <strong>Revoke All Trust</strong> immediately clears Full Access and restores sandbox</li>
-            <li>Paid Personal / Pro / Self-hosted only; never enabled by default</li>
+            <li>Never enabled by default on any deployment mode</li>
           </ul>
         </article>
       </div>
 
       <div class="table-wrap" id="access">
-        <table class="access-comparison" aria-label="DIY Cloudflare Worker vs Managed Cloud Relay comparison">
+        <table class="access-comparison" aria-label="Local Device vs Managed Cloud Relay vs DIY Cloudflare Worker comparison">
           <thead>
             <tr>
-              <th scope="col">Capability &amp; Boundary</th>
-              <th scope="col">DIY Cloudflare Worker ($0)</th>
-              <th scope="col">Managed Cloud Relay ($0 / $9.9 / $19.9)</th>
+              <th scope="col">Security &amp; Boundary</th>
+              <th scope="col">Local Device (<code>mmmuxd</code>)</th>
+              <th scope="col">Managed Cloud Relay (<code>app.mmmux.com</code>)</th>
+              <th scope="col">DIY Cloudflare Worker (<code>edge/cloudflare/</code>)</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <th scope="row">Hosting &amp; Code</th>
-              <td>MIT open source, deployed on your own Cloudflare account</td>
-              <td>Operated multi-region relay (<code>na-1</code> / <code>ap-1</code>) + <code>app.mmmux.com</code></td>
+              <th scope="row">Hosting &amp; Residency</th>
+              <td>Your machine only (<code>~/.config/mmmux/</code>, IPC <code>0600</code>)</td>
+              <td>Operated multi-region relay + OAuth 2.1 Hub (<code>content_retained: false</code>)</td>
+              <td>MIT open source on your own Cloudflare Workers Free account (no card required)</td>
             </tr>
             <tr>
-              <th scope="row">Relay-Visible Metadata</th>
-              <td>Your Worker sees routing headers, device IDs, and request timings</td>
-              <td>Hub sees routing metadata, tool names, status codes, and latency (zero file/prompt plaintext retention by default)</td>
+              <th scope="row">Visible Data &amp; Redaction</th>
+              <td>Full files, PTY buffers, SQLite WAL <code>SessionGraph</code> &amp; local audit log</td>
+              <td>Routing metadata + <code>&lt;= 280B</code> <code>SecretRedactor</code> task transitions only (zero plaintext)</td>
+              <td>Same minimal routing metadata kept inside your own Durable Object account</td>
             </tr>
             <tr>
-              <th scope="row">3 Non-E2E Boundaries</th>
-              <td colspan="2">Honest boundary: (1) The AI surface you explicitly authorize sees the content it requests and receives; (2) local activity logs stored in <code>~/.config/mmmux/</code> on your machine; (3) third-party cloud OAuth MCP connectors terminating HTTPS at <code>/mcp</code> require in-memory gateway routing (zero disk persistence, distinct from relay-blind E2E ciphertext).</td>
+              <th scope="row">Access Control</th>
+              <td><code>openat</code>, <code>env_clear()</code>, <code>sandbox-exec</code>, monotonic Kill Switch epoch</td>
+              <td>Scoped PATs (device/path/tool), approval holds &amp; instant revocation push</td>
+              <td>Single-tenant outbound WSS (<code>device_rank = 1</code>) + full local <code>mmmuxd</code> guardrails</td>
             </tr>
             <tr>
-              <th scope="row">Cloud Push &amp; Multi-Region</th>
-              <td>No managed multi-region relay or hosted cloud wake push out of the box</td>
-              <td>Managed multi-region relay failover, SSE wake router, and hosted OAuth 2.1 console</td>
+              <th scope="row">Non-E2E Boundaries</th>
+              <td colspan="3">Honest boundary: (1) The AI surface you explicitly authorize sees the content it requests and receives; (2) local audit logs stored in <code>~/.config/mmmux/</code> on your machine; (3) third-party cloud OAuth MCP connectors terminating HTTPS at <code>/mcp</code> require in-memory gateway routing (zero disk persistence, distinct from relay-blind E2E ciphertext).</td>
             </tr>
           </tbody>
         </table>
       </div>
     </section>
 
-    <!-- 6. Transparent 4-Tier Pricing & Footer -->
-    <section id="pricing" class="landing-section" aria-labelledby="pricing-heading">
+    <!-- 7. Three Onboarding Paths & M1/M2 Roadmap -->
+    <section id="paths" class="landing-section" aria-labelledby="paths-heading">
       <div class="landing-section-header">
-        <span class="eyebrow">Transparent Pricing</span>
-        <h2 id="pricing-heading">Start free. Self-host forever or scale with Managed Cloud.</h2>
-        <p>No surprise seats or token markups. Bring your own AI subscriptions and machines.</p>
+        <span class="eyebrow">Three Selection Paths &amp; Roadmap</span>
+        <h2 id="paths-heading">Pick the path that matches your daily stack</h2>
+        <p>Every guide stays synchronized in English and Simplified Chinese with exact commands and honest capability boundaries.</p>
       </div>
-      <div class="grid pricing-grid">
-        <article class="price-card">
-          <span class="eyebrow">Open Source</span>
-          <h3>DIY Self-Hosted</h3>
-          <div class="price-amount mm-num">$0</div>
-          <p class="price-sub">MIT License · Your Cloudflare Worker</p>
-          <ul class="compact-list">
-            <li>Full local daemon, CLI &amp; extension</li>
-            <li>Unlimited machines on your own infra</li>
-            <li>Community GitHub support</li>
-          </ul>
+      <div class="grid paths-grid">
+        <article class="path-card">
+          <span class="eyebrow">Path 1 · 30s Funnel</span>
+          <h3>WebChat &amp; Cloud Bot Quick Start</h3>
+          <p>Install the single-binary runtime, pair your first workstation with <code>mm login</code>, and run your first read-only call from native Web Chat tabs or Cloud Bots in 30 seconds.</p>
+          <a class="path-card-link" href="./docs/en/quick-start.html">Start the 30-second funnel →</a>
         </article>
 
-        <article class="price-card">
-          <span class="eyebrow">Managed Cloud</span>
-          <h3>Free Starter</h3>
-          <div class="price-amount mm-num">$0</div>
-          <p class="price-sub">No card required</p>
-          <ul class="compact-list">
-            <li>Hosted OAuth 2.1 MCP &amp; Console</li>
-            <li>Consumer read-only &amp; inspect tools</li>
-            <li>3-tier local guardrails &amp; Kill Switch</li>
-          </ul>
+        <article class="path-card">
+          <span class="eyebrow">Path 2 · Heavy Clients</span>
+          <h3>Composing with Mira, Orca &amp; Cursor</h3>
+          <p>Honest side-by-side comparison of single-machine <code>Mira + hc</code> vs. <code>Mira + mmmux + hc</code>: cross-AI handoff, PAT isolation, <code>mm wake-hook</code>, and <code>direct_enrolled</code> vs. <code>bridged_via_hc</code>.</p>
+          <a class="path-card-link" href="./docs/en/clients.html">Read composition patterns →</a>
         </article>
 
-        <article class="price-card price-card-featured">
-          <span class="eyebrow">Most Popular</span>
-          <h3>Personal</h3>
-          <div class="price-amount mm-num">$9.9<span>/mo</span></div>
-          <p class="price-sub">$99/yr · Individual power users</p>
-          <ul class="compact-list">
-            <li>Write, edit, exec &amp; prompt with approval</li>
-            <li>Multi-machine routing &amp; Wake Router</li>
-            <li>Full Access opt-in &amp; audit history</li>
-          </ul>
-        </article>
-
-        <article class="price-card">
-          <span class="eyebrow">Heavy Automation</span>
-          <h3>Pro</h3>
-          <div class="price-amount mm-num">$19.9<span>/mo</span></div>
-          <p class="price-sub">$199/yr · Full 20-tool ADE mesh</p>
-          <ul class="compact-list">
-            <li>Unified <code>/mcp</code> 20-tool ADE &amp; PAT scopes</li>
-            <li>Multi-region relay priority &amp; Supervisor</li>
-            <li>Webhook wake receipts &amp; CSV/JSON export</li>
-          </ul>
+        <article class="path-card">
+          <span class="eyebrow">Path 3 · Whitepaper &amp; Roadmap</span>
+          <h3>Security, Self-Hosting &amp; M1 → M2 Plan</h3>
+          <p>Audit the 3-way retention matrix, deploy free on Cloudflare Workers, and track M1 (neutral NSH tokens, <code>mm-native</code> in-daemon, <code>mm wake-hook</code>, real WSS actions) into M2 (<code>rex</code>/<code>tmux -CC</code>, <code>mmmux-pty-sidecar</code>, NSH <code>&lt;Window id="main"&gt;</code>).</p>
+          <a class="path-card-link" href="./docs/en/security-and-privacy.html">Open security whitepaper →</a>
         </article>
       </div>
     </section>
@@ -379,12 +391,13 @@ mm status</code></pre>
     <footer class="landing-footer" aria-label="Ecosystem navigation">
       <div class="footer-brand">
         <strong>MM MUX (mmmux)</strong>
-        <span>MIT Open Source · CalVer releases (<code>YY.MMDD.N</code>)</span>
+        <span>MIT Open Source · CalVer releases (<code>YY.MDD.BUILD</code>)</span>
       </div>
       <nav class="footer-links" aria-label="Footer">
         <a href="./docs/en/">English Docs</a>
         <a href="./docs/zh-CN/">中文文档</a>
         <a href="./docs/en/clients.html">Clients</a>
+        <a href="./docs/en/architecture.html">Roadmap</a>
         <a href="./docs/en/security-and-privacy.html">Security</a>
         <a href="./docs/en/self-hosting.html">Self-Hosting</a>
         <a href="https://github.com/mmmux/mmmux/releases" rel="noopener">Releases (CalVer)</a>
