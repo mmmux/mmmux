@@ -172,6 +172,10 @@ struct HcTerminalInfoRaw {
     #[serde(default)]
     status: Option<HcStatusField>,
     #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
     turn: Option<u64>,
     #[serde(default, rename = "where")]
     where_label: Option<String>,
@@ -210,7 +214,7 @@ impl<'de> Deserialize<'de> for HcTerminalInfo {
         D: serde::Deserializer<'de>,
     {
         let raw = HcTerminalInfoRaw::deserialize(deserializer)?;
-        let (status, status_app, status_title, status_msg) = match raw.status {
+        let (status, status_app, mut status_title, mut status_msg) = match raw.status {
             None => (None, None, None, None),
             Some(HcStatusField::Text(s)) => (Some(s), None, None, None),
             Some(HcStatusField::Object(obj)) => {
@@ -222,6 +226,20 @@ impl<'de> Deserialize<'de> for HcTerminalInfo {
                 (obj.state, obj.app, obj.title, redacted_msg)
             }
         };
+        if status_title.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            status_title = raw
+                .title
+                .as_deref()
+                .map(|t| redact_and_truncate_summary(t).0)
+                .filter(|t| !t.is_empty());
+        }
+        if status_msg.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            status_msg = raw
+                .reason
+                .as_deref()
+                .map(|r| redact_and_truncate_summary(r).0)
+                .filter(|r| !r.is_empty());
+        }
         Ok(Self {
             address: raw.address,
             agent: raw.agent,
@@ -236,6 +254,63 @@ impl<'de> Deserialize<'de> for HcTerminalInfo {
             turn: raw.turn,
             where_label: raw.where_label,
         })
+    }
+}
+
+impl HcTerminalInfo {
+    /// Merge detail fields returned by `hc get <addr> --json` without wiping
+    /// `ls --json` metadata (`agent`, `where_label`, `parent`) that `hc get`
+    /// may return as `null`.
+    pub fn merge_detail(&mut self, detail: HcTerminalInfo) {
+        if let Some(app) = detail.status_app.filter(|s| !s.trim().is_empty()) {
+            self.status_app = Some(app);
+        }
+        if let Some(title) = detail.status_title.filter(|s| !s.trim().is_empty()) {
+            self.status_title = Some(title);
+        }
+        if let Some(msg) = detail.status_msg.filter(|s| !s.trim().is_empty()) {
+            self.status_msg = Some(msg);
+        }
+        if self.agent.is_none() {
+            self.agent = detail.agent;
+        }
+        if self.name.is_none() {
+            self.name = detail.name;
+        }
+        if self.parent.is_none() {
+            self.parent = detail.parent;
+        }
+        if self.cwd.is_none() {
+            self.cwd = detail.cwd;
+        }
+        if self.state.is_none() {
+            self.state = detail.state;
+        }
+        if self.status.is_none() {
+            self.status = detail.status;
+        }
+        if detail.turn.is_some() {
+            self.turn = detail.turn;
+        }
+        if self.where_label.is_none() {
+            self.where_label = detail.where_label;
+        }
+    }
+
+    /// Classify terminal topology (`"local"` vs `"hc_remote"`) and host machine
+    /// name using `hc`'s verified `<machine>/<addr>` address convention.
+    pub fn topology_info(
+        &self,
+        local_hostname: &str,
+        _remote_machines: &[HcMachineInfo],
+    ) -> (&'static str, String) {
+        if let Some((machine, rest)) = self.address.split_once('/')
+            && !machine.trim().is_empty()
+            && !rest.trim().is_empty()
+        {
+            return ("hc_remote", machine.trim().to_owned());
+        }
+        ("local", local_hostname.to_owned())
     }
 }
 
@@ -639,6 +714,21 @@ impl TransitionMonitor {
         self.poll_interval_ms
     }
 
+    /// Read-only peek of the last recorded status for `(channel, target)`.
+    pub fn last_status(
+        &self,
+        channel: TaskChannelKind,
+        target: &str,
+    ) -> Option<TaskExecutionStatus> {
+        let key = format!("{}:{}", channel.as_str(), target);
+        self.targets.get(&key).map(|entry| entry.last_status)
+    }
+
+    /// Advance internal `local_seq` floor (e.g. after attaching a persisted SQLite ledger).
+    pub fn sync_min_local_seq(&mut self, min_next_seq: u64) {
+        self.next_local_seq = self.next_local_seq.max(min_next_seq.max(1));
+    }
+
     /// Evaluate one sample (from native event or 5–10s polling) and return a
     /// `TaskStatusEvent` **only** on a verified state transition.
     pub fn observe(
@@ -716,9 +806,10 @@ impl TransitionMonitor {
         let prev_status = entry.last_status;
         entry.last_status = effective_status;
 
-        if effective_status.is_terminal()
-            && effective_status != TaskExecutionStatus::Idle
-            && let Some(fence) = turn_fence
+        if matches!(
+            effective_status,
+            TaskExecutionStatus::Done | TaskExecutionStatus::Failed
+        ) && let Some(fence) = turn_fence
         {
             if entry.completed_turns.len() > 256
                 && let Some(oldest) = entry.completed_turns.iter().next().cloned()
@@ -822,5 +913,220 @@ mod tests {
         let null_info = parse_hc_get_json(null_payload).expect("parse null status");
         assert_eq!(null_info.address, "t0");
         assert_eq!(null_info.status, None);
+    }
+
+    #[test]
+    fn hc_terminal_merge_detail_topology_and_top_level_fallbacks() {
+        let mut ls_entry = serde_json::from_str::<HcTerminalInfo>(
+            r#"{
+                "address": "t59",
+                "agent": "claude-code",
+                "where": "ai-center / desktop",
+                "status": "blocked",
+                "parent": "t1",
+                "turn": 4
+            }"#,
+        )
+        .expect("parse ls entry");
+        let detail = parse_hc_get_json(
+            r#"{
+                "address": "t59",
+                "agent": null,
+                "where": null,
+                "status": { "app": "claude-code", "state": "blocked" },
+                "title": "Approve tool",
+                "reason": "Waiting with api_key=sk-secret999999999999",
+                "turn": 5
+            }"#,
+        )
+        .expect("parse get detail");
+        ls_entry.merge_detail(detail);
+        assert_eq!(ls_entry.agent.as_deref(), Some("claude-code"));
+        assert_eq!(ls_entry.where_label.as_deref(), Some("ai-center / desktop"));
+        assert_eq!(ls_entry.parent.as_deref(), Some("t1"));
+        assert_eq!(ls_entry.status_app.as_deref(), Some("claude-code"));
+        assert_eq!(ls_entry.status_title.as_deref(), Some("Approve tool"));
+        let msg = ls_entry.status_msg.as_deref().unwrap_or("");
+        assert!(msg.contains("Waiting"));
+        assert!(!msg.contains("sk-secret999999999999"));
+        assert_eq!(ls_entry.turn, Some(5));
+
+        assert_eq!(
+            ls_entry.topology_info("my-mac", &[]),
+            ("local", "my-mac".to_owned())
+        );
+        let remote = serde_json::from_str::<HcTerminalInfo>(
+            r#"{"address": "macbookair/t1y", "status": "idle"}"#,
+        )
+        .expect("parse remote entry");
+        assert_eq!(
+            remote.topology_info("my-mac", &[]),
+            ("hc_remote", "macbookair".to_owned())
+        );
+    }
+
+    #[test]
+    fn transition_monitor_last_status_tracks_transitions_read_only() {
+        let mut mon = TransitionMonitor::new(
+            "dev_1",
+            5_000,
+            15_000,
+            TaskEventPayloadMode::CompactSummaryRedacted,
+            1,
+        );
+        assert_eq!(mon.last_status(TaskChannelKind::Hc, "t1"), None);
+        let sample = ChannelSample {
+            task_id: "task_t1".to_owned(),
+            parent_session: None,
+            turn_id: Some("turn_1".to_owned()),
+            dispatch_id: None,
+            status: TaskExecutionStatus::Working,
+            confidence: StatusConfidence::Exact,
+            foreground_is_shell: false,
+            prompt_visible: false,
+            last_activity_ms: 100,
+            session_file_mtime_ms: None,
+            raw_summary: Some("running".to_owned()),
+        };
+        assert!(
+            mon.observe(
+                TaskChannelKind::Hc,
+                "t1",
+                &sample,
+                100,
+                "01944200-0000-7000-8000-000000000001".to_owned()
+            )
+            .is_some()
+        );
+        assert_eq!(
+            mon.last_status(TaskChannelKind::Hc, "t1"),
+            Some(TaskExecutionStatus::Working)
+        );
+    }
+
+    #[test]
+    fn transition_monitor_allows_same_turn_blocked_to_done_and_fences_true_terminals() {
+        let mut mon = TransitionMonitor::new(
+            "dev_1",
+            5_000,
+            15_000,
+            TaskEventPayloadMode::CompactSummaryRedacted,
+            1,
+        );
+        let base = ChannelSample {
+            task_id: "task_t2".to_owned(),
+            parent_session: None,
+            turn_id: Some("turn_1".to_owned()),
+            dispatch_id: None,
+            status: TaskExecutionStatus::Working,
+            confidence: StatusConfidence::Exact,
+            foreground_is_shell: false,
+            prompt_visible: false,
+            last_activity_ms: 100,
+            session_file_mtime_ms: None,
+            raw_summary: Some("working".to_owned()),
+        };
+        assert_eq!(
+            mon.observe(
+                TaskChannelKind::Hc,
+                "t2",
+                &base,
+                100,
+                "01944200-0000-7000-8000-000000000010".to_owned()
+            )
+            .unwrap()
+            .status,
+            TaskExecutionStatus::Working
+        );
+        let blocked = ChannelSample {
+            status: TaskExecutionStatus::Blocked,
+            raw_summary: Some("need approval".to_owned()),
+            ..base.clone()
+        };
+        assert_eq!(
+            mon.observe(
+                TaskChannelKind::Hc,
+                "t2",
+                &blocked,
+                200,
+                "01944200-0000-7000-8000-000000000011".to_owned()
+            )
+            .unwrap()
+            .status,
+            TaskExecutionStatus::Blocked
+        );
+        let done = ChannelSample {
+            status: TaskExecutionStatus::Done,
+            raw_summary: Some("completed".to_owned()),
+            ..base.clone()
+        };
+        let done_ev = mon
+            .observe(
+                TaskChannelKind::Hc,
+                "t2",
+                &done,
+                300,
+                "01944200-0000-7000-8000-000000000012".to_owned(),
+            )
+            .expect("same-turn blocked -> done must emit");
+        assert_eq!(done_ev.prev_status, TaskExecutionStatus::Blocked);
+        assert_eq!(done_ev.status, TaskExecutionStatus::Done);
+        // Late duplicate Done or Working for the same turn_1 must still be fenced out.
+        assert!(
+            mon.observe(
+                TaskChannelKind::Hc,
+                "t2",
+                &base,
+                400,
+                "01944200-0000-7000-8000-000000000013".to_owned()
+            )
+            .is_none()
+        );
+        assert!(
+            mon.observe(
+                TaskChannelKind::Hc,
+                "t2",
+                &done,
+                500,
+                "01944200-0000-7000-8000-000000000014".to_owned()
+            )
+            .is_none()
+        );
+
+        // Failed is a true terminal and still fences late samples on turn_2.
+        let failed = ChannelSample {
+            turn_id: Some("turn_2".to_owned()),
+            status: TaskExecutionStatus::Failed,
+            raw_summary: Some("exit=1".to_owned()),
+            ..base
+        };
+        assert_eq!(
+            mon.observe(
+                TaskChannelKind::Hc,
+                "t2",
+                &failed,
+                600,
+                "01944200-0000-7000-8000-000000000015".to_owned()
+            )
+            .unwrap()
+            .status,
+            TaskExecutionStatus::Failed
+        );
+        let late_working = ChannelSample {
+            turn_id: Some("turn_2".to_owned()),
+            status: TaskExecutionStatus::Working,
+            raw_summary: Some("stale".to_owned()),
+            ..failed
+        };
+        assert!(
+            mon.observe(
+                TaskChannelKind::Hc,
+                "t2",
+                &late_working,
+                700,
+                "01944200-0000-7000-8000-000000000016".to_owned()
+            )
+            .is_none()
+        );
     }
 }

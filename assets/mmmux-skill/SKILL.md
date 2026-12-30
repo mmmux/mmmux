@@ -42,7 +42,7 @@ description: Unified mmmux middleware orchestration skill for Run / Task / Dispa
 - **Loop (Bounded Repair & Honest Terminal States)**: Fix from exact file/line defect lists with `max_attempts`; terminate strictly as `accepted`, `blocked`, or `exhausted` (never mark exhausted as accepted).
 - **Graph (Minimal DAG & `HEAD SHA` Pinning)**: Run deterministic verifiers first; invalidate only affected downstream nodes; bind every `accepted` verdict to exact `HEAD SHA`.
 - **Token-Value Maximization**: Read `final_excerpt` / `[mmmux wake]` first; dispatch-and-yield with zero spin-polling; strip ANSI; resolve interactive blocks in `/supervisor` or tray; triage routine checks to fast models.
-- **Step-Budget Conservation (10–14 Turn Cap)**: Batch file reads into one `mmmux_fs_read(reads=[...])` call (up to 32 slices), issue independent read-only probes in parallel, offload multi-step build/deploy pipelines to one background `mmmux_exec_start` script, and call `task_wait(timeout_ms<=45000)` at most once per turn before yielding to `[mmmux wake]`.
+- **Step-Budget Conservation (10–14 Turn Cap)**: Prefer scoped `mmmux_inspect(targets/status_filter)` over unfiltered snapshots, batch file reads into one `mmmux_fs_read(reads=[...])` call (up to 32 slices), issue independent read-only probes in parallel, offload multi-step build/deploy pipelines to `mmmux_exec_start` → `task_wait(timeout_ms<=45000)` → `mmmux_exec_read(offset/max_bytes)`, and yield to `[mmmux wake]` instead of spin-polling.
 
 ## On-Demand References (Server `26.1228.21`)
 

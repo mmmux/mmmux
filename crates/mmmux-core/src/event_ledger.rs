@@ -503,6 +503,7 @@ mod sqlite_ffi {
                     "hc" => TaskChannelKind::Hc,
                     "rex" => TaskChannelKind::Rex,
                     "tmux" => TaskChannelKind::Tmux,
+                    "exec" => TaskChannelKind::Exec,
                     _ => TaskChannelKind::DirectModelFuture,
                 },
                 target: Self::col_str(stmt, 9),

@@ -3276,17 +3276,42 @@ fn w2_secret_redactor_transition_monitor_and_sqlite_ledger_e2e() {
         assert!(ledger.append_event(&ev_done).expect("append ev_done"));
         assert_eq!(ledger.max_local_seq().unwrap(), 2);
         assert_eq!(ledger.unacked_events(10).unwrap().len(), 2);
+        let exec_ev = mmmux_proto::orchestration::TaskStatusEvent {
+            event_id: generate_uuid_v7(46_000),
+            device_id: "dev_local".to_owned(),
+            local_seq: 3,
+            cloud_cursor: None,
+            task_id: "bg_1_1".to_owned(),
+            parent_session: None,
+            turn_id: None,
+            dispatch_id: Some("bg_1_1".to_owned()),
+            channel: TaskChannelKind::Exec,
+            target: "bg_1_1".to_owned(),
+            prev_status: TaskExecutionStatus::Working,
+            status: TaskExecutionStatus::Done,
+            status_confidence: StatusConfidence::Exact,
+            payload_mode: TaskEventPayloadMode::CompactSummaryRedacted,
+            summary: Some("exit=0 (12ms)".to_owned()),
+            summary_sha256: Some("abc".to_owned()),
+            encrypted_payload_b64: None,
+            completed_at_ms: 46_000,
+        };
+        assert!(ledger.append_event(&exec_ev).expect("append exec_ev"));
+        let exec_loaded = ledger.query_since(2, 5).expect("query exec_ev");
+        assert_eq!(exec_loaded.len(), 1);
+        assert_eq!(exec_loaded[0].channel, TaskChannelKind::Exec);
     }
     // Re-open after simulated restart: unacked events replay in order, then ack_up_to clears.
     {
         let mut ledger = SqliteEventLedger::open(&db_path).expect("reopen ledger");
         let unacked = ledger.unacked_events(10).unwrap();
-        assert_eq!(unacked.len(), 2);
+        assert_eq!(unacked.len(), 3);
         assert_eq!(unacked[0].event_id, ev1.event_id);
         assert_eq!(unacked[1].event_id, ev_done.event_id);
+        assert_eq!(unacked[2].channel, TaskChannelKind::Exec);
         ledger.ack_up_to(ev_done.local_seq).unwrap();
-        assert!(ledger.unacked_events(10).unwrap().is_empty());
-        assert_eq!(ledger.query_since(1, 10).unwrap().len(), 1);
+        assert_eq!(ledger.unacked_events(10).unwrap().len(), 1);
+        assert_eq!(ledger.query_since(1, 10).unwrap().len(), 2);
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 

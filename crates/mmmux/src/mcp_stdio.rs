@@ -398,7 +398,7 @@ pub async fn handle_jsonrpc_request_with_caller(
                                 "events": []
                             });
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     }
                 };
                 return Some(json!({
@@ -456,7 +456,7 @@ pub async fn handle_jsonrpc_request_with_caller(
             }
 
             let result = runtime
-                .execute_admitted_tool_call(
+                .execute_admitted_tool_call_arc(
                     &IngressAuthority::LocalLoopbackOrIpc,
                     req_id.clone(),
                     tool_name,
