@@ -163,6 +163,446 @@ pub fn default_config_dir() -> PathBuf {
     std::env::temp_dir().join(BRAND_CONFIG_DIR_NAME)
 }
 
+fn readonly_annotations() -> Value {
+    json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+    })
+}
+
+fn write_local_annotations() -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+    })
+}
+
+fn exec_open_world_annotations() -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+    })
+}
+
+/// Complete Pro profile MCP `tools/list` catalog (21 tools), matching
+/// `contracts/mmmux-v2-shared-contract.json` (`mcp_core_tools.pro18`).
+pub fn pro_tool_catalog() -> Vec<Value> {
+    type ToolSpec = (&'static str, &'static str, Value, fn() -> Value);
+    let specs: &[ToolSpec] = &[
+        (
+            "mmmux_devices",
+            "List enrolled computers with online state, route mode, guard_mode (read_only|sandbox|full_access), and kill_switch. Whenever >1 device is online, pass `computer` explicitly on downstream calls.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+            readonly_annotations,
+        ),
+        (
+            "mmmux_inspect",
+            "Single-call composite runtime snapshot replacing multi-step inspect/read/git polling. Use `targets`/`status_filter`/`local_only`/`include_tail_lines` (0-80)/`include_git`; distinguish `direct_enrolled` (set `computer`) vs `hc_remote` (`target=\"<machine>/<pane>\"`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Target device name or ID when multiple direct_enrolled computers are online." },
+                    "targets": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Filter terminals by address or name (e.g. t2m2 or machine/pane)."
+                    },
+                    "status_filter": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Filter terminals by status (working, blocked, idle, done, failed)."
+                    },
+                    "local_only": {
+                        "type": "boolean",
+                        "description": "When true, restrict results to local direct terminals (exclude hc_remote relays)."
+                    },
+                    "include_tail_lines": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 80,
+                        "description": "ANSI-stripped recent output lines per matched terminal (0-80)."
+                    },
+                    "include_git": {
+                        "type": "boolean",
+                        "description": "Include bounded git status/HEAD summary for authorized local terminal cwds."
+                    }
+                }
+            }),
+            readonly_annotations,
+        ),
+        (
+            "mmmux_methods",
+            "List low-level RPC methods callable through `mmmux_call`, including terminal send/read/interrupt and agent task dispatch/reply/stop.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." }
+                }
+            }),
+            readonly_annotations,
+        ),
+        (
+            "mmmux_since",
+            "Fetch incremental runtime events and refreshed agent transitions after sequence `since` for lightweight delta checks instead of full snapshots.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "since": { "type": "integer", "minimum": 0, "description": "Last seen event sequence cursor." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum events to return (default 50)." }
+                }
+            }),
+            readonly_annotations,
+        ),
+        (
+            "mmmux_fs_list",
+            "List entries inside an authorized workspace directory before targeted searches or batched `mmmux_fs_read(reads=[...])` calls.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "path": { "type": "string", "description": "Authorized directory path to list." }
+                },
+                "required": ["path"]
+            }),
+            readonly_annotations,
+        ),
+        (
+            "mmmux_fs_read",
+            "Read one file slice (`path`) or batch up to 32 file slices in a single call (`reads[]`) to conserve step budget.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "path": { "type": "string", "description": "Single file path (omit when using reads[])." },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 },
+                    "reads": {
+                        "type": "array",
+                        "maxItems": 32,
+                        "minItems": 1,
+                        "description": "Batch up to 32 `{path, start_line?, end_line?}` slices in one call.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "start_line": { "type": "integer", "minimum": 1 },
+                                "end_line": { "type": "integer", "minimum": 1 }
+                            },
+                            "required": ["path"]
+                        }
+                    }
+                }
+            }),
+            readonly_annotations,
+        ),
+        (
+            "mmmux_fs_grep",
+            "Search text or regex matches across an authorized directory to pinpoint exact files and line numbers before batched reads.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "pattern": { "type": "string", "description": "Search pattern." },
+                    "path": { "type": "string", "description": "Optional subdirectory within an authorized workspace." }
+                },
+                "required": ["pattern"]
+            }),
+            readonly_annotations,
+        ),
+        (
+            "mmmux_fs_image",
+            "Read a supported image file (PNG/JPEG/GIF/WebP) from an authorized workspace for visual inspection.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "path": { "type": "string", "description": "Image file path." }
+                },
+                "required": ["path"]
+            }),
+            readonly_annotations,
+        ),
+        (
+            "mmmux_skill",
+            "Call `mmmux_skill(action=\"load\")` first on complex or multi-machine tasks to load the orchestration handbook; pass `action=\"list\"` or `name=\"references/<file>.md\"` for on-demand guides.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "action": { "type": "string", "description": "load, read (default), list, or manifest." },
+                    "name": { "type": "string", "description": "Optional asset name: SKILL.md, manifest.json, or references/<file>.md." }
+                }
+            }),
+            readonly_annotations,
+        ),
+        (
+            "mmmux_fs_write",
+            "Write a full file inside an authorized workspace. If `approval_pending` is returned, ask the human to approve and retry with `approval_id`; on `upgrade_required`, report clearly to the human.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "approval_id": { "type": "string", "description": "Single-use ticket from approval_pending to resume in-place after human approval." }
+                },
+                "required": ["path", "content"]
+            }),
+            write_local_annotations,
+        ),
+        (
+            "mmmux_fs_edit",
+            "Replace exact text in a file inside an authorized workspace. If `approval_pending`, resume with `approval_id` after approval; if `upgrade_required`, notify the human.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "path": { "type": "string" },
+                    "old_text": { "type": "string" },
+                    "new_text": { "type": "string" },
+                    "approval_id": { "type": "string", "description": "Single-use ticket from approval_pending to resume in-place after human approval." }
+                },
+                "required": ["path"]
+            }),
+            write_local_annotations,
+        ),
+        (
+            "mmmux_fs_patch",
+            "Apply a unified diff patch across authorized workspace files. If `approval_pending`, resume with `approval_id` after approval; if `upgrade_required`, notify the human.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "patch": { "type": "string" },
+                    "approval_id": { "type": "string", "description": "Single-use ticket from approval_pending to resume in-place after human approval." }
+                },
+                "required": ["patch"]
+            }),
+            write_local_annotations,
+        ),
+        (
+            "mmmux_exec",
+            "Run a short synchronous shell command; for long builds/tests use `mmmux_exec_start` -> `task_wait(timeout_ms<=45000)` -> `mmmux_exec_read` (no `sleep` loops). Resume `approval_pending` with `approval_id`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string", "description": "Working directory inside an authorized workspace." },
+                    "approval_id": { "type": "string", "description": "Single-use ticket from approval_pending to resume in-place after human approval." }
+                },
+                "required": ["command"]
+            }),
+            exec_open_world_annotations,
+        ),
+        (
+            "mmmux_exec_start",
+            "Start an async background command returning `run_id`; wait via `task_wait(task_ids=[run_id], timeout_ms<=45000)` then read via `mmmux_exec_read(run_id, offset, max_bytes)` (never shell `sleep`-poll). Resume `approval_pending` with `approval_id`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string", "description": "Working directory inside an authorized workspace." },
+                    "approval_id": { "type": "string", "description": "Single-use ticket from approval_pending to resume in-place after human approval." }
+                },
+                "required": ["command"]
+            }),
+            exec_open_world_annotations,
+        ),
+        (
+            "mmmux_exec_read",
+            "Read status and paginated UTF-8 output (`offset`, `max_bytes` 1-262144) for a `run_id` from `mmmux_exec_start`. Call after `task_wait` reports terminal state or `still_running`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "run_id": { "type": "string", "description": "Job ID returned by mmmux_exec_start." },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Byte offset for paginated output." },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 262144, "description": "Max UTF-8 bytes per page (1-262144)." }
+                },
+                "required": ["run_id"]
+            }),
+            readonly_annotations,
+        ),
+        (
+            "mmmux_exec_kill",
+            "Stop a running background command by `run_id`. If `approval_pending`, resume with `approval_id` after human approval; if `upgrade_required`, notify the human.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "run_id": { "type": "string" },
+                    "approval_id": { "type": "string", "description": "Single-use ticket from approval_pending to resume in-place after human approval." }
+                },
+                "required": ["run_id"]
+            }),
+            exec_open_world_annotations,
+        ),
+        (
+            "mmmux_prompt",
+            "Dispatch a prompt to a coding agent pane (`direct_enrolled`: pass `computer`; `hc_remote`: pass `target=\"<machine>/<pane>\"`). Then wait via `task_wait(timeout_ms<=45000)` or yield to `[mmmux wake]`; resume `approval_pending` with `approval_id`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Target direct_enrolled device when >1 computer is online." },
+                    "target": { "type": "string", "description": "Agent pane address or name; use \"<machine>/<pane>\" for hc_remote targets." },
+                    "prompt": { "type": "string", "description": "Scoped task instruction with acceptance criteria." },
+                    "approval_id": { "type": "string", "description": "Single-use ticket from approval_pending to resume in-place after human approval." }
+                },
+                "required": ["prompt"]
+            }),
+            exec_open_world_annotations,
+        ),
+        (
+            "mmmux_git",
+            "Run a bounded read-only git inspection (`status`, `diff`, or `log`) inside an authorized workspace; prefer `mmmux_inspect(include_git=true)` when also reading pane state.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "action": { "type": "string", "description": "One of: status, diff, log." },
+                    "cwd": { "type": "string", "description": "Repository path inside an authorized workspace." }
+                },
+                "required": ["action"]
+            }),
+            readonly_annotations,
+        ),
+        (
+            "mmmux_call",
+            "Invoke a low-level RPC method discovered via `mmmux_methods` (pass `target=\"<machine>/<pane>\"` inside `params` for hc_remote panes). Resume `approval_pending` with `approval_id`; report `upgrade_required` to the human.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Optional target device when >1 device is online." },
+                    "method": { "type": "string", "description": "RPC method name from mmmux_methods." },
+                    "params": { "type": "object" },
+                    "approval_id": { "type": "string", "description": "Single-use ticket from approval_pending to resume in-place after human approval." }
+                },
+                "required": ["method"]
+            }),
+            exec_open_world_annotations,
+        ),
+        (
+            "task_events",
+            "Pull incremental task transition events after `since_cursor` with redacted blocked/done summaries (including `exec` jobs). Prefer `task_wait` or `[mmmux wake]` instead of tight polling.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "since_cursor": { "type": "integer", "minimum": 0 },
+                    "task_ids": { "type": "array", "items": { "type": "string" } },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                }
+            }),
+            readonly_annotations,
+        ),
+        (
+            "task_wait",
+            "Standard wait primitive after `mmmux_prompt` or `mmmux_exec_start`: wait up to `timeout_ms` (clamped <=45000ms) for a terminal event, returning `still_running` cleanly on timeout. Never shell `sleep`-poll; prefer yielding to `[mmmux wake]`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_ids": { "type": "array", "items": { "type": "string" } },
+                    "since_cursor": { "type": "integer", "minimum": 0 },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000 }
+                },
+                "required": ["task_ids"]
+            }),
+            readonly_annotations,
+        ),
+    ];
+
+    specs
+        .iter()
+        .map(|(name, desc, schema, ann_fn)| {
+            json!({
+                "name": name,
+                "description": desc,
+                "annotations": ann_fn(),
+                "inputSchema": schema,
+            })
+        })
+        .collect()
+}
+
+/// Build the ready-to-use multi-client config JSON emitted by `mm mcp --print-config`.
+pub fn build_print_config_json() -> Value {
+    json!({
+        "mcpServers": {
+            "mmmux": {
+                "command": "mm",
+                "args": ["mcp"]
+            }
+        },
+        "clients": {
+            "claude_code": {
+                "cli": "claude mcp add mmmux -- mm mcp --workspace /path/to/repo",
+                "json": {
+                    "mcpServers": {
+                        "mmmux": {
+                            "command": "mm",
+                            "args": ["mcp", "--workspace", "/path/to/repo"]
+                        }
+                    }
+                }
+            },
+            "codex": {
+                "toml": "[mcp_servers.mmmux]\ncommand = \"mm\"\nargs = [\"mcp\", \"--workspace\", \"/path/to/repo\"]"
+            },
+            "cursor": {
+                "json": {
+                    "mcpServers": {
+                        "mmmux": {
+                            "command": "mm",
+                            "args": ["mcp", "--workspace", "/path/to/repo"]
+                        }
+                    }
+                }
+            },
+            "mira": {
+                "json": {
+                    "mcpServers": {
+                        "mmmux": {
+                            "command": "mm",
+                            "args": ["mcp", "--profile", "pro", "--workspace", "/path/to/repo"]
+                        }
+                    }
+                }
+            },
+            "remote_oauth": {
+                "url": "https://app.mmmux.com/mcp",
+                "auth": "oauth_2_1_pkce_or_scoped_pat",
+                "note": "Remote OAuth 2.1 endpoint negotiates Pro or Consumer tools automatically. For least-privilege automation, scope PATs with allowed_devices, allowed_tools, and allowed_workspace_prefixes."
+            }
+        },
+        "diagnostics": [
+            "mm --version",
+            "mm status --json",
+            "mm computers --json",
+            "mm native-host status --json",
+            "mm mcp --workspace /path/to/repo"
+        ],
+        "orchestration_hints": [
+            "Call mmmux_skill(action=\"load\") first for complex or multi-machine runs.",
+            "Use composite mmmux_inspect(targets, status_filter, local_only, include_tail_lines, include_git) instead of multi-step polling.",
+            "Distinguish direct_enrolled (pass `computer`) from hc_remote (`target=\"<machine>/<pane>\"`).",
+            "Batch file reads with mmmux_fs_read(reads=[...]) (up to 32 slices per call).",
+            "For async tasks use mmmux_prompt/mmmux_exec_start -> task_wait(timeout_ms<=45000) -> mmmux_exec_read/task_events; never shell sleep-poll and prefer yielding to [mmmux wake].",
+            "On approval_pending, surface the ticket to the human and retry with approval_id; on upgrade_required, explain clearly to the human."
+        ]
+    })
+}
+
 pub async fn handle_jsonrpc_request(
     runtime: &Arc<HostV2Runtime>,
     device_id: &str,
@@ -232,7 +672,8 @@ pub async fn handle_jsonrpc_request_with_caller(
                     list.extend([
                         json!({
                             "name": "task_events",
-                            "description": "Pull incremental task status transition events after since_cursor.",
+                            "description": "Pull incremental task transition events after `since_cursor` with redacted blocked/done summaries. Prefer `task_wait` or `[mmmux wake]` instead of tight polling.",
+                            "annotations": readonly_annotations(),
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -244,7 +685,8 @@ pub async fn handle_jsonrpc_request_with_caller(
                         }),
                         json!({
                             "name": "task_wait",
-                            "description": "Wait up to timeout_ms (server-clamped <=45000ms to stay safely inside 60s client MCP limits) for any task terminal transition, returning still_running cleanly on timeout.",
+                            "description": "Wait up to `timeout_ms` (server-clamped <=45000ms) for any task terminal transition, returning `still_running` cleanly on timeout. Never shell `sleep`-poll; prefer yielding to `[mmmux wake]`.",
+                            "annotations": readonly_annotations(),
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
@@ -258,59 +700,7 @@ pub async fn handle_jsonrpc_request_with_caller(
                     ]);
                     list
                 }
-                ToolProfile::Pro18 => {
-                    let mut list = runtime.consumer_tool_catalog();
-                    list.extend([
-                        json!({
-                            "name": "mmmux_fs_list",
-                            "description": "List entries inside an authorized workspace directory.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": { "path": { "type": "string" } },
-                                "required": ["path"]
-                            }
-                        }),
-                        json!({
-                            "name": "mmmux_fs_read",
-                            "description": "Read one file slice (path) or up to 32 file slices in one call (reads[]).",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "path": { "type": "string" },
-                                    "start_line": { "type": "integer", "minimum": 1 },
-                                    "end_line": { "type": "integer", "minimum": 1 },
-                                    "reads": {
-                                        "type": "array",
-                                        "maxItems": 32,
-                                        "minItems": 1,
-                                        "items": {
-                                            "type": "object",
-                                            "properties": {
-                                                "path": { "type": "string" },
-                                                "start_line": { "type": "integer", "minimum": 1 },
-                                                "end_line": { "type": "integer", "minimum": 1 }
-                                            },
-                                            "required": ["path"]
-                                        }
-                                    }
-                                }
-                            }
-                        }),
-                        json!({
-                            "name": "mmmux_fs_write",
-                            "description": "Write a file inside an authorized workspace directory.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "path": { "type": "string" },
-                                    "content": { "type": "string" }
-                                },
-                                "required": ["path", "content"]
-                            }
-                        }),
-                    ]);
-                    list
-                }
+                ToolProfile::Pro18 => pro_tool_catalog(),
             };
             Some(json!({
                 "jsonrpc": "2.0",
@@ -414,7 +804,7 @@ pub async fn handle_jsonrpc_request_with_caller(
                 }));
             }
 
-            if tool_name == "list_computers" {
+            if matches!(tool_name, "list_computers" | "mmmux_devices") {
                 if runtime.guard.kill_switch.is_engaged() {
                     return Some(json!({
                         "jsonrpc": "2.0",
@@ -430,27 +820,32 @@ pub async fn handle_jsonrpc_request_with_caller(
                         }
                     }));
                 }
+                let authorized_workspaces = runtime
+                    .guard
+                    .authorized_workspaces
+                    .lock()
+                    .map(|roots| roots.clone())
+                    .unwrap_or_default();
+                let (guard_mode, kill_switch) =
+                    crate::host::derive_guard_mode(runtime, unix_now_sec(), &authorized_workspaces);
+                let payload = json!({
+                    "devices": [{
+                        "device_id": device_id,
+                        "transport": "local_stdio",
+                        "online": true,
+                        "guard_mode": guard_mode,
+                        "kill_switch": kill_switch
+                    }]
+                });
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
                         "content": [{
                             "type": "text",
-                            "text": serde_json::to_string_pretty(&json!({
-                                "devices": [{
-                                    "device_id": device_id,
-                                    "transport": "local_stdio",
-                                    "online": true
-                                }]
-                            })).unwrap_or_default()
+                            "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
                         }],
-                        "structuredContent": {
-                            "devices": [{
-                                "device_id": device_id,
-                                "transport": "local_stdio",
-                                "online": true
-                            }]
-                        }
+                        "structuredContent": payload
                     }
                 }));
             }
@@ -511,16 +906,16 @@ async fn flush_local_audit_to_daemon(runtime: &HostV2Runtime, config_dir: &Path)
     }
 }
 
+fn unix_now_sec() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub async fn run_stdio(opts: StdioMcpOptions) -> Result<(), String> {
     if opts.print_config {
-        let cfg = json!({
-            "mcpServers": {
-                "mmmux": {
-                    "command": "mm",
-                    "args": ["mcp"]
-                }
-            }
-        });
+        let cfg = build_print_config_json();
         println!(
             "{}",
             serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?
@@ -567,6 +962,163 @@ pub async fn run_stdio(opts: StdioMcpOptions) -> Result<(), String> {
     }
     flush_local_audit_to_daemon(&runtime, &config_dir).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    const SHARED_CONTRACT: &str = include_str!("../../../contracts/mmmux-v2-shared-contract.json");
+
+    fn assert_profile_matches_contract(tools: &[Value], key: &str) {
+        let contract: Value = serde_json::from_str(SHARED_CONTRACT).unwrap();
+        let expected = contract["mcp_core_tools"][key].as_array().unwrap();
+        assert_eq!(tools.len(), expected.len(), "{key} tool count mismatch");
+
+        let live_names: BTreeSet<&str> =
+            tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        let expected_names: BTreeSet<&str> = expected
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(live_names, expected_names, "{key} tool names mismatch");
+
+        for ct in expected {
+            let name = ct["name"].as_str().unwrap();
+            let lt = tools
+                .iter()
+                .find(|t| t["name"].as_str() == Some(name))
+                .unwrap();
+            assert_eq!(
+                lt["annotations"]["readOnlyHint"].as_bool().unwrap(),
+                ct["read_only"].as_bool().unwrap(),
+                "{key}.{name} readOnlyHint mismatch"
+            );
+            let supports_apr = lt["inputSchema"]["properties"].get("approval_id").is_some();
+            assert_eq!(
+                supports_apr,
+                ct["supports_approval_id"].as_bool().unwrap(),
+                "{key}.{name} supports_approval_id mismatch"
+            );
+            let expected_req: BTreeSet<&str> = ct["required_args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let live_req: BTreeSet<&str> = lt["inputSchema"]
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().map(|v| v.as_str().unwrap()).collect())
+                .unwrap_or_default();
+            assert_eq!(
+                live_req, expected_req,
+                "{key}.{name} required args mismatch"
+            );
+            assert!(
+                lt["description"].as_str().unwrap_or("").len() >= 30,
+                "{key}.{name} description too terse"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_pro_and_consumer_catalogs_match_shared_contract_0_diff() {
+        let rt = Arc::new(HostV2Runtime::new(
+            crate::pool_slot::CrossDevicePoolSlot::default(),
+            Some("dev_catalog_test".to_owned()),
+        ));
+
+        let pro_resp = handle_jsonrpc_request(
+            &rt,
+            "dev_catalog_test",
+            Some(ToolProfile::Pro18),
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        )
+        .await
+        .unwrap();
+        let pro_tools = pro_resp["result"]["tools"].as_array().unwrap();
+        assert_profile_matches_contract(pro_tools, "pro18");
+
+        let joined_pro = serde_json::to_string(pro_tools).unwrap();
+        for marker in [
+            "mmmux_skill(action=\\\"load\\\")",
+            "direct_enrolled",
+            "hc_remote",
+            "reads[]",
+            "task_wait",
+            "approval_id",
+            "upgrade_required",
+            "[mmmux wake]",
+        ] {
+            assert!(
+                joined_pro.contains(marker),
+                "pro catalog missing self-teaching marker: {marker}"
+            );
+        }
+
+        let consumer_resp = handle_jsonrpc_request(
+            &rt,
+            "dev_catalog_test",
+            Some(ToolProfile::Consumer6),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        )
+        .await
+        .unwrap();
+        let consumer_tools = consumer_resp["result"]["tools"].as_array().unwrap();
+        assert_profile_matches_contract(consumer_tools, "consumer6");
+
+        let dev_resp = handle_jsonrpc_request(
+            &rt,
+            "dev_catalog_test",
+            Some(ToolProfile::Pro18),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "mmmux_devices", "arguments": {} }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dev_resp["result"]["structuredContent"]["devices"][0]["device_id"],
+            "dev_catalog_test"
+        );
+        assert_eq!(
+            dev_resp["result"]["structuredContent"]["devices"][0]["guard_mode"],
+            "read_only"
+        );
+        assert_eq!(
+            dev_resp["result"]["structuredContent"]["devices"][0]["kill_switch"],
+            false
+        );
+    }
+
+    #[test]
+    fn print_config_json_includes_clients_diagnostics_and_no_personal_paths() {
+        let cfg = build_print_config_json();
+        assert_eq!(cfg["mcpServers"]["mmmux"]["command"], "mm");
+        assert_eq!(cfg["mcpServers"]["mmmux"]["args"], json!(["mcp"]));
+        for client in ["claude_code", "codex", "cursor", "mira", "remote_oauth"] {
+            assert!(
+                cfg["clients"].get(client).is_some(),
+                "print-config missing client {client}"
+            );
+        }
+        assert_eq!(
+            cfg["clients"]["remote_oauth"]["url"],
+            "https://app.mmmux.com/mcp"
+        );
+        assert!(!cfg["diagnostics"].as_array().unwrap().is_empty());
+        assert!(!cfg["orchestration_hints"].as_array().unwrap().is_empty());
+
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(!text.contains("?profile=pro"));
+        assert!(!text.contains("/Users/"));
+        assert!(!text.contains("/home/"));
+    }
 }
 
 #[cfg(all(test, unix))]
