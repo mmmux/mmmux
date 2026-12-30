@@ -21,6 +21,7 @@ import {
 import { neutralTokens } from "./ui/tokens";
 import {
   createWorkbenchStore,
+  dispatchMmmuxDeepLink,
   type CenterMode,
   type KernelFilter,
   type SessionNodeRecord,
@@ -85,6 +86,7 @@ const revokingClientId = signal<string | null>(null);
 let daemonInstance: string | undefined;
 let stopStream: (() => void) | undefined;
 let streamGeneration = 0;
+let deepLinkNavigated = false;
 
 const t = (key: MessageKey, vars?: Record<string, string | number>) => translate(prefs.language(), key, vars);
 const pal = (): Palette => porcelainTheme[prefs.theme()];
@@ -137,17 +139,32 @@ const machine = (id?: string) => store.computers().find(computer => computer.id 
   ?? "This Mac";
 
 function showGuard(id: string) {
+  deepLinkNavigated = true;
   focused.set(id);
   activeTab.set("guard");
   open.set(true);
   Window.get("main")?.focus();
 }
 
-function showWorkbench() {
+function showWorkbench(sessionId?: string | null) {
+  if (sessionId !== undefined) {
+    deepLinkNavigated = true;
+  }
   activeTab.set("workbench");
   open.set(true);
   Window.get("main")?.focus();
-  void workbench.refresh();
+  if (sessionId) {
+    workbench.openSessionDeepLink(sessionId);
+  } else {
+    void workbench.refresh();
+  }
+}
+
+export function handleDeepLinkUrl(url: string) {
+  return dispatchMmmuxDeepLink(url, {
+    onGuard: (id) => showGuard(id),
+    onWorkbench: (sessionId) => showWorkbench(sessionId),
+  });
 }
 
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -361,6 +378,27 @@ function WorkbenchView() {
           <Text class="text-xs" style={{ color: nt().textMuted }}>{t("wbSub")}</Text>
         </View>
         <View class="flex-row items-center gap-2">
+          <View
+            class="flex-row items-center gap-1.5 rounded-lg px-2.5 py-1"
+            style={{
+              backgroundColor: nt().chrome,
+              borderColor: nt().borderSubtle,
+              borderWidth: 1,
+            }}
+          >
+            <Badge
+              label={store.transportPath().label}
+              tone={store.transportPath().tone}
+              dot
+              theme={mode()}
+            />
+            <Text
+              class="font-mono text-xs"
+              style={{ color: nt().textSecondary, fontVariant: ["tabular-nums"] }}
+            >
+              {store.transportPath().rttText}
+            </Text>
+          </View>
           <StdButton
             label={t("wbRefresh")}
             variant="secondary"
@@ -1437,7 +1475,9 @@ function SidebarItem(props: { tab: MainTab; label: string; badgeText?: string })
 export function TrayApp() {
   effect(() => {
     Application.setQuitMode("explicit");
-    const stopOpen = UrlScheme.on("open", ({ url }) => { const id = locateApproval(url); if (id) showGuard(id); });
+    const stopOpen = UrlScheme.on("open", ({ url }) => {
+      handleDeepLinkUrl(url);
+    });
     const stopNotice = Notifications.on("press", ({ id }) => { if (/^apr_[1-9][0-9]{0,19}$/.test(id)) showGuard(id); });
     Promise.resolve().then(async () => {
       await prefs.hydrate();
@@ -1447,12 +1487,14 @@ export function TrayApp() {
       if (disc?.paired) {
         void refreshCloudSnapshot();
       }
-      if (!prefs.onboardingCompleted() && !disc?.paired) {
-        showWelcomeStep.set(true);
-        activeTab.set("setup");
-      } else {
-        showWelcomeStep.set(false);
-        activeTab.set("guard");
+      if (!deepLinkNavigated) {
+        if (!prefs.onboardingCompleted() && !disc?.paired) {
+          showWelcomeStep.set(true);
+          activeTab.set("setup");
+        } else {
+          showWelcomeStep.set(false);
+          activeTab.set("guard");
+        }
       }
     });
     const cloudTimer = setInterval(() => {
@@ -1476,7 +1518,7 @@ export function TrayApp() {
       tooltip: badge() ? t("trayApprovalsWaiting") : "mmmux",
       onClick: reveal,
       menu: [
-        { label: t("trayOpenWorkbench"), onSelect: showWorkbench },
+        { label: t("trayOpenWorkbench"), onSelect: () => showWorkbench() },
         { label: t("trayOpen"), onSelect: reveal },
         {
           label: prefs.publishDevice() ? t("trayPausePublish") : t("trayResumePublish"),

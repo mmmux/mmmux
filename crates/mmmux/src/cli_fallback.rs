@@ -647,6 +647,190 @@ fn spawn_with_ancestry_env(
 // Tree 1: mm doctor [--json] [--fix]
 // ============================================================================
 
+/// Relay WSS RTT warning threshold in milliseconds.
+pub const RELAY_HIGH_RTT_WARN_MS: u64 = 300;
+/// Heuristic LAN Direct RTT ceiling when explicit peer address class is unavailable.
+pub const LAN_DIRECT_RTT_THRESHOLD_MS: f64 = 5.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportPath {
+    LanDirect,
+    P2pUdp,
+    RelayWss,
+}
+
+impl TransportPath {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LanDirect => "LAN Direct",
+            Self::P2pUdp => "P2P UDP",
+            Self::RelayWss => "Relay WSS",
+        }
+    }
+}
+
+/// Classify active connection path into `LAN Direct`, `P2P UDP`, or `Relay WSS`.
+pub fn classify_transport_path(
+    active_p2p_state: &str,
+    p2p_rtt_ms: Option<f64>,
+    peer_class: Option<&str>,
+) -> TransportPath {
+    match active_p2p_state {
+        "direct_p2p_promoted" | "direct_p2_p_promoted" => {
+            if matches!(peer_class, Some("lan_private" | "loopback"))
+                || (peer_class.is_none()
+                    && p2p_rtt_ms
+                        .is_some_and(|ms| ms.is_finite() && ms <= LAN_DIRECT_RTT_THRESHOLD_MS))
+            {
+                TransportPath::LanDirect
+            } else {
+                TransportPath::P2pUdp
+            }
+        }
+        _ => TransportPath::RelayWss,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectionPathDiagnostic {
+    pub transport_path: TransportPath,
+    pub active_p2p_state: String,
+    pub rtt_ms: Option<u64>,
+    pub relay_rtt_ms: Option<u64>,
+    pub p2p_rtt_ms: Option<f64>,
+    pub local_p2p_capable: bool,
+    pub nat_udp_probe_state: String,
+    pub downgraded: bool,
+    pub downgrade_reasons: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl ConnectionPathDiagnostic {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "transport_path": self.transport_path.as_str(),
+            "active_p2p_state": self.active_p2p_state,
+            "rtt_ms": self.rtt_ms,
+            "relay_rtt_ms": self.relay_rtt_ms,
+            "p2p_rtt_ms": self.p2p_rtt_ms,
+            "local_p2p_capable": self.local_p2p_capable,
+            "nat_udp_probe_state": self.nat_udp_probe_state,
+            "downgraded": self.downgraded,
+            "downgrade_reasons": self.downgrade_reasons,
+            "warnings": self.warnings,
+        })
+    }
+}
+
+/// Build structured connection-path & P2P downgrade diagnostics for `mm doctor`.
+pub fn diagnose_connection_path(
+    daemon_running: bool,
+    daemon_status: Option<&Value>,
+    paired: bool,
+    local_p2p_capable: bool,
+) -> ConnectionPathDiagnostic {
+    let active_p2p_state = daemon_status
+        .and_then(|v| v.get("active_p2p_state"))
+        .and_then(Value::as_str)
+        .unwrap_or(if daemon_running {
+            "relay_wss_active"
+        } else {
+            "offline"
+        })
+        .to_owned();
+    let relay_rtt_ms = daemon_status
+        .and_then(|v| v.get("relay_rtt_ms"))
+        .and_then(Value::as_u64);
+    let p2p_rtt_ms = daemon_status
+        .and_then(|v| v.get("p2p_rtt_ms"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let peer_class = daemon_status
+        .and_then(|v| v.get("p2p_peer_class"))
+        .and_then(Value::as_str);
+
+    let transport_path = classify_transport_path(&active_p2p_state, p2p_rtt_ms, peer_class);
+    let rtt_ms = match transport_path {
+        TransportPath::LanDirect | TransportPath::P2pUdp => p2p_rtt_ms
+            .map(|ms| ms.round().max(0.0) as u64)
+            .or(relay_rtt_ms),
+        TransportPath::RelayWss => relay_rtt_ms,
+    };
+
+    let nat_udp_probe_state = if !daemon_running {
+        "daemon_offline"
+    } else {
+        match active_p2p_state.as_str() {
+            "direct_p2p_promoted" | "direct_p2_p_promoted" => "promoted",
+            "parallel_direct_probe" => "probing",
+            "zero_drop_wss_failover" => "failover_to_relay",
+            _ => "idle_or_unprobed",
+        }
+    }
+    .to_owned();
+
+    let downgraded = transport_path == TransportPath::RelayWss;
+    let mut downgrade_reasons = Vec::new();
+    let mut warnings = Vec::new();
+
+    if downgraded {
+        if !daemon_running {
+            downgrade_reasons.push(
+                "daemon_offline: local mmmuxd daemon is not running; start with 'mm serve' or 'mm up'"
+                    .to_owned(),
+            );
+        }
+        if !paired {
+            downgrade_reasons.push(
+                "unpaired: device is not paired with cloud hub; peer discovery and P2P signaling unavailable"
+                    .to_owned(),
+            );
+        }
+        if !local_p2p_capable {
+            downgrade_reasons.push(
+                "local_udp_unavailable: host failed unprivileged UDP socket bind (firewall or sandbox restriction)"
+                    .to_owned(),
+            );
+        }
+        if daemon_running {
+            match active_p2p_state.as_str() {
+                "parallel_direct_probe" => downgrade_reasons.push(
+                    "udp_probe_in_progress: parallel direct UDP NAT probe is in flight; traffic stays on Relay WSS until 2 consecutive probes < 50ms"
+                        .to_owned(),
+                ),
+                "zero_drop_wss_failover" => downgrade_reasons.push(
+                    "p2p_heartbeat_failover: direct UDP path missed 3 consecutive 500ms heartbeats (1.5s) and failed over to Relay WSS"
+                        .to_owned(),
+                ),
+                _ => downgrade_reasons.push(
+                    "p2p_not_promoted: no direct LAN/UDP peer promoted yet (peer/local P2P capability or NAT traversal probe not completed; requires 2 consecutive UDP probes < 50ms)"
+                        .to_owned(),
+                ),
+            }
+        }
+        if let Some(rtt) = relay_rtt_ms
+            && rtt > RELAY_HIGH_RTT_WARN_MS
+        {
+            warnings.push(format!(
+                "high_relay_rtt: Relay WSS RTT is {rtt}ms (> {RELAY_HIGH_RTT_WARN_MS}ms threshold); interactive latency may degrade — verify NAT/UDP reachability or nearest relay region"
+            ));
+        }
+    }
+
+    ConnectionPathDiagnostic {
+        transport_path,
+        active_p2p_state,
+        rtt_ms,
+        relay_rtt_ms,
+        p2p_rtt_ms,
+        local_p2p_capable,
+        nat_udp_probe_state,
+        downgraded,
+        downgrade_reasons,
+        warnings,
+    }
+}
+
 async fn run_doctor(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
     let mut json_mode = false;
     let mut fix = false;
@@ -758,6 +942,13 @@ async fn run_doctor(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
         .and_then(|v| v.get("active_region"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let local_p2p_capable = std::net::UdpSocket::bind("0.0.0.0:0").is_ok();
+    let connection_diag = diagnose_connection_path(
+        daemon_running,
+        daemon_status.as_ref(),
+        paired,
+        local_p2p_capable,
+    );
 
     let report = json!({
         "version": BRAND_VERSION,
@@ -785,6 +976,7 @@ async fn run_doctor(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
             "active_region": active_region,
             "relay_rtt_ms": relay_rtt_ms,
         },
+        "connection": connection_diag.to_json(),
     });
 
     let mut lines = vec![
@@ -838,6 +1030,22 @@ async fn run_doctor(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
         paired,
         relay_rtt_ms.map_or_else(|| "--".to_owned(), |m| m.to_string())
     ));
+    lines.push(format!(
+        "  connection: path={} rtt={}ms (p2p_state={}, local_udp_capable={}, probe={})",
+        connection_diag.transport_path.as_str(),
+        connection_diag
+            .rtt_ms
+            .map_or_else(|| "--".to_owned(), |m| m.to_string()),
+        connection_diag.active_p2p_state,
+        connection_diag.local_p2p_capable,
+        connection_diag.nat_udp_probe_state,
+    ));
+    for reason in &connection_diag.downgrade_reasons {
+        lines.push(format!("    downgrade: {reason}"));
+    }
+    for warn in &connection_diag.warnings {
+        lines.push(format!("    warning:   {warn}"));
+    }
     format_output(json_mode, &report, lines.join("\n"))
 }
 
@@ -3266,5 +3474,139 @@ async fn run_session_graph(args: &[String], ctx: &CliContext) -> Result<String, 
         other => Err(FallbackCliError::usage(format!(
             "unsupported graph format '{other}' (expected tree|json|dot)"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod doctor_connection_tests {
+    use super::*;
+
+    #[test]
+    fn classify_transport_path_distinguishes_lan_p2p_and_relay() {
+        assert_eq!(
+            classify_transport_path("direct_p2_p_promoted", Some(2.4), None),
+            TransportPath::LanDirect
+        );
+        assert_eq!(
+            classify_transport_path("direct_p2p_promoted", Some(12.0), Some("lan_private")),
+            TransportPath::LanDirect
+        );
+        assert_eq!(
+            classify_transport_path("direct_p2_p_promoted", Some(18.5), None),
+            TransportPath::P2pUdp
+        );
+        assert_eq!(
+            classify_transport_path("direct_p2p_promoted", Some(3.0), Some("public_direct")),
+            TransportPath::P2pUdp
+        );
+        assert_eq!(
+            classify_transport_path("relay_wss_active", None, None),
+            TransportPath::RelayWss
+        );
+        assert_eq!(
+            classify_transport_path("parallel_direct_probe", None, None),
+            TransportPath::RelayWss
+        );
+        assert_eq!(
+            classify_transport_path("zero_drop_wss_failover", None, None),
+            TransportPath::RelayWss
+        );
+    }
+
+    #[test]
+    fn diagnose_connection_path_reports_downgrade_reasons_and_rtt_threshold() {
+        let relay_ok = json!({
+            "active_p2p_state": "relay_wss_active",
+            "relay_rtt_ms": 42,
+            "p2p_rtt_ms": null
+        });
+        let diag = diagnose_connection_path(true, Some(&relay_ok), true, true);
+        assert_eq!(diag.transport_path, TransportPath::RelayWss);
+        assert_eq!(diag.rtt_ms, Some(42));
+        assert!(diag.downgraded);
+        assert_eq!(diag.nat_udp_probe_state, "idle_or_unprobed");
+        assert!(
+            diag.downgrade_reasons
+                .iter()
+                .any(|r| r.starts_with("p2p_not_promoted:"))
+        );
+        assert!(diag.warnings.is_empty());
+
+        // Strictly > 300ms triggers high_relay_rtt warning; 300ms does not.
+        let relay_300 = json!({
+            "active_p2p_state": "relay_wss_active",
+            "relay_rtt_ms": 300,
+            "p2p_rtt_ms": null
+        });
+        assert!(
+            diagnose_connection_path(true, Some(&relay_300), true, true)
+                .warnings
+                .is_empty()
+        );
+
+        let relay_slow = json!({
+            "active_p2p_state": "relay_wss_active",
+            "relay_rtt_ms": 420,
+            "p2p_rtt_ms": null
+        });
+        let slow_diag = diagnose_connection_path(true, Some(&relay_slow), false, false);
+        assert!(
+            slow_diag
+                .downgrade_reasons
+                .iter()
+                .any(|r| r.starts_with("unpaired:"))
+        );
+        assert!(
+            slow_diag
+                .downgrade_reasons
+                .iter()
+                .any(|r| r.starts_with("local_udp_unavailable:"))
+        );
+        assert!(
+            slow_diag
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("high_relay_rtt:") && w.contains("420ms"))
+        );
+
+        let probing = json!({
+            "active_p2p_state": "parallel_direct_probe",
+            "relay_rtt_ms": 65,
+            "p2p_rtt_ms": null
+        });
+        let probe_diag = diagnose_connection_path(true, Some(&probing), true, true);
+        assert_eq!(probe_diag.nat_udp_probe_state, "probing");
+        assert!(
+            probe_diag
+                .downgrade_reasons
+                .iter()
+                .any(|r| r.starts_with("udp_probe_in_progress:"))
+        );
+
+        let failover = json!({
+            "active_p2p_state": "zero_drop_wss_failover",
+            "relay_rtt_ms": 80,
+            "p2p_rtt_ms": null
+        });
+        let fo_diag = diagnose_connection_path(true, Some(&failover), true, true);
+        assert_eq!(fo_diag.nat_udp_probe_state, "failover_to_relay");
+        assert!(
+            fo_diag
+                .downgrade_reasons
+                .iter()
+                .any(|r| r.starts_with("p2p_heartbeat_failover:"))
+        );
+
+        let direct = json!({
+            "active_p2p_state": "direct_p2_p_promoted",
+            "relay_rtt_ms": 90,
+            "p2p_rtt_ms": 14.2
+        });
+        let direct_diag = diagnose_connection_path(true, Some(&direct), true, true);
+        assert_eq!(direct_diag.transport_path, TransportPath::P2pUdp);
+        assert_eq!(direct_diag.rtt_ms, Some(14));
+        assert!(!direct_diag.downgraded);
+        assert!(direct_diag.downgrade_reasons.is_empty());
+        assert!(direct_diag.warnings.is_empty());
     }
 }

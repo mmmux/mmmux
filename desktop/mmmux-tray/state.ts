@@ -11,7 +11,16 @@ export type P2pMeshState =
   | "relay_wss_active"
   | "parallel_direct_probe"
   | "direct_p2p_promoted"
+  | "direct_p2_p_promoted"
   | "zero_drop_wss_failover";
+export type TransportPathLabel = "LAN Direct" | "P2P UDP" | "Relay WSS";
+
+export interface TransportPathInfo {
+  label: TransportPathLabel;
+  rttMs: number | null;
+  rttText: string;
+  tone: "done" | "working" | "blocked" | "neutral";
+}
 
 export interface ComputerEntry {
   id: string;
@@ -78,6 +87,7 @@ export interface DaemonStatusResult {
   relay_rtt_ms?: number | null;
   active_p2p_state: P2pMeshState;
   p2p_rtt_ms: number | null;
+  p2p_peer_class?: string | null;
   active_region?: string | null;
   pending_approvals_count: number;
   authorized_workspaces_count: number;
@@ -267,10 +277,55 @@ export function formatP2pIndicator(state: P2pMeshState, rttMs?: number | null): 
     case "parallel_direct_probe":
       return "Probing UDP...";
     case "direct_p2p_promoted":
+    case "direct_p2_p_promoted":
       return rttMs != null ? `Direct P2P ${rttMs.toFixed(1)}ms` : "Direct P2P";
     case "zero_drop_wss_failover":
       return "Zero-Drop WSS Fallback";
   }
+}
+
+export function formatRttMs(rttMs?: number | null): string {
+  if (typeof rttMs !== "number" || !Number.isFinite(rttMs) || rttMs < 0) {
+    return "-- ms";
+  }
+  const formatted = rttMs < 10 && !Number.isInteger(rttMs) ? rttMs.toFixed(1) : String(Math.round(rttMs));
+  return `${formatted}ms`;
+}
+
+export function classifyTransportPath(
+  state: P2pMeshState | string,
+  p2pRttMs?: number | null,
+  relayRttMs?: number | null,
+  peerClass?: string | null,
+): TransportPathInfo {
+  const validP2p = typeof p2pRttMs === "number" && Number.isFinite(p2pRttMs) && p2pRttMs >= 0 ? p2pRttMs : null;
+  const validRelay = typeof relayRttMs === "number" && Number.isFinite(relayRttMs) && relayRttMs >= 0 ? relayRttMs : null;
+  if (state === "direct_p2p_promoted" || state === "direct_p2_p_promoted") {
+    const isLan =
+      peerClass === "lan_private"
+      || peerClass === "loopback"
+      || (!peerClass && validP2p !== null && validP2p <= 5);
+    const rttMs = validP2p ?? validRelay;
+    return {
+      label: isLan ? "LAN Direct" : "P2P UDP",
+      rttMs,
+      rttText: formatRttMs(rttMs),
+      tone: "done",
+    };
+  }
+  const rttMs = validRelay;
+  const tone =
+    state === "parallel_direct_probe"
+      ? "working"
+      : rttMs !== null && rttMs > 300
+        ? "blocked"
+        : "neutral";
+  return {
+    label: "Relay WSS",
+    rttMs,
+    rttText: formatRttMs(rttMs),
+    tone,
+  };
 }
 
 export class MmmuxIpcClient {
@@ -849,6 +904,7 @@ export function createTrayStore(
   const ipcLastMethod = signal<string>("none");
   const p2pMeshState = signal<P2pMeshState>("relay_wss_active");
   const p2pRttMs = signal<number | null>(null);
+  const p2pPeerClass = signal<string | null>(null);
   const activeRegion = signal<string | null>(null);
   const p2pHistory = signal<P2pMeshState[]>(["relay_wss_active"]);
 
@@ -912,6 +968,9 @@ export function createTrayStore(
     p2pIndicator() {
       return formatP2pIndicator(p2pMeshState(), p2pRttMs());
     },
+    transportPath() {
+      return classifyTransportPath(p2pMeshState(), p2pRttMs(), relayRttMs(), p2pPeerClass());
+    },
     startUdpProbe() {
       p2pMeshState.set("parallel_direct_probe");
       p2pRttMs.set(null);
@@ -961,6 +1020,8 @@ export function createTrayStore(
       if (syncSeq === latestIssuedSeq && syncSeq >= instanceAdoptedAtReqSeq) {
         p2pMeshState.set(status.active_p2p_state);
         p2pRttMs.set(status.p2p_rtt_ms);
+        p2pPeerClass.set(typeof status.p2p_peer_class === "string" ? status.p2p_peer_class : null);
+        relayRttMs.set(typeof status.relay_rtt_ms === "number" ? status.relay_rtt_ms : null);
         activeRegion.set(status.active_region ?? null);
       }
 
@@ -1007,6 +1068,7 @@ export function createTrayStore(
       trayTasks.set(snapshot.tasks);
       p2pMeshState.set(status.active_p2p_state);
       p2pRttMs.set(status.p2p_rtt_ms);
+      p2pPeerClass.set(typeof status.p2p_peer_class === "string" ? status.p2p_peer_class : null);
       activeRegion.set(status.active_region ?? null);
       fullAccessEnabled.set(Boolean(status.full_access_enabled) && !status.kill_switch_engaged);
       relayRttMs.set(typeof status.relay_rtt_ms === "number" ? status.relay_rtt_ms : null);
