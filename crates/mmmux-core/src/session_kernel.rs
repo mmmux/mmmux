@@ -2623,6 +2623,11 @@ fn build_sanitized_tool_command(bin: &str) -> Command {
     if std::env::var_os("PATH").is_none_or(|v| v.is_empty()) {
         cmd.env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
     }
+    if std::env::var_os("LANG").is_none_or(|v| v.is_empty())
+        && std::env::var_os("LC_ALL").is_none_or(|v| v.is_empty())
+    {
+        cmd.env("LANG", "C.UTF-8");
+    }
     cmd
 }
 
@@ -4201,7 +4206,7 @@ impl SessionKernel for TmuxControlKernel {
             let bin = self.require_cli()?;
             let server = self.server_name.clone();
             let raw_panes = tokio::task::spawn_blocking(move || {
-                let fmt = "#{pane_id}\t#{session_name}\t#{window_name}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_dead}\t#{pane_title}";
+                let fmt = "#{pane_id}|MM|#{session_name}|MM|#{window_name}|MM|#{pane_current_path}|MM|#{pane_current_command}|MM|#{pane_dead}|MM|#{pane_title}";
                 Self::build_tmux_cmd(&bin, server.as_deref())
                     .args(["list-panes", "-a", "-F", fmt])
                     .output()
@@ -4225,7 +4230,11 @@ impl SessionKernel for TmuxControlKernel {
             let ts = now_ms();
             let mut results = Vec::new();
             for line in stdout.lines() {
-                let parts: Vec<&str> = line.split('\t').collect();
+                let parts: Vec<&str> = if line.contains("|MM|") {
+                    line.split("|MM|").collect()
+                } else {
+                    line.split('\t').collect()
+                };
                 if parts.len() < 7 {
                     continue;
                 }
