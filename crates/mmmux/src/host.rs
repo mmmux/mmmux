@@ -3077,12 +3077,54 @@ impl HostV2Runtime {
         consumer_tool_definitions()
             .into_iter()
             .map(|def| {
+                let (description, mut schema) = match def.name {
+                    "list_computers" => (
+                        "List enrolled computers with online state, latency, route mode, and authorized folders. Pass `computer` explicitly on downstream calls whenever >1 computer is online.",
+                        def.input_schema,
+                    ),
+                    "browse_files" => (
+                        "List entries, search contents, and optionally return git summary for an authorized folder before reading targeted slices.",
+                        def.input_schema,
+                    ),
+                    "read_files" => (
+                        "Batch-read up to 10 text/code/image files in one call with optional line range to conserve step budget.",
+                        def.input_schema,
+                    ),
+                    "write_file" => (
+                        "Create, overwrite, or uniquely replace text inside an authorized folder. On `approval_pending`, retry with `approval_id` after human approval; on `upgrade_required`, notify the human.",
+                        def.input_schema,
+                    ),
+                    "run_command" => (
+                        "Run a shell command with automatic sync/background promotion; for long runs use `task_wait(timeout_ms<=45000)` instead of `sleep` polling. Resume `approval_pending` with `approval_id`.",
+                        def.input_schema,
+                    ),
+                    "dispatch_agent" => (
+                        "Start, inspect, reply to, or stop a local coding agent task; then wait via `task_wait(timeout_ms<=45000)` or yield to `[mmmux wake]`. Resume `approval_pending` with `approval_id`.",
+                        def.input_schema,
+                    ),
+                    _ => (def.description, def.input_schema),
+                };
+                if !def.read_only
+                    && let Some(props) = schema
+                        .get_mut("properties")
+                        .and_then(Value::as_object_mut)
+                {
+                    props.entry("approval_id".to_owned()).or_insert_with(|| {
+                        json!({
+                            "type": "string",
+                            "description": "Single-use ticket from approval_pending to resume in-place after human approval."
+                        })
+                    });
+                }
                 json!({
                     "name": def.name,
-                    "description": def.description,
-                    "inputSchema": def.input_schema,
+                    "description": description,
+                    "inputSchema": schema,
                     "annotations": {
                         "readOnlyHint": def.read_only,
+                        "destructiveHint": !def.read_only,
+                        "idempotentHint": def.read_only,
+                        "openWorldHint": matches!(def.name, "run_command" | "dispatch_agent"),
                     }
                 })
             })
@@ -5222,6 +5264,8 @@ pub async fn execute_local_sandboxed_mcp_tool(
 
 const EMBEDDED_SKILL_MD: &str = include_str!("../../../assets/mmmux-skill/SKILL.md");
 const EMBEDDED_SKILL_MANIFEST: &str = include_str!("../../../assets/mmmux-skill/manifest.json");
+const EMBEDDED_SKILL_REF_BOOTSTRAP: &str =
+    include_str!("../../../assets/mmmux-skill/references/bootstrap-and-self-optimization.md");
 const EMBEDDED_SKILL_REF_BACKENDS: &str =
     include_str!("../../../assets/mmmux-skill/references/middleware-backends.md");
 const EMBEDDED_SKILL_REF_PROTOCOL: &str =
@@ -5281,7 +5325,7 @@ fn local_hostname() -> String {
     }
 }
 
-fn derive_guard_mode(
+pub(crate) fn derive_guard_mode(
     runtime: &HostV2Runtime,
     now_unix: u64,
     authorized_workspaces: &[PathBuf],
@@ -5856,6 +5900,7 @@ fn execute_mmmux_skill_tool(req_id: Value, args: &Value) -> Value {
     let manifest: Value =
         serde_json::from_str(EMBEDDED_SKILL_MANIFEST).unwrap_or_else(|_| json!({}));
     let refs = [
+        "references/bootstrap-and-self-optimization.md",
         "references/middleware-backends.md",
         "references/orchestration-protocol.md",
         "references/upper-clients-and-mcp.md",
@@ -5870,9 +5915,15 @@ fn execute_mmmux_skill_tool(req_id: Value, args: &Value) -> Value {
             }
         });
     }
+    let _is_load_or_read = matches!(action, "load" | "read");
     let (file_name, body) = match name {
         None | Some("SKILL.md") | Some("mmmux") => ("SKILL.md", EMBEDDED_SKILL_MD),
         Some("manifest.json") => ("manifest.json", EMBEDDED_SKILL_MANIFEST),
+        Some("references/bootstrap-and-self-optimization.md")
+        | Some("bootstrap-and-self-optimization") => (
+            "references/bootstrap-and-self-optimization.md",
+            EMBEDDED_SKILL_REF_BOOTSTRAP,
+        ),
         Some("references/middleware-backends.md") | Some("middleware-backends") => (
             "references/middleware-backends.md",
             EMBEDDED_SKILL_REF_BACKENDS,
@@ -5910,14 +5961,14 @@ fn execute_mmmux_skill_tool(req_id: Value, args: &Value) -> Value {
 
 fn execute_mmmux_methods_tool() -> Value {
     let methods = json!([
-        { "method": "mmmux.terminals.list", "params": {}, "description": "List live hc terminals and machines." },
-        { "method": "mmmux.terminals.get", "params": { "terminal": "string" }, "description": "Get live status of one hc terminal by address or name." },
-        { "method": "mmmux.terminals.read", "params": { "terminal": "string", "lines": "number?" }, "description": "Read recent terminal output tail." },
-        { "method": "mmmux.terminals.send", "params": { "terminal": "string", "text": "string" }, "description": "Send prompt/input to a terminal." },
+        { "method": "mmmux.terminals.list", "params": {}, "description": "List live direct and hc_remote terminals and machines (prefer composite mmmux_inspect first)." },
+        { "method": "mmmux.terminals.get", "params": { "terminal": "string" }, "description": "Get live status of one hc terminal by address or \"<machine>/<pane>\"." },
+        { "method": "mmmux.terminals.read", "params": { "terminal": "string", "lines": "number?" }, "description": "Read ANSI-stripped recent terminal output tail (use \"<machine>/<pane>\" for hc_remote)." },
+        { "method": "mmmux.terminals.send", "params": { "terminal": "string", "text": "string" }, "description": "Send prompt/input to a terminal (use \"<machine>/<pane>\" for hc_remote)." },
         { "method": "mmmux.terminals.interrupt", "params": { "terminal": "string" }, "description": "Interrupt active run in a terminal." },
-        { "method": "mmmux.agent.task.dispatch", "params": { "target": "string?", "agent": "string?", "instruction": "string" }, "description": "Dispatch task instruction to a local agent." },
+        { "method": "mmmux.agent.task.dispatch", "params": { "target": "string?", "agent": "string?", "instruction": "string" }, "description": "Dispatch task instruction to a local or hc_remote (target=\"<machine>/<pane>\") agent, then wait via task_wait." },
         { "method": "mmmux.agent.task.status", "params": { "task_id": "string?", "terminal": "string?" }, "description": "Inspect task or agent terminal status." },
-        { "method": "mmmux.agent.task.reply", "params": { "task_id": "string?", "target": "string?", "message": "string" }, "description": "Reply to a blocked or waiting agent." },
+        { "method": "mmmux.agent.task.reply", "params": { "task_id": "string?", "target": "string?", "message": "string" }, "description": "Reply to a blocked or waiting agent (use target=\"<machine>/<pane>\" for hc_remote)." },
         { "method": "mmmux.agent.task.stop", "params": { "task_id": "string?", "target": "string?" }, "description": "Interrupt/stop an agent task." }
     ]);
     json!({
@@ -6367,7 +6418,10 @@ fn read_capped_image_path(path: &Path) -> Result<Vec<u8>, (&'static str, String)
         .metadata()
         .map_err(|e| ("io_error", format!("metadata: {e}")))?;
     if !meta.is_file() {
-        return Err(("path_not_file", "target path is not a regular file".to_owned()));
+        return Err((
+            "path_not_file",
+            "target path is not a regular file".to_owned(),
+        ));
     }
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_FS_IMAGE_BYTES));
     file.take((MAX_FS_IMAGE_BYTES + 1) as u64)
@@ -15802,6 +15856,42 @@ esac
                 .as_str()
                 .unwrap()
                 .contains("Middleware")
+        );
+        let listed_refs = skill_res["structuredContent"]["references"]
+            .as_array()
+            .unwrap();
+        assert_eq!(listed_refs.len(), 4);
+        assert!(
+            listed_refs
+                .iter()
+                .any(|v| v.as_str() == Some("references/bootstrap-and-self-optimization.md"))
+        );
+
+        let bootstrap_res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({
+                "id": 13,
+                "params": {
+                    "name": "mmmux_skill",
+                    "arguments": {
+                        "action": "load",
+                        "name": "references/bootstrap-and-self-optimization.md"
+                    }
+                }
+            }),
+            &rt,
+            None,
+            cancel_rx.clone(),
+        )
+        .await;
+        assert_eq!(
+            bootstrap_res["structuredContent"]["file"],
+            "references/bootstrap-and-self-optimization.md"
+        );
+        assert!(
+            bootstrap_res["structuredContent"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("10–14")
         );
 
         // 2. mmmux_inspect includes live hc machines & redacted terminals.
