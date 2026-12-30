@@ -1,0 +1,287 @@
+import { expect, open, test } from "nsh/test";
+import { drawTerminalCanvas } from "./components/TerminalCanvas";
+import { neutralTokens } from "./ui/tokens";
+import {
+  applyDirtyRowPatch,
+  buildExternalAttachCommand,
+  buildSessionGraphTree,
+  createEmptyTerminalBuffer,
+  createInMemoryWorkbenchPort,
+  createWorkbenchStore,
+  encodeKeyEventToTerminalBytes,
+  groupRadarSessions,
+  isDetachShortcut,
+  resolveVtColor,
+  type SessionEdgeRecord,
+  type SessionNodeRecord,
+} from "./workbench";
+
+function makeNode(
+  sessionId: string,
+  kernel: string,
+  execStatus: string,
+  updatedAtMs: number,
+  deviceId = "mac-a",
+  enrollmentMode = "direct_enrolled",
+): SessionNodeRecord {
+  return {
+    session_id: sessionId,
+    device_id: deviceId,
+    kernel,
+    native_id: sessionId.split(":")[1] ?? sessionId,
+    enrollment_mode: enrollmentMode,
+    workspace_label: "mmmux",
+    agent_kind: "codex",
+    title: `Title ${sessionId}`,
+    lifecycle_state: execStatus === "blocked" ? "blocked" : "active",
+    exec_status: execStatus,
+    status_confidence: "native",
+    compact_summary: `summary ${sessionId}`,
+    created_at_ms: 1_700_000_000_000,
+    updated_at_ms: updatedAtMs,
+  };
+}
+
+test("2.2.0-neutral tokens enforce <= 10% status soft tints and pure neutral surfaces", () => {
+  expect(neutralTokens.version).toBe("2.2.0-neutral");
+  expect(neutralTokens.light.canvas).toBe("#f5f6f7");
+  expect(neutralTokens.light.surface).toBe("#ffffff");
+  expect(neutralTokens.dark.canvas).toBe("#0e1012");
+  expect(neutralTokens.dark.surface).toBe("#181b1f");
+  for (const mode of ["light", "dark"] as const) {
+    const status = neutralTokens[mode].status;
+    for (const soft of [status.workingSoft, status.doneSoft, status.blockedSoft, status.alertSoft]) {
+      const m = /^rgba\(\s*\d+,\s*\d+,\s*\d+,\s*([0-9.]+)\s*\)$/.exec(soft);
+      expect(m).not.toBeNull();
+      const alpha = Number(m![1]);
+      expect(alpha).toBeGreaterThan(0);
+      expect(alpha).toBeLessThanOrEqual(0.1);
+    }
+  }
+});
+
+test("radar groups pin Needs input top -> Working -> Done -> Idle and filter by device and kernel", () => {
+  const nodes: SessionNodeRecord[] = [
+    makeNode("hc:t1", "hc", "idle", 10, "mac-a"),
+    makeNode("rex:b1", "rex", "working", 20, "mac-a"),
+    makeNode("tmux:%9", "tmux", "blocked", 30, "mac-b", "bridged_via_hc"),
+    makeNode("mm_native:p1", "mm_native", "done", 40, "mac-a"),
+    makeNode("hc:t2", "hc", "blocked", 50, "mac-a"),
+  ];
+
+  const all = groupRadarSessions(nodes);
+  expect(all.needsInput.map((n) => n.session_id)).toEqual(["hc:t2", "tmux:%9"]);
+  expect(all.working.map((n) => n.session_id)).toEqual(["rex:b1"]);
+  expect(all.done.map((n) => n.session_id)).toEqual(["mm_native:p1"]);
+  expect(all.idle.map((n) => n.session_id)).toEqual(["hc:t1"]);
+
+  const onlyTmux = groupRadarSessions(nodes, { kernel: "tmux" });
+  expect(onlyTmux.needsInput.map((n) => n.session_id)).toEqual(["tmux:%9"]);
+  expect(onlyTmux.working.length).toBe(0);
+
+  const onlyMacA = groupRadarSessions(nodes, { deviceId: "mac-a" });
+  expect(onlyMacA.needsInput.map((n) => n.session_id)).toEqual(["hc:t2"]);
+});
+
+test("buildSessionGraphTree produces indented parent-child order and handles cycles safely", () => {
+  const nodes = [
+    makeNode("hc:root", "hc", "working", 100),
+    makeNode("rex:child", "rex", "blocked", 200),
+    makeNode("tmux:%3", "tmux", "working", 150, "mac-b", "bridged_via_hc"),
+  ];
+  const edges: SessionEdgeRecord[] = [
+    {
+      edge_id: "e0",
+      from_node_id: "bot:mira",
+      from_node_kind: "local_bot",
+      to_node_id: "hc:root",
+      to_node_kind: "session",
+      edge_kind: "controlled_by",
+      created_at_ms: 1,
+      last_active_at_ms: 2,
+    },
+    {
+      edge_id: "e1",
+      from_node_id: "hc:root",
+      from_node_kind: "session",
+      to_node_id: "rex:child",
+      to_node_kind: "session",
+      edge_kind: "spawned_by",
+      created_at_ms: 2,
+      last_active_at_ms: 3,
+    },
+    // Deliberate cycle edge back to root
+    {
+      edge_id: "e2",
+      from_node_id: "rex:child",
+      from_node_kind: "session",
+      to_node_id: "hc:root",
+      to_node_kind: "session",
+      edge_kind: "communicates_with",
+      created_at_ms: 3,
+      last_active_at_ms: 4,
+    },
+  ];
+
+  const tree = buildSessionGraphTree(nodes, edges);
+  expect(tree.length).toBe(3);
+  expect(tree.some((item) => item.depth === 1)).toBe(true);
+});
+
+test("applyDirtyRowPatch updates single rows, resizes, and drawTerminalCanvas renders runs and cursor", () => {
+  const empty = createEmptyTerminalBuffer(20, 4);
+  const full = applyDirtyRowPatch(empty, {
+    cols: 20,
+    rows: 4,
+    cursor_row: 0,
+    cursor_col: 5,
+    cursor_visible: true,
+    full_redraw: true,
+    revision: 1,
+    dirty_rows: [
+      {
+        row: 0,
+        runs: [
+          {
+            col: 0,
+            text: "HELLO",
+            attrs: { bold: true, underline: true, inverse: true, fg: { kind: "rgb", r: 10, g: 200, b: 120 }, bg: { kind: "default" } },
+          },
+        ],
+      },
+    ],
+    osc7501: { status: "working", summary: "compiling" },
+  });
+  expect(full.rowRuns[0][0].text).toBe("HELLO");
+  expect(full.osc7501?.status).toBe("working");
+
+  const partial = applyDirtyRowPatch(full, {
+    cols: 20,
+    rows: 4,
+    cursor_row: 2,
+    cursor_col: 2,
+    cursor_visible: true,
+    full_redraw: false,
+    revision: 2,
+    dirty_rows: [
+      {
+        row: 2,
+        runs: [{ col: 0, text: "OK", attrs: { fg: { kind: "indexed", index: 196 }, bg: { kind: "default" } } }],
+      },
+    ],
+  });
+  expect(partial.rowRuns[0][0].text).toBe("HELLO");
+  expect(partial.rowRuns[2][0].text).toBe("OK");
+  expect(partial.osc7501?.status).toBe("working");
+  expect(resolveVtColor({ kind: "indexed", index: 196 }, "dark", true)).toContain("rgb(");
+
+  const rects: Array<[number, number, number, number]> = [];
+  const texts: string[] = [];
+  drawTerminalCanvas(
+    {
+      fillStyle: "",
+      font: "",
+      textBaseline: "top",
+      fillRect: (x, y, w, h) => rects.push([Number(x), Number(y), Number(w), Number(h)]),
+      fillText: (text) => texts.push(text),
+    },
+    { width: 320, height: 120 },
+    partial,
+    "dark",
+    true,
+  );
+  expect(texts).toContain("HELLO");
+  expect(texts).toContain("OK");
+  // Background + inverse box + underline + cursor block >= 4 rects.
+  expect(rects.length).toBeGreaterThanOrEqual(4);
+});
+
+test("keyboard encoding and external terminal commands handle Ctrl+\\ detach and all kernels", () => {
+  const noMod = { control: false, alt: false, shift: false, platform: false, altGraph: false };
+  expect(encodeKeyEventToTerminalBytes({ key: "Enter", modifiers: noMod })).toBe("\r");
+  expect(encodeKeyEventToTerminalBytes({ key: "ArrowUp", modifiers: noMod })).toBe("\x1b[A");
+  expect(encodeKeyEventToTerminalBytes({ key: "c", modifiers: { ...noMod, control: true } })).toBe("\x03");
+  expect(isDetachShortcut({ key: "\\", modifiers: { ...noMod, control: true } })).toBe(true);
+  expect(encodeKeyEventToTerminalBytes({ key: "\\", modifiers: { ...noMod, control: true } })).toBeNull();
+
+  expect(buildExternalAttachCommand({ session_id: "hc:t1", kernel: "hc", native_id: "t1" })).toBe("hc attach t1");
+  expect(buildExternalAttachCommand({ session_id: "rex:b1", kernel: "rex", native_id: "b1" })).toBe("rex attach b1");
+  expect(buildExternalAttachCommand({ session_id: "tmux:%4", kernel: "tmux", native_id: "%4" })).toBe("tmux attach-session -t %4");
+  expect(buildExternalAttachCommand({ session_id: "mm_native:p1", kernel: "mm_native", native_id: "p1" })).toBe("mm attach mm_native:p1");
+});
+
+test("workbench store coordinates graph actions, writer lease, PTY patches, and external jump", async () => {
+  const port = createInMemoryWorkbenchPort({
+    cursor: 7,
+    nodes: [
+      makeNode("hc:t1", "hc", "working", 100),
+      makeNode("tmux:%9", "tmux", "blocked", 200, "remote-1", "bridged_via_hc"),
+    ],
+    edges: [
+      {
+        edge_id: "e1",
+        from_node_id: "hc:t1",
+        from_node_kind: "session",
+        to_node_id: "tmux:%9",
+        to_node_kind: "session",
+        edge_kind: "spawned_by",
+        created_at_ms: 1,
+        last_active_at_ms: 2,
+      },
+    ],
+    pending_approvals: [
+      {
+        approval_id: "apr_wb_1",
+        device_id: "remote-1",
+        tool: "mmmux_exec",
+        target: "cargo test",
+        expires_at_unix: Math.floor(Date.now() / 1000) + 120,
+      },
+    ],
+  });
+  const wb = createWorkbenchStore(port);
+  await wb.refresh();
+  expect(wb.nodes().length).toBe(2);
+  expect(wb.radarGroups().needsInput[0].session_id).toBe("tmux:%9");
+
+  await wb.actOnSession({ session_id: "tmux:%9", action: "approve", payload: { approval_id: "apr_wb_1" } });
+  expect(port.actions.length).toBe(1);
+  expect(wb.pendingApprovals().length).toBe(0);
+
+  wb.acquireWriterLease("hc:t1");
+  expect(wb.centerMode()).toBe("terminal");
+  expect(wb.writerLeaseHeld()).toBe(true);
+  expect(wb.terminalBuffer().rowRuns[0][0].text).toBe("$ hc:t1");
+
+  expect(await wb.sendTerminalInput("pwd\r")).toBe(true);
+  expect(port.inputs).toEqual(["pwd\r"]);
+
+  await wb.resizeTerminal(100, 32);
+  expect(port.resizes).toEqual([{ cols: 100, rows: 32 }]);
+
+  await wb.releaseWriterLease();
+  expect(wb.writerLeaseHeld()).toBe(false);
+
+  const cmd = wb.openExternalTerminal(wb.nodes()[1]);
+  expect(cmd).toBe("tmux attach-session -t %9");
+  expect(port.externalCommands).toEqual(["tmux attach-session -t %9"]);
+
+  await wb.detachTerminal();
+  expect(wb.attachStatus()).toBe("idle");
+});
+
+test("main workbench window renders radar, SessionGraph, approvals, and terminal canvas cleanly", async () => {
+  const app = await open("./Tray.tsx", { width: 1200, height: 780, platform: "macos" });
+  await app.press("多内核工作台");
+  expect(app.texts()).toContain("多内核工作台");
+  expect(app.texts()).toContain("拓扑树");
+  expect(app.texts()).toContain("审批与纠偏");
+  expect(app.texts()).toContain("真终端");
+  expect(app.texts()).toContain("全局急停 (Kill Switch)");
+  await app.press("审批与纠偏");
+  expect(app.texts()).toContain("结构化纠偏 / 指令派发");
+  await app.press("真终端");
+  expect(app.texts()).toContain("终端逃生舱");
+  expect(app.texts()).toContain("外部原生终端");
+  expect(app.texts()).toContain("获取写租约");
+});

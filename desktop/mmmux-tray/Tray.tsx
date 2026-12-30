@@ -1,16 +1,34 @@
 import { LayoutAnimation, Notifications, Scroll, Storage, Text, UrlScheme, View, effect, mount, reduceMotion, signal } from "nsh";
-import { Button, Input, Switch } from "nsh/base";
+import { Input } from "nsh/base";
 import { Application, Tray, Window } from "nsh/desktop";
 import { ApprovalPanel, createNoticeRouter, locateApproval, motionTokens, queueGroups } from "./approval-panel";
+import { TerminalCanvas } from "./components/TerminalCanvas";
 import { porcelainTheme, translate, type MessageKey, type Palette } from "./i18n";
 import { callBridge, launchBrowser, streamBridge } from "./native";
 import { createOnboarding, nativeOnboarding, recovery, type DetectedAgent } from "./onboarding";
-import { createPreferencesStore, type TrayPreferencesData } from "./preferences";
+import { createPreferencesStore } from "./preferences";
 import { createTrayStore, type TraySnapshot } from "./state";
+import {
+  ApprovalCard as StdApprovalCard,
+  Badge,
+  Button as StdButton,
+  Card,
+  SessionRow,
+  Switch as StdSwitch,
+  kernelDisplayLabel,
+  statusBadgeTone,
+} from "./ui/components";
+import { neutralTokens } from "./ui/tokens";
+import {
+  createWorkbenchStore,
+  type CenterMode,
+  type KernelFilter,
+  type SessionNodeRecord,
+} from "./workbench";
 
 export { porcelainTheme };
 
-type MainTab = "guard" | "permissions" | "agents" | "settings" | "setup";
+type MainTab = "workbench" | "guard" | "permissions" | "agents" | "settings" | "setup";
 
 interface CloudDevice {
   id: string;
@@ -50,6 +68,7 @@ const WEB_DEVICES_URL = "https://app.mmmux.com/devices";
 const WEB_CONNECTIONS_URL = "https://app.mmmux.com/devices#/connections";
 
 const store = createTrayStore();
+const workbench = createWorkbenchStore();
 const prefs = createPreferencesStore();
 const open = signal(true);
 const focused = signal<string | null>(null);
@@ -121,7 +140,14 @@ function showGuard(id: string) {
   focused.set(id);
   activeTab.set("guard");
   open.set(true);
-  Window.get("mmmux")?.focus();
+  Window.get("main")?.focus();
+}
+
+function showWorkbench() {
+  activeTab.set("workbench");
+  open.set(true);
+  Window.get("main")?.focus();
+  void workbench.refresh();
 }
 
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -235,54 +261,410 @@ async function removeAuthorizedFolder(path: string) {
 }
 
 function ActionButton(props: { label: string; press(): void; primary?: boolean; danger?: boolean; compact?: boolean; inactive?: boolean }) {
-  const c = pal();
-  const bg = props.primary ? c.primary : props.danger ? c.alert : c.raised;
-  const fg = props.primary || props.danger ? c.onPrimary : c.onSurface;
   return (
-    <Button
+    <StdButton
+      label={props.label}
+      onPress={props.press}
+      variant={props.primary ? "primary" : props.danger ? "danger" : "secondary"}
+      size={props.compact ? "sm" : "md"}
       disabled={Boolean(props.inactive)}
-      onPress={() => { if (!props.inactive) props.press(); }}
-      class={props.compact
-        ? "rounded-lg px-3 py-2 items-center justify-center active:opacity-80"
-        : "rounded-xl px-4 py-3 items-center justify-center active:opacity-80"}
-      style={{
-        minHeight: props.compact ? 34 : 42,
-        backgroundColor: bg,
-        borderColor: props.primary || props.danger ? bg : c.border,
-        borderWidth: 1,
-        opacity: props.inactive ? 0.5 : 1,
-      }}
-    >
-      <Text class={props.compact ? "text-xs font-semibold" : "text-sm font-semibold"} style={{ color: fg }}>
-        {props.label}
-      </Text>
-    </Button>
+      theme={prefs.theme()}
+      minHeight={props.compact ? 34 : 42}
+    />
   );
 }
 
-function SwitchRow(props: { title: string; desc: string; value: boolean; onToggle(next: boolean): void }) {
-  const c = pal();
+function SwitchRow(props: { title: string; desc: string; value: boolean; onToggle(next: boolean): void; tone?: "brand" | "danger" }) {
   return (
-    <View
-      class="flex-row justify-between items-center gap-3 p-3.5 rounded-xl"
-      style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
-    >
-      <View class="flex-1 gap-1">
-        <Text class="text-sm font-semibold" style={{ color: c.onSurface }}>{props.title}</Text>
-        <Text class="text-xs" style={{ color: c.muted }}>{props.desc}</Text>
+    <StdSwitch
+      label={props.title}
+      description={props.desc}
+      checked={props.value}
+      tone={props.tone ?? "brand"}
+      theme={prefs.theme()}
+      onChange={props.onToggle}
+    />
+  );
+}
+
+function WorkbenchView() {
+  const mode = () => prefs.theme();
+  const nt = () => neutralTokens[mode()];
+  const steerDraft = signal("");
+  const paused = () => store.killSwitchState() === "engaged";
+  const kernels: KernelFilter[] = ["all", "hc", "rex", "tmux", "mm_native"];
+
+  const renderRadarGroup = (title: string, tone: "blocked" | "working" | "done" | "neutral", rows: SessionNodeRecord[]) => {
+    if (!rows.length) return null;
+    return (
+      <View class="gap-1.5">
+        <View class="flex-row items-center justify-between px-1">
+          <Text class="text-xs font-semibold" style={{ color: nt().textSecondary }}>{title}</Text>
+          <Badge label={String(rows.length)} tone={tone} theme={mode()} />
+        </View>
+        {rows.map((node) => (
+          <SessionRow
+            sessionId={node.session_id}
+            title={node.title || node.native_id}
+            kernel={node.kernel}
+            enrollmentMode={node.enrollment_mode}
+            deviceLabel={node.device_id}
+            agentKind={node.agent_kind}
+            status={node.exec_status}
+            summary={node.compact_summary}
+            selected={workbench.selectedSession()?.session_id === node.session_id}
+            attachLabel={t("wbAttach")}
+            theme={mode()}
+            onSelect={() => workbench.selectedSessionId.set(node.session_id)}
+            onAttach={() => workbench.attachTerminal(node.session_id, false)}
+          />
+        ))}
       </View>
-      <Switch
-        checked={props.value}
-        accessibilityLabel={props.title}
-        onChange={(e) => props.onToggle(e.checked)}
-        trackClass="w-11 h-6 rounded-full p-0.5 justify-center"
-        trackStyle={{ backgroundColor: props.value ? c.primary : c.border }}
-        thumbClass="w-5 h-5 rounded-full"
-        thumbStyle={{
-          backgroundColor: c.panel,
-          transform: [{ translateX: props.value ? 20 : 0 }],
-        }}
-      />
+    );
+  };
+
+  const renderModeTab = (tab: CenterMode, label: string) => (
+    <StdButton
+      label={label}
+      variant={workbench.centerMode() === tab ? "primary" : "secondary"}
+      size="sm"
+      theme={mode()}
+      onPress={() => workbench.centerMode.set(tab)}
+    />
+  );
+
+  const sendSteer = async () => {
+    const target = workbench.selectedSession();
+    const text = steerDraft().trim();
+    if (!target || !text || paused()) return;
+    steerDraft.set("");
+    await workbench.actOnSession({
+      session_id: target.session_id,
+      action: "steer",
+      payload: { text },
+    });
+  };
+
+  const groups = () => workbench.radarGroups();
+  const hasAnyRadar = () => {
+    const g = groups();
+    return g.needsInput.length + g.working.length + g.done.length + g.idle.length > 0;
+  };
+  const selected = () => workbench.selectedSession();
+  const nowSec = () => Math.floor(Date.now() / 1000);
+
+  return (
+    <View class="flex-1 gap-3">
+      <View class="flex-row justify-between items-center gap-3 flex-wrap">
+        <View class="gap-0.5 flex-1">
+          <Text class="text-lg font-semibold" style={{ color: nt().textPrimary }}>{t("wbTitle")}</Text>
+          <Text class="text-xs" style={{ color: nt().textMuted }}>{t("wbSub")}</Text>
+        </View>
+        <View class="flex-row items-center gap-2">
+          <StdButton
+            label={t("wbRefresh")}
+            variant="secondary"
+            size="sm"
+            loading={workbench.loading()}
+            theme={mode()}
+            onPress={() => { void workbench.refresh(); }}
+          />
+        </View>
+      </View>
+
+      {workbench.error() ? (
+        <Card surface="subtle" padding="sm" theme={mode()}>
+          <Badge label={workbench.error()!} tone="alert" dot theme={mode()} />
+        </Card>
+      ) : null}
+
+      <View class="flex-row gap-3 items-start">
+        {/* Left Radar Rail (260px) */}
+        <View style={{ width: 260 }} class="gap-2">
+          <Card surface="subtle" padding="sm" theme={mode()}>
+            <Text class="text-xs font-semibold" style={{ color: nt().textSecondary }}>{t("wbKernelFilter")}</Text>
+            <View class="flex-row gap-1 flex-wrap">
+              {kernels.map((k) => (
+                <StdButton
+                  label={k === "all" ? t("wbFilterAll") : k}
+                  variant={workbench.kernelFilter() === k ? "primary" : "ghost"}
+                  size="sm"
+                  minHeight={26}
+                  theme={mode()}
+                  onPress={() => workbench.kernelFilter.set(k)}
+                />
+              ))}
+            </View>
+            {workbench.deviceIds().length > 1 ? (
+              <View class="gap-1 pt-1">
+                <Text class="text-xs font-semibold" style={{ color: nt().textSecondary }}>{t("wbDeviceFilter")}</Text>
+                <View class="flex-row gap-1 flex-wrap">
+                  <StdButton
+                    label={t("wbFilterAll")}
+                    variant={workbench.deviceFilter() === "all" ? "primary" : "ghost"}
+                    size="sm"
+                    minHeight={26}
+                    theme={mode()}
+                    onPress={() => workbench.deviceFilter.set("all")}
+                  />
+                  {workbench.deviceIds().map((dev) => (
+                    <StdButton
+                      label={dev}
+                      variant={workbench.deviceFilter() === dev ? "primary" : "ghost"}
+                      size="sm"
+                      minHeight={26}
+                      theme={mode()}
+                      onPress={() => workbench.deviceFilter.set(dev)}
+                    />
+                  ))}
+                </View>
+              </View>
+            ) : null}
+          </Card>
+
+          <View class="gap-2.5">
+            {renderRadarGroup(t("wbRadarNeedsInput"), "blocked", groups().needsInput)}
+            {renderRadarGroup(t("wbRadarWorking"), "working", groups().working)}
+            {renderRadarGroup(t("wbRadarDone"), "done", groups().done)}
+            {renderRadarGroup(t("wbRadarIdle"), "neutral", groups().idle)}
+            {!hasAnyRadar() ? (
+              <Card surface="default" padding="sm" theme={mode()}>
+                <Text class="text-xs" style={{ color: nt().textMuted }}>{t("wbRadarEmpty")}</Text>
+              </Card>
+            ) : null}
+          </View>
+        </View>
+
+        {/* Center Stage */}
+        <View class="flex-1 gap-2.5">
+          <View class="flex-row items-center gap-2 flex-wrap">
+            {renderModeTab("graph", t("wbModeGraph"))}
+            {renderModeTab("approvals", t("wbModeApprovals"))}
+            {renderModeTab("terminal", t("wbModeTerminal"))}
+          </View>
+
+          {workbench.centerMode() === "graph" ? (
+            <Card surface="default" padding="sm" theme={mode()}>
+              {workbench.graphTree().length ? (
+                <View class="gap-2">
+                  {workbench.graphTree().map((entry) => (
+                    <SessionRow
+                      sessionId={entry.node.session_id}
+                      title={entry.node.title || entry.node.native_id}
+                      kernel={entry.node.kernel}
+                      enrollmentMode={entry.node.enrollment_mode}
+                      deviceLabel={entry.node.device_id}
+                      agentKind={entry.node.agent_kind}
+                      status={entry.node.exec_status}
+                      summary={entry.node.compact_summary}
+                      depth={entry.depth}
+                      edgeLabel={entry.incomingEdgeKind ? `${entry.incomingEdgeKind}` : null}
+                      selected={selected()?.session_id === entry.node.session_id}
+                      attachLabel={t("wbAttach")}
+                      theme={mode()}
+                      onSelect={() => workbench.selectedSessionId.set(entry.node.session_id)}
+                      onAttach={() => workbench.attachTerminal(entry.node.session_id, false)}
+                    />
+                  ))}
+                </View>
+              ) : (
+                <Text class="text-xs" style={{ color: nt().textMuted }}>{t("wbNoSessions")}</Text>
+              )}
+            </Card>
+          ) : null}
+
+          {workbench.centerMode() === "approvals" ? (
+            <View class="gap-2.5">
+              {workbench.pendingApprovals().length ? (
+                workbench.pendingApprovals().map((apr) => (
+                  <StdApprovalCard
+                    approvalId={apr.approval_id}
+                    gateKind={apr.tool}
+                    deviceName={apr.device_id}
+                    sessionLabel={selected()?.session_id ?? apr.target}
+                    riskLevel="medium"
+                    summary={apr.target}
+                    targetFolder={apr.target_folder}
+                    expiresInSec={Math.max(0, Math.ceil(apr.expires_at_unix - nowSec()))}
+                    paused={paused()}
+                    theme={mode()}
+                    onApprove={() => {
+                      void workbench.actOnSession({
+                        session_id: selected()?.session_id ?? apr.target,
+                        action: "approve",
+                        payload: { approval_id: apr.approval_id },
+                      });
+                    }}
+                    onDeny={() => {
+                      void workbench.actOnSession({
+                        session_id: selected()?.session_id ?? apr.target,
+                        action: "deny",
+                        payload: { approval_id: apr.approval_id },
+                      });
+                    }}
+                  />
+                ))
+              ) : (
+                <Card surface="default" padding="sm" theme={mode()}>
+                  <Text class="text-xs" style={{ color: nt().textMuted }}>{t("wbNoPendingApprovals")}</Text>
+                </Card>
+              )}
+
+              <Card surface="default" padding="md" theme={mode()}>
+                <Text class="text-sm font-semibold" style={{ color: nt().textPrimary }}>{t("wbSteerTitle")}</Text>
+                <Input
+                  value={steerDraft()}
+                  onChange={(e) => steerDraft.set(e.value)}
+                  onSubmit={() => { void sendSteer(); }}
+                  placeholder={t("wbSteerPlaceholder")}
+                  class="rounded-lg px-3 py-2 text-xs"
+                  style={{
+                    backgroundColor: nt().chrome,
+                    color: nt().textPrimary,
+                    borderColor: nt().borderSubtle,
+                    borderWidth: 1,
+                  }}
+                />
+                <View class="flex-row gap-2 flex-wrap">
+                  <StdButton
+                    label={t("wbSendSteer")}
+                    variant="primary"
+                    size="sm"
+                    disabled={!selected() || !steerDraft().trim() || paused()}
+                    theme={mode()}
+                    onPress={() => { void sendSteer(); }}
+                  />
+                  <StdButton
+                    label={t("wbInterrupt")}
+                    variant="secondary"
+                    size="sm"
+                    disabled={!selected() || paused()}
+                    theme={mode()}
+                    onPress={() => {
+                      const s = selected();
+                      if (s) void workbench.actOnSession({ session_id: s.session_id, action: "interrupt" });
+                    }}
+                  />
+                  <StdButton
+                    label={t("wbStopSession")}
+                    variant="danger"
+                    size="sm"
+                    disabled={!selected()}
+                    theme={mode()}
+                    onPress={() => {
+                      const s = selected();
+                      if (s) void workbench.actOnSession({ session_id: s.session_id, action: "stop" });
+                    }}
+                  />
+                </View>
+                {workbench.actionMessage() ? (
+                  <Text class="font-mono text-xs" style={{ color: nt().textMuted }}>{workbench.actionMessage()}</Text>
+                ) : null}
+              </Card>
+            </View>
+          ) : null}
+
+          {workbench.centerMode() === "terminal" ? (
+            <TerminalCanvas
+              sessionId={workbench.attachedSessionId() ?? selected()?.session_id ?? "—"}
+              kernel={kernelDisplayLabel(selected()?.kernel ?? "mm_native")}
+              enrollmentMode={selected()?.enrollment_mode}
+              buffer={workbench.terminalBuffer()}
+              attachStatus={workbench.attachStatus()}
+              writerLeaseHeld={workbench.writerLeaseHeld()}
+              lastExternalCommand={workbench.lastExternalCommand()}
+              theme={mode()}
+              labels={{
+                title: t("wbTermTitle"),
+                leaseWriter: t("wbLeaseWriter"),
+                leaseReadOnly: t("wbLeaseReadOnly"),
+                acquireLease: t("wbAcquireLease"),
+                releaseLease: t("wbReleaseLease"),
+                detach: t("wbDetach"),
+                openExternal: t("wbOpenExternal"),
+                inputPlaceholder: t("wbTermInputPlaceholder"),
+                send: t("wbTermSend"),
+                interrupt: t("wbInterrupt"),
+                externalHint: t("wbTermExternalHint"),
+                idleHint: t("wbTermIdleHint"),
+              }}
+              onAcquireLease={() => workbench.acquireWriterLease(selected()?.session_id)}
+              onReleaseLease={() => { void workbench.releaseWriterLease(); }}
+              onDetach={() => { void workbench.detachTerminal(); }}
+              onOpenExternal={() => { workbench.openExternalTerminal(selected()); }}
+              onInput={(text) => { void workbench.sendTerminalInput(text); }}
+              onResize={(cols, rows) => { void workbench.resizeTerminal(cols, rows); }}
+            />
+          ) : null}
+        </View>
+
+        {/* Right Inspector Drawer (260px) */}
+        <View style={{ width: 250 }} class="gap-2">
+          <Card surface="default" padding="sm" theme={mode()}>
+            <Text class="text-xs font-semibold" style={{ color: nt().textSecondary }}>{t("wbInspectorTitle")}</Text>
+            {selected() ? (
+              <View class="gap-2">
+                <Text class="text-sm font-semibold" style={{ color: nt().textPrimary }}>
+                  {selected()!.title || selected()!.native_id}
+                </Text>
+                <Text class="font-mono text-xs" style={{ color: nt().textMuted }}>{selected()!.session_id}</Text>
+                <View class="flex-row gap-1.5 flex-wrap">
+                  <Badge label={kernelDisplayLabel(selected()!.kernel)} tone="neutral" mono theme={mode()} />
+                  <Badge
+                    label={selected()!.enrollment_mode === "bridged_via_hc" ? "bridged_via_hc" : "direct_enrolled"}
+                    tone="neutral"
+                    mono
+                    theme={mode()}
+                  />
+                  <Badge label={selected()!.exec_status} tone={statusBadgeTone(selected()!.exec_status)} dot theme={mode()} />
+                </View>
+                <View class="gap-1.5 pt-1">
+                  <StdButton
+                    label={t("wbAcquireLease")}
+                    variant="primary"
+                    size="sm"
+                    theme={mode()}
+                    onPress={() => workbench.acquireWriterLease(selected()!.session_id)}
+                  />
+                  <StdButton
+                    label={t("wbOpenExternal")}
+                    variant="secondary"
+                    size="sm"
+                    theme={mode()}
+                    onPress={() => { workbench.openExternalTerminal(selected()); }}
+                  />
+                </View>
+                <View class="gap-1 pt-1">
+                  <Text class="text-xs font-semibold" style={{ color: nt().textSecondary }}>{t("wbAncestryHeading")}</Text>
+                  {workbench.selectedSessionEdges().length ? (
+                    workbench.selectedSessionEdges().map((edge) => (
+                      <Text class="font-mono text-xs" style={{ color: nt().textMuted }}>
+                        {edge.from_node_id} --{edge.edge_kind}--&gt; {edge.to_node_id}
+                      </Text>
+                    ))
+                  ) : (
+                    <Text class="text-xs" style={{ color: nt().textMuted }}>{t("wbNoEdges")}</Text>
+                  )}
+                </View>
+              </View>
+            ) : (
+              <Text class="text-xs" style={{ color: nt().textMuted }}>{t("wbRadarEmpty")}</Text>
+            )}
+          </Card>
+
+          <StdSwitch
+            label={t("wbKillSwitchTitle")}
+            description={t("wbKillSwitchDesc")}
+            checked={paused()}
+            tone="danger"
+            theme={mode()}
+            onChange={(next) => {
+              prefs.setPublishDevice(!next);
+              void store.setKillSwitchViaIpc(next);
+            }}
+          />
+        </View>
+      </View>
     </View>
   );
 }
@@ -405,7 +787,8 @@ function SetupView() {
 
         <View class="gap-2">
           <Text class="text-xs font-semibold" style={{ color: c.secondary }}>{t("chooseDeviceModeLabel")}</Text>
-          <Button
+          <View
+            role="button"
             onPress={() => prefs.setDeviceMode("new")}
             class="p-3 rounded-xl gap-1 items-start"
             style={{
@@ -418,8 +801,9 @@ function SetupView() {
               {prefs.deviceMode() === "new" ? "● " : "○ "}{t("deviceModeNew")}
             </Text>
             <Text class="text-xs" style={{ color: c.muted }}>{t("deviceModeNewDesc")}</Text>
-          </Button>
-          <Button
+          </View>
+          <View
+            role="button"
             onPress={() => prefs.setDeviceMode("existing")}
             class="p-3 rounded-xl gap-1 items-start"
             style={{
@@ -432,7 +816,7 @@ function SetupView() {
               {prefs.deviceMode() === "existing" ? "● " : "○ "}{t("deviceModeExisting")}
             </Text>
             <Text class="text-xs" style={{ color: c.muted }}>{t("deviceModeExistingDesc")}</Text>
-          </Button>
+          </View>
         </View>
 
         <View class="flex-row gap-2 pt-1">
@@ -513,13 +897,13 @@ function SetupView() {
       {flow.step() === 2 ? (
         <View class="gap-2">
           <Text class="text-xs" style={{ color: c.muted }}>{t("folderHint")}</Text>
-          <Button onPress={() => flow.readAllowed.update(value => !value)} class="py-2 items-start">
+          <View role="button" onPress={() => flow.readAllowed.update(value => !value)} class="py-2 items-start">
             <Text class="text-sm" style={{ color: c.onSurface }}>{flow.readAllowed() ? "☑" : "☐"} {t("allowReadLabel")}</Text>
-          </Button>
+          </View>
           {flow.readAllowed() ? (
-            <Button onPress={() => flow.sessionTrust.update(value => !value)} class="py-2 items-start">
+            <View role="button" onPress={() => flow.sessionTrust.update(value => !value)} class="py-2 items-start">
               <Text class="text-sm" style={{ color: c.onSurface }}>{flow.sessionTrust() ? "☑" : "☐"} {t("sessionTrustLabel")}</Text>
-            </Button>
+            </View>
           ) : null}
           <Text class="text-xs" style={{ color: c.muted }}>
             {flow.readAllowed() && flow.sessionTrust()
@@ -672,7 +1056,8 @@ function GuardView() {
       </View>
 
       <View class="flex-row gap-3">
-        <Button
+        <View
+          role="button"
           onPress={() => activeTab.set("permissions")}
           class="flex-1 p-3.5 rounded-xl gap-1 items-start"
           style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
@@ -683,8 +1068,9 @@ function GuardView() {
           <Text class="text-base font-semibold" style={{ color: c.onSurface }}>
             {prefs.language() === "zh-CN" ? `${folderCount()} 个目录` : `${folderCount()} folders`}
           </Text>
-        </Button>
-        <Button
+        </View>
+        <View
+          role="button"
           onPress={() => activeTab.set("agents")}
           class="flex-1 p-3.5 rounded-xl gap-1 items-start"
           style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
@@ -695,7 +1081,7 @@ function GuardView() {
           <Text class="text-base font-semibold" style={{ color: c.onSurface }}>
             {prefs.language() === "zh-CN" ? `${installedAgents()} 个已安装` : `${installedAgents()} installed`}
           </Text>
-        </Button>
+        </View>
       </View>
 
       {cloudDevices().length ? (
@@ -1025,9 +1411,12 @@ function SidebarItem(props: { tab: MainTab; label: string; badgeText?: string })
   const c = pal();
   const selected = () => activeTab() === props.tab;
   return (
-    <Button
-      selected={selected()}
-      onPress={() => activeTab.set(props.tab)}
+    <View
+      role="button"
+      onPress={() => {
+        activeTab.set(props.tab);
+        if (props.tab === "workbench") void workbench.refresh();
+      }}
       class="flex-row justify-between items-center px-3 py-2.5 rounded-lg active:opacity-80"
       style={{
         backgroundColor: selected() ? c.panel : "transparent",
@@ -1039,11 +1428,9 @@ function SidebarItem(props: { tab: MainTab; label: string; badgeText?: string })
         {props.label}
       </Text>
       {props.badgeText ? (
-        <View class="rounded-full px-2 py-0.5" style={{ backgroundColor: c.alert }}>
-          <Text class="text-xs font-semibold" style={{ color: c.onPrimary }}>{props.badgeText}</Text>
-        </View>
+        <Badge label={props.badgeText} tone="alert" theme={prefs.theme()} />
       ) : null}
-    </Button>
+    </View>
   );
 }
 
@@ -1078,7 +1465,7 @@ export function TrayApp() {
 
   effect(() => {
     const c = pal();
-    const reveal = () => { open.set(true); Window.get("mmmux")?.focus(); };
+    const reveal = () => { open.set(true); Window.get("main")?.focus(); };
     const paused = !prefs.publishDevice() || store.killSwitchState() === "engaged";
     Tray.set({
       title: badge()
@@ -1089,6 +1476,7 @@ export function TrayApp() {
       tooltip: badge() ? t("trayApprovalsWaiting") : "mmmux",
       onClick: reveal,
       menu: [
+        { label: t("trayOpenWorkbench"), onSelect: showWorkbench },
         { label: t("trayOpen"), onSelect: reveal },
         {
           label: prefs.publishDevice() ? t("trayPausePublish") : t("trayResumePublish"),
@@ -1108,11 +1496,11 @@ export function TrayApp() {
   const c = pal();
   return (
     <Window
-      id="mmmux"
+      id="main"
       title="MMmux"
       open={open()}
       onOpenChange={event => open.set(event.open)}
-      defaultSize={{ width: 780, height: 580 }}
+      defaultSize={{ width: 1120, height: 720 }}
     >
       <View class="flex-1 flex-row" style={{ backgroundColor: c.surface }}>
         <View
@@ -1127,6 +1515,7 @@ export function TrayApp() {
               </Text>
             </View>
             <View class="gap-1">
+              <SidebarItem tab="workbench" label={t("navWorkbench")} />
               <SidebarItem tab="guard" label={t("navGuard")} badgeText={badge() ? String(badge()) : undefined} />
               <SidebarItem tab="permissions" label={t("navPermissions")} />
               <SidebarItem tab="agents" label={t("navAgents")} />
@@ -1159,6 +1548,7 @@ export function TrayApp() {
 
         <Scroll class="flex-1">
           <View class="p-5">
+            {activeTab() === "workbench" ? <WorkbenchView /> : null}
             {activeTab() === "setup" ? <SetupView /> : null}
             {activeTab() === "guard" ? <GuardView /> : null}
             {activeTab() === "permissions" ? <PermissionsView /> : null}
