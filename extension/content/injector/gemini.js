@@ -305,8 +305,270 @@ class GeminiAdapter extends BaseAdapter {
     return null;
   }
 
+  _isNonConnectorResourceElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const getAttr = (name) => (typeof el.getAttribute === "function" ? el.getAttribute(name) : null);
+    const RESOURCE_TAG_RE = /^(?:NOTEBOOK-CHIP|FILE-CHIP|SOURCE-CHIP|DRIVE-CHIP|GEM-CHIP|ATTACHMENT-CHIP|NOTEBOOK-ITEM|UPLOADED-FILE|KNOWLEDGE-SOURCE-CHIP)$/;
+    const RESOURCE_TYPE_ATTRS = [
+      "data-item-type",
+      "data-resource-type",
+      "data-source-type",
+      "data-entity-type",
+      "data-chip-type",
+      "data-mention-type",
+      "data-mention-kind",
+      "data-category",
+      "data-kind",
+      "data-type",
+    ];
+    const RESOURCE_ID_ATTRS = [
+      "data-notebook-id",
+      "data-file-id",
+      "data-drive-id",
+      "data-gem-id",
+      "data-source-id",
+    ];
+    const RESOURCE_TYPE_RE = /(?:^|[^a-z])(?:notebook|notebooks|google[-_]?drive|drive|file|files|attachment|attachments|knowledge|source|sources|document|doc|pdf|gem|gems)(?:[^a-z]|$)/i;
+    const RESOURCE_CLASS_RE = /(?:^|[^a-z])(?:notebook|notebooks|google[-_]?drive|drive[-_]?(?:file|item|chip|icon|option)|file[-_]?(?:chip|item|icon|attachment|option)|attachment[-_]?(?:chip|item|option)|knowledge[-_]?(?:source|chip|base|option)|source[-_]?(?:chip|item|pill|option)|gem[-_]?(?:chip|item|icon|option))|(?:^|[-_\s])(?:notebook|notebooks)(?:[-_\s]|$)/i;
+    const RESOURCE_HREF_RE = /(?:^|\/)notebooks?(?:\/|$|\?)|drive\.google\.com|docs\.google\.com|(?:^|\/)gems?(?:\/|$|\?)/i;
+    const RESOURCE_ICON_RE = /(?:^|[_-])(?:book|books|menu_book|auto_stories|library_books|notebook|description|article|draft|insert_drive_file|drive_file|drive_folder|drive_pdf|folder|folder_open|attach_file|attachment|sticky_note|sticky_note_2|note|docs|topic|diamond|snippet_folder|source_notes|newsstand)(?:$|[_-])/i;
+    const RESOURCE_TEXT_RE = /\b(?:notebook|notebooks|google\s+drive|drive\s+file|knowledge\s+base|knowledge\s+source|notebook\s+source|source\s+file|file\s+attachment|uploaded\s+file|gem|gems)\b|(?:笔记本|云端硬盘|知识库|上传的文件|文件附件|来源文件|附件|ノートブック|ドキュメント|ソース|ファイル)/i;
+    const RESOURCE_BADGE_EXACT_RE = /^(?:notebook|notebooks|drive|google\s+drive|file|files|attachment|source|sources|document|doc|pdf|gem|gems|笔记本|文档|文件|附件|来源|知识库|ノートブック|ファイル|ソース|ドキュメント)$/i;
+
+    const inspectNode = (node) => {
+      if (!node || node.nodeType !== 1) return false;
+      const ng = (name) => (typeof node.getAttribute === "function" ? node.getAttribute(name) : null);
+      const tag = String(node.tagName || "").toUpperCase();
+      if (RESOURCE_TAG_RE.test(tag)) return true;
+      for (const attr of RESOURCE_ID_ATTRS) {
+        if (String(ng(attr) || "").trim()) return true;
+      }
+      for (const attr of RESOURCE_TYPE_ATTRS) {
+        const val = String(ng(attr) || "").trim();
+        if (val && RESOURCE_TYPE_RE.test(val)) return true;
+      }
+      for (const attr of ["href", "data-href", "data-url"]) {
+        const val = String(ng(attr) || "").trim();
+        if (val && RESOURCE_HREF_RE.test(val)) return true;
+      }
+      const cls = String(ng("class") || node.className || "");
+      if (cls && RESOURCE_CLASS_RE.test(cls)) return true;
+      for (const attr of ["fonticon", "data-icon", "data-mat-icon-name"]) {
+        const val = String(ng(attr) || "").trim();
+        if (val && RESOURCE_ICON_RE.test(val)) return true;
+      }
+      if (tag === "MAT-ICON") {
+        const iconText = String(node.textContent || "").replace(/\s+/g, " ").trim();
+        if (iconText && RESOURCE_ICON_RE.test(iconText)) return true;
+      }
+      if (tag === "IMG") {
+        const alt = String(ng("alt") || "").trim();
+        const src = String(ng("src") || "").trim();
+        if (alt && RESOURCE_TEXT_RE.test(alt)) return true;
+        if (src && /(?:notebook|drive_icon|drive\.google|docs\.google)/i.test(src)) return true;
+      }
+      for (const attr of ["aria-label", "title", "aria-description", "data-subtitle", "data-description"]) {
+        const val = String(ng(attr) || "").replace(/\s+/g, " ").trim();
+        if (val && RESOURCE_TEXT_RE.test(val)) return true;
+      }
+      return false;
+    };
+
+    if (inspectNode(el)) return true;
+    if (typeof el.querySelectorAll === "function") {
+      const descendants = el.querySelectorAll(
+        "notebook-chip, file-chip, source-chip, drive-chip, gem-chip, attachment-chip, mat-icon, img, [data-notebook-id], [data-file-id], [data-drive-id], [data-gem-id], [data-source-id], [data-item-type], [data-resource-type], [data-source-type], [data-entity-type], [data-chip-type], [data-mention-type], [data-mention-kind], [data-category], [data-kind], [data-type], [data-icon], [data-mat-icon-name], [fonticon], [href], [data-href], [data-url], [aria-label], [title], [data-subtitle], [data-description], span, div, small, p",
+      );
+      for (const child of descendants) {
+        if (inspectNode(child)) return true;
+        const cTag = String(child?.tagName || "").toUpperCase();
+        if (cTag === "SPAN" || cTag === "DIV" || cTag === "SMALL" || cTag === "P") {
+          const ownText = String(child?.textContent || "")
+            .replace(/[\u200b-\u200d\u2060\uFEFF]/g, "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (ownText && ownText.length <= 48 && RESOURCE_BADGE_EXACT_RE.test(ownText)) {
+            return true;
+          }
+        }
+      }
+    }
+    const ownAria = String(getAttr("aria-label") || "").replace(/\s+/g, " ").trim();
+    if (ownAria && RESOURCE_TEXT_RE.test(ownAria)) return true;
+    return false;
+  }
+
+  _hasNonConnectorResourceAncestor(el, stopAt = null) {
+    const STOP_TAGS = new Set(["BODY", "HTML", "INPUT-AREA-V2", "USER-QUERY", "MODEL-RESPONSE"]);
+    let cur = el?.parentElement || null;
+    let depth = 0;
+    while (cur && depth < 3) {
+      if (stopAt && cur === stopAt) break;
+      const tag = String(cur.tagName || "").toUpperCase();
+      if (STOP_TAGS.has(tag)) break;
+      const ce = String(cur.getAttribute?.("contenteditable") || "").trim().toLowerCase();
+      if (ce === "true") break;
+      const cls = String(cur.getAttribute?.("class") || cur.className || "");
+      if (/\binput-area-container\b/i.test(cls)) break;
+      if (this._isNonConnectorResourceElement(cur)) return true;
+      cur = cur.parentElement || null;
+      depth += 1;
+    }
+    return false;
+  }
+
+  _isExplicitConnectorElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (this._isNonConnectorResourceElement(el)) return false;
+    const CONNECTOR_TAG_RE = /^(?:EXTENSION-OPTION|CONNECTOR-OPTION|TOOL-OPTION|APP-OPTION|EXTENSION-CHIP|CONNECTOR-CHIP|TOOL-CHIP|MCP-CHIP|APP-CHIP)$/;
+    const CONNECTOR_ID_ATTRS = ["data-extension-id", "data-tool-id", "data-connector-id", "data-app-id", "app-mention-name"];
+    const CONNECTOR_TYPE_ATTRS = [
+      "data-item-type",
+      "data-resource-type",
+      "data-source-type",
+      "data-entity-type",
+      "data-chip-type",
+      "data-mention-type",
+      "data-mention-kind",
+      "data-category",
+      "data-kind",
+      "data-type",
+    ];
+    const CONNECTOR_TYPE_RE = /(?:^|[^a-z])(?:extension|extensions|connector|connectors|tool|tools|mcp|app|apps|plugin|plugins|integration|integrations)(?:[^a-z]|$)/i;
+    const CONNECTOR_CLASS_RE = /(?:^|[^a-z])(?:extension|connector|mcp|tool-option|tool-chip|app-mention|app-chip|app-option|inline-mention|inline-selection-pill)(?:[^a-z]|$)/i;
+    const CONNECTOR_ICON_RE = /(?:^|[_-])(?:extension|extensions|extension_on|cable|hub|api|webhook|integration_instructions|build|handyman|power|bolt|plug|plugin|apps|terminal|code_blocks|settings_input_component|mcp)(?:$|[_-])/i;
+    const CONNECTOR_TEXT_RE = /\b(?:extension|extensions|connector|connectors|mcp|mcp\s+server|tool|tools|connected\s+app|integration|plugin)\b|(?:扩展程序|连接器|应用|工具|插件|拡張機能|コネクタ|アプリ|ツール)/i;
+    const CONNECTOR_BADGE_EXACT_RE = /^(?:extension|extensions|connector|connectors|mcp|mcp\s+server|tool|tools|app|connected\s+app|integration|plugin|扩展程序|连接器|应用|工具|插件|拡張機能|コネクタ|アプリ|ツール)$/i;
+
+    const inspectNode = (node) => {
+      if (!node || node.nodeType !== 1) return false;
+      const ng = (name) => (typeof node.getAttribute === "function" ? node.getAttribute(name) : null);
+      const tag = String(node.tagName || "").toUpperCase();
+      if (CONNECTOR_TAG_RE.test(tag)) return true;
+      for (const attr of CONNECTOR_ID_ATTRS) {
+        if (String(ng(attr) || "").trim()) return true;
+      }
+      for (const attr of CONNECTOR_TYPE_ATTRS) {
+        const val = String(ng(attr) || "").trim();
+        if (val && CONNECTOR_TYPE_RE.test(val)) return true;
+      }
+      const cls = String(ng("class") || node.className || "");
+      if (cls && CONNECTOR_CLASS_RE.test(cls)) return true;
+      for (const attr of ["fonticon", "data-icon", "data-mat-icon-name"]) {
+        const val = String(ng(attr) || "").trim();
+        if (val && CONNECTOR_ICON_RE.test(val)) return true;
+      }
+      if (tag === "MAT-ICON") {
+        const iconText = String(node.textContent || "").replace(/\s+/g, " ").trim();
+        if (iconText && CONNECTOR_ICON_RE.test(iconText)) return true;
+      }
+      for (const attr of ["aria-label", "title", "aria-description", "data-subtitle", "data-description"]) {
+        const val = String(ng(attr) || "").replace(/\s+/g, " ").trim();
+        if (val && CONNECTOR_TEXT_RE.test(val)) return true;
+      }
+      return false;
+    };
+
+    if (inspectNode(el)) return true;
+    if (typeof el.querySelectorAll === "function") {
+      const descendants = el.querySelectorAll(
+        "mat-icon, [data-extension-id], [data-tool-id], [data-connector-id], [data-app-id], [app-mention-name], [data-item-type], [data-resource-type], [data-source-type], [data-entity-type], [data-chip-type], [data-mention-type], [data-mention-kind], [data-category], [data-kind], [data-type], [data-icon], [data-mat-icon-name], [fonticon], [aria-label], [title], [data-subtitle], [data-description], span, div, small, p",
+      );
+      for (const child of descendants) {
+        if (inspectNode(child)) return true;
+        const cTag = String(child?.tagName || "").toUpperCase();
+        if (cTag === "SPAN" || cTag === "DIV" || cTag === "SMALL" || cTag === "P") {
+          const ownText = String(child?.textContent || "")
+            .replace(/[\u200b-\u200d\u2060\uFEFF]/g, "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (ownText && ownText.length <= 48 && CONNECTOR_BADGE_EXACT_RE.test(ownText)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  _extractCandidateRawLabel(el, wantedLower) {
+    const clean = (s) => String(s || "").replace(/[\u200b-\u200d\u2060\uFEFF]/g, "").replace(/\s+/g, " ").trim().replace(/^@+/, "");
+    const nodes = [el, ...(el?.querySelectorAll?.("[data-keyword], [data-value], [app-mention-name]") || [])];
+    for (const n of nodes) {
+      for (const attr of ["data-keyword", "data-value", "app-mention-name"]) {
+        const val = clean(n?.getAttribute?.(attr));
+        if (val && val.toLowerCase() === wantedLower) return val;
+      }
+    }
+    const labelNodes = [...(el?.querySelectorAll?.("span, div, button, strong, b") || []), el];
+    let best = "";
+    for (const n of labelNodes) {
+      if (!n) continue;
+      const val = clean(n.textContent);
+      if (val && val.toLowerCase() === wantedLower) {
+        best = val;
+        if (!n.children || n.children.length === 0) return val;
+      }
+    }
+    return best;
+  }
+
+  isNotebookContextActive() {
+    try {
+      const path = String(
+        (typeof window !== "undefined" && window?.location?.pathname)
+        || (typeof location !== "undefined" && location?.pathname)
+        || "",
+      );
+      if (/(?:^|\/)(?:u\/\d+\/)?notebooks?(?:\/|$)/i.test(path)) return true;
+    } catch (_) {}
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return false;
+    const selector = [
+      "notebook-panel",
+      "notebook-drawer",
+      "notebook-sidebar",
+      "notebook-sources",
+      "notebook-context",
+      "notebook-header",
+      "[data-notebook-id]",
+      "[data-notebook-panel]",
+      "[data-notebook-context]",
+      '[data-test-id*="notebook" i]',
+      '[data-testid*="notebook" i]',
+      '[class*="notebook-panel" i]',
+      '[class*="notebook-drawer" i]',
+      '[class*="notebook-sidebar" i]',
+      '[class*="notebook-sources" i]',
+      '[class*="notebook-header" i]',
+      '[class*="notebook-context" i]',
+      '[aria-label*="Notebook sources" i]',
+      '[aria-label*="Notebook" i]',
+      '[aria-label*="笔记本"]',
+      '[aria-label*="ノートブック"]',
+    ].join(", ");
+    let nodes = [];
+    try {
+      nodes = [...document.querySelectorAll(selector)];
+    } catch (_) {
+      return false;
+    }
+    for (const el of nodes) {
+      if (!el || el.isConnected === false || !this.elementVisible(el)) continue;
+      if (typeof el.closest === "function") {
+        if (el.closest('.cdk-overlay-pane, mat-autocomplete-panel, [role="listbox"], [role="menu"]')) continue;
+        if (el.closest('nav, [role="navigation"], bard-sidenav, side-navigation-v2, conversations-list')) continue;
+      }
+      const tag = String(el.tagName || "").toUpperCase();
+      if (tag === "A" && el.getAttribute?.("href") && !el.getAttribute?.("data-notebook-id")) continue;
+      return true;
+    }
+    return false;
+  }
+
   _extractVerifiedChipKeyword(el) {
     if (!el || el.nodeType !== 1) return null;
+    if (this._isNonConnectorResourceElement(el)) return null;
+    if (this._hasNonConnectorResourceAncestor(el)) return null;
     const getAttr = (name) => (typeof el.getAttribute === "function" ? el.getAttribute(name) : null);
     if (String(getAttr("contenteditable") || "").trim().toLowerCase() === "true") return null;
     const attrKeys = [
@@ -403,9 +665,11 @@ class GeminiAdapter extends BaseAdapter {
         if (!el || (typeof input.contains === "function" && input.contains(el))) continue;
         if (!this.elementVisible(el)) continue;
         if (typeof this.isSendButton === "function" && this.isSendButton(el)) continue;
+        if (this._isNonConnectorResourceElement(el)) continue;
+        if (this._hasNonConnectorResourceAncestor(el, scope)) continue;
         const aria = String(el.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
         const text = String(el.textContent || "").replace(/\s+/g, " ").trim();
-        if (/(?:stop|send|发送|停止|mic|microphone|voice|语音|麦克风|upload|attach|上传|附件|add file|open upload)/i.test(aria)) {
+        if (/(?:stop|send|发送|停止|mic|microphone|voice|语音|麦克风|upload|attach|上传|附件|add file|open upload|notebook|笔记本|ノートブック|drive|云端硬盘|knowledge|知识库|source|来源|\bfile\b|文件|\bgems?\b)/i.test(aria)) {
           continue;
         }
         const exactMatch = aria.match(/^(?:@?(mmmux|herdr)|(?:remove|取消选择|移除|unselect)\s+@?(mmmux|herdr))$/i)
@@ -527,12 +791,33 @@ class GeminiAdapter extends BaseAdapter {
     return topContainers.length === 1 ? topContainers[0] : null;
   }
 
-  getComposerAppCandidates(keyword) {
+  inspectComposerAppCandidates(keyword) {
     const wanted = String(keyword || "").trim().toLowerCase();
+    const notebookLocked = this.isNotebookContextActive();
     const input = this.getInputEl();
-    if (!wanted || !input) return [];
+    if (!wanted || !input) {
+      return {
+        candidates: [],
+        rawMatchCount: 0,
+        connectorCount: 0,
+        blockedResourceCount: 0,
+        ambiguousRemainingCount: 0,
+        maskedByNotebook: false,
+        notebookLocked,
+      };
+    }
     const popup = this.getComposerOwnedPopup(input);
-    if (!popup) return [];
+    if (!popup) {
+      return {
+        candidates: [],
+        rawMatchCount: 0,
+        connectorCount: 0,
+        blockedResourceCount: 0,
+        ambiguousRemainingCount: 0,
+        maskedByNotebook: false,
+        notebookLocked,
+      };
+    }
     const optionSelector = '[role="option"], mat-option, [role="menuitem"], button, [role="button"]';
     const seen = new Set();
     const matches = [];
@@ -561,7 +846,61 @@ class GeminiAdapter extends BaseAdapter {
     }
     // Collapse nested clickable wrappers (e.g. <mat-option><button>MMmux</button></mat-option>)
     // to their outermost option element so a single menu row is not treated as ambiguous.
-    return matches.filter((el) => !matches.some((other) => other !== el && other.contains?.(el)));
+    const collapsed = matches.filter((el) => !matches.some((other) => other !== el && other.contains?.(el)));
+    const nonResource = [];
+    let blockedResourceCount = 0;
+    for (const el of collapsed) {
+      if (this._isNonConnectorResourceElement(el)) {
+        blockedResourceCount += 1;
+        continue;
+      }
+      nonResource.push(el);
+    }
+    const explicitConnectors = nonResource.filter((el) => this._isExplicitConnectorElement(el));
+    let narrowed = explicitConnectors.length > 0 ? explicitConnectors : nonResource;
+    const ambiguousRemainingCount = narrowed.length;
+    if (narrowed.length > 1) {
+      const canonicalExact = wanted === "mmmux"
+        ? "Mmmux"
+        : (wanted === "herdr" ? "Herdr" : null);
+      if (canonicalExact) {
+        const exactCaseMatches = narrowed.filter((el) => this._extractCandidateRawLabel(el, wanted) === canonicalExact);
+        if (exactCaseMatches.length > 0) narrowed = exactCaseMatches;
+      }
+    }
+    return {
+      candidates: narrowed,
+      rawMatchCount: collapsed.length,
+      connectorCount: explicitConnectors.length,
+      blockedResourceCount,
+      ambiguousRemainingCount,
+      maskedByNotebook: narrowed.length === 0 && blockedResourceCount > 0,
+      notebookLocked,
+    };
+  }
+
+  getComposerAppCandidates(keyword) {
+    return this.inspectComposerAppCandidates(keyword).candidates;
+  }
+
+  describeComposerAppSearch(keyword) {
+    const wanted = String(keyword || "").trim().toLowerCase();
+    const input = this.getInputEl();
+    const inspection = this.inspectComposerAppCandidates(wanted);
+    return {
+      composer_found: Boolean(input),
+      document_has_focus: typeof document?.hasFocus === "function" ? document.hasFocus() : false,
+      document_visible: typeof document !== "undefined" ? document.visibilityState === "visible" : false,
+      composer_focused: Boolean(input && typeof document !== "undefined" && (input === document.activeElement || input.contains?.(document.activeElement))),
+      composer_owned_popup_visible: Boolean(input && this.getComposerOwnedPopup(input)),
+      raw_match_count: inspection.rawMatchCount,
+      connector_count: inspection.connectorCount,
+      blocked_resource_count: inspection.blockedResourceCount,
+      candidate_count: inspection.candidates.length,
+      masked_by_notebook: inspection.maskedByNotebook,
+      notebook_locked: inspection.notebookLocked,
+      selected_apps: this.getSelectedComposerApps(),
+    };
   }
 
   getComposerAppSuggestionButtons(keyword) {

@@ -472,6 +472,8 @@
   "cc_page_auto_label": "Auto",
   "cc_page_auto_aria": "Toggle Auto continuation for current conversation",
   "cc_page_diag_reg_blocked": "Registration blocked: {reason}",
+  "cc_page_diag_connector_masked_by_notebook": "A same-name Notebook is masking @Mmmux; close the Notebook panel or switch to a regular chat.",
+  "cc_page_diag_notebook_locked": "Notebook mode is blocking @Mmmux connector; close the right Notebook panel or switch to a regular chat.",
   "cc_page_diag_wake_failed": "Last wake not delivered: {reason}",
   "cc_native_host_setup_title": "Local bridge not installed",
   "cc_native_host_setup_hint": "Run this command in your terminal to connect Control Center to local mmmuxd, then retry.",

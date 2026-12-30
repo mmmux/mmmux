@@ -521,6 +521,11 @@ function renderPageContext(state) {
       helpText = t("cc_page_diag_reg_blocked", {
         reason: String(diag.registration.reason || diag.registration.status || "unknown"),
       });
+    } else if (diag?.connector?.ok === false && diag.connector.reason === "connector-masked-by-notebook") {
+      helpText = t("cc_page_diag_connector_masked_by_notebook");
+    } else if (diag?.connector?.ok === false
+      && (diag.connector.reason === "notebook-context-blocks-connector" || diag.connector.notebookLocked === true)) {
+      helpText = t("cc_page_diag_notebook_locked");
     } else if (diag?.lastWake?.ok === false) {
       helpText = t("cc_page_diag_wake_failed", {
         reason: String(diag.lastWake.reason || diag.lastWake.error || diag.lastWake.blocked || "unknown"),

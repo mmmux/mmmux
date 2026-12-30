@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.24";
+const H2W_CONTENT_VERSION = "26.1228.25";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -1996,6 +1996,7 @@ function normalizeHerdrMentionAlias(value) {
         }
       }
       let candidates = [];
+      let lastInspection = null;
       const searchDeadline = Date.now() + 3000;
       do {
         await wait(100);
@@ -2003,7 +2004,12 @@ function normalizeHerdrMentionAlias(value) {
         if (!waitCandidateCheck.ok) {
           return { ok: false, error: waitCandidateCheck.reason || 'browser_dispatch_account_mismatch' };
         }
-        candidates = ADAPTER.getComposerAppCandidates(app);
+        if (typeof ADAPTER.inspectComposerAppCandidates === 'function') {
+          lastInspection = ADAPTER.inspectComposerAppCandidates(app);
+          candidates = Array.isArray(lastInspection?.candidates) ? lastInspection.candidates : [];
+        } else {
+          candidates = ADAPTER.getComposerAppCandidates(app);
+        }
         if (!candidates.length && typeof ADAPTER.getComposerAppSuggestionButtons === 'function') {
           candidates = ADAPTER.getComposerAppSuggestionButtons(app)
             .filter((button) => !suggestionBaseline.has(button));
@@ -2017,10 +2023,31 @@ function normalizeHerdrMentionAlias(value) {
         : null);
       if (candidates.length !== 1) {
         const probe = probeAppSearch();
+        const maskedByNotebook = candidates.length === 0
+          && (probe?.masked_by_notebook === true || lastInspection?.maskedByNotebook === true);
+        const notebookLocked = candidates.length === 0
+          && (probe?.notebook_locked === true || lastInspection?.notebookLocked === true);
+        const errCode = candidates.length
+          ? 'required-app-ambiguous'
+          : (maskedByNotebook
+            ? 'connector-masked-by-notebook'
+            : (notebookLocked ? 'notebook-context-blocks-connector' : 'required-app-not-found'));
+        if (typeof reportConnectorDiagnostic === 'function'
+            && (maskedByNotebook || notebookLocked)) {
+          const diagConvKey = typeof ADAPTER.getConversationKey === 'function'
+            ? ADAPTER.getConversationKey()
+            : location.href;
+          reportConnectorDiagnostic(diagConvKey, {
+            ok: false,
+            reason: errCode,
+            notebookLocked: Boolean(probe?.notebook_locked ?? lastInspection?.notebookLocked),
+            blockedResourceCount: Number(probe?.blocked_resource_count ?? lastInspection?.blockedResourceCount ?? 0),
+          }, { force: true });
+        }
         if (searchInserted) await clearAutomationSearch(app);
         return {
           ok: false,
-          error: candidates.length ? 'required-app-ambiguous' : 'required-app-not-found',
+          error: errCode,
           app_selection_probe: probe ? {
             ...probe,
             // Fixed-vocabulary outcome of the trusted key path.
@@ -2066,7 +2093,19 @@ function normalizeHerdrMentionAlias(value) {
       return { ok: false, error: finalAppCheck.reason || 'browser_dispatch_account_mismatch' };
     }
     const selected = ADAPTER.getSelectedComposerApps();
-    return { ok: requested.every((app) => selected.includes(app)), apps: selected };
+    const allSelected = requested.every((app) => selected.includes(app));
+    if (allSelected && typeof reportConnectorDiagnostic === 'function') {
+      const diagConvKey = typeof ADAPTER.getConversationKey === 'function'
+        ? ADAPTER.getConversationKey()
+        : location.href;
+      reportConnectorDiagnostic(diagConvKey, {
+        ok: true,
+        reason: null,
+        notebookLocked: Boolean(typeof ADAPTER.isNotebookContextActive === 'function' && ADAPTER.isNotebookContextActive()),
+        blockedResourceCount: 0,
+      }, { force: true });
+    }
+    return { ok: allSelected, apps: selected };
   }
 
   function captureSubmitAckBaseline(sendButton = null, options = {}) {
@@ -8397,6 +8436,37 @@ function normalizeHerdrMentionAlias(value) {
     }, delayMs);
   }
 
+  const connectorDiagSentAt = new Map();
+  function reportConnectorDiagnostic(convKey, { ok = true, reason = null, notebookLocked = false, blockedResourceCount = 0 } = {}, { force = false } = {}) {
+    if (!convKey || typeof chrome === "undefined" || typeof chrome?.runtime?.sendMessage !== "function") return;
+    const reasonStr = reason ? String(reason) : null;
+    const throttleKey = `${convKey}|${ok ? "ok" : "err"}|${reasonStr || ""}|${notebookLocked ? "nb" : "no"}`;
+    const now = Date.now();
+    if (!force) {
+      const lastAt = connectorDiagSentAt.get(throttleKey) || 0;
+      if (now - lastAt < REG_DIAG_THROTTLE_MS) return;
+    }
+    connectorDiagSentAt.delete(throttleKey);
+    connectorDiagSentAt.set(throttleKey, now);
+    while (connectorDiagSentAt.size > 64) connectorDiagSentAt.delete(connectorDiagSentAt.keys().next().value);
+    try {
+      chrome.runtime.sendMessage({
+        type: "h2w_report_connector_diag",
+        convKey,
+        site: ADAPTER?.name || null,
+        connector: {
+          at: now,
+          ok: Boolean(ok),
+          reason: reasonStr,
+          notebookLocked: Boolean(notebookLocked),
+          blockedResourceCount: Number.isFinite(Number(blockedResourceCount)) ? Math.max(0, Math.trunc(Number(blockedResourceCount))) : 0,
+        },
+      }, () => {
+        void chrome.runtime?.lastError;
+      });
+    } catch (_) {}
+  }
+
   function reportRegistrationDiagnostic(convKey, { ok = false, status = null, reason = null, observation = null } = {}) {
     if (!convKey || typeof chrome === "undefined" || typeof chrome?.runtime?.sendMessage !== "function") return;
     const statusStr = status ? String(status) : null;
@@ -8712,6 +8782,18 @@ function normalizeHerdrMentionAlias(value) {
         ? response.mmmux_app_keyword.trim().toLowerCase()
         : null;
       registeredConversationBound = response?.bound === true;
+      if (ADAPTER.name === "gemini"
+          && typeof ADAPTER.isNotebookContextActive === "function"
+          && ADAPTER.isNotebookContextActive()
+          && !(typeof ADAPTER.getSelectedComposerApps === "function" && ADAPTER.getSelectedComposerApps().includes("mmmux"))
+          && typeof reportConnectorDiagnostic === "function") {
+        reportConnectorDiagnostic(convKey, {
+          ok: false,
+          reason: "notebook-context-blocks-connector",
+          notebookLocked: true,
+          blockedResourceCount: 0,
+        });
+      }
       if (typeof syncAutomationPermissionWatch === "function") syncAutomationPermissionWatch();
       restoreBrowserResultAssignment(response?.browser_pending_dispatch);
       if (changed) {
@@ -10820,8 +10902,23 @@ function normalizeHerdrMentionAlias(value) {
     if (ADAPTER.getComposerTextWithoutAppPills() !== "") return;
     const selected = ADAPTER.getSelectedComposerApps();
     if (selected.includes("mmmux") || selected.includes("herdr")) return;
+    const notebookLocked = typeof ADAPTER.isNotebookContextActive === "function"
+      && ADAPTER.isNotebookContextActive();
+    const convKey = typeof ADAPTER.getConversationKey === "function"
+      ? (ADAPTER.getConversationKey() || location.href)
+      : location.href;
     const turnKey = currentAutoMountTurnKey();
-    if (autoMountedTurnKeys.has(turnKey)) return;
+    if (autoMountedTurnKeys.has(turnKey)) {
+      if (notebookLocked && typeof reportConnectorDiagnostic === "function") {
+        reportConnectorDiagnostic(convKey, {
+          ok: false,
+          reason: "notebook-context-blocks-connector",
+          notebookLocked: true,
+          blockedResourceCount: 0,
+        });
+      }
+      return;
+    }
     autoMountedTurnKeys.add(turnKey);
     if (autoMountedTurnKeys.size > 64) {
       const oldest = autoMountedTurnKeys.values().next().value;
@@ -10829,7 +10926,17 @@ function normalizeHerdrMentionAlias(value) {
     }
     autoMountMmmuxInFlight = true;
     try {
-      await ensureRequiredComposerApps(["mmmux"]);
+      const res = await ensureRequiredComposerApps(["mmmux"]);
+      if (!res?.ok && notebookLocked && typeof reportConnectorDiagnostic === "function") {
+        reportConnectorDiagnostic(convKey, {
+          ok: false,
+          reason: res?.error === "connector-masked-by-notebook"
+            ? "connector-masked-by-notebook"
+            : "notebook-context-blocks-connector",
+          notebookLocked: true,
+          blockedResourceCount: Number(res?.app_selection_probe?.blocked_resource_count || 0),
+        });
+      }
     } catch (_) {
       // Non-fatal: leave composer clean if @MMmux is unavailable on this account.
     } finally {

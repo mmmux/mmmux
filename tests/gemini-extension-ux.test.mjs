@@ -126,7 +126,20 @@ function makeNode({ tag = "div", text = "", attrs = {}, children = [], visible =
 
 function matchesSelector(el, sel) {
   if (!el || el.nodeType !== 1) return false;
-  const tokens = String(sel).trim().split(/\s+/);
+  const tokens = [];
+  let buf = "";
+  let bracketDepth = 0;
+  for (const ch of String(sel).trim()) {
+    if (ch === "[") bracketDepth += 1;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth -= 1;
+    if (/\s/.test(ch) && bracketDepth === 0) {
+      if (buf) tokens.push(buf);
+      buf = "";
+    } else {
+      buf += ch;
+    }
+  }
+  if (buf) tokens.push(buf);
   if (tokens.length > 1) {
     if (!matchesSimple(el, tokens[tokens.length - 1])) return false;
     let cur = el.parentElement;
@@ -165,12 +178,20 @@ function matchesSimple(el, compound) {
         if (!el.hasAttribute(body.trim())) return false;
       } else {
         const attr = body.slice(0, eq).replace(/\*$/, "").trim();
-        const val = body.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
+        let rawVal = body.slice(eq + 1).trim();
+        let caseInsensitive = false;
+        if (/\s+i$/i.test(rawVal)) {
+          caseInsensitive = true;
+          rawVal = rawVal.replace(/\s+i$/i, "").trim();
+        }
+        const val = rawVal.replace(/^["']|["']$/g, "");
         const actual = el.getAttribute(attr);
         if (actual == null) return false;
+        const aStr = caseInsensitive ? String(actual).toLowerCase() : String(actual);
+        const vStr = caseInsensitive ? val.toLowerCase() : val;
         if (body[eq - 1] === "*") {
-          if (!String(actual).includes(val)) return false;
-        } else if (String(actual) !== val) {
+          if (!aStr.includes(vStr)) return false;
+        } else if (aStr !== vStr) {
           return false;
         }
       }
@@ -2340,3 +2361,211 @@ test("user never gets stale instructions replayed after wake from sleep | Given 
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(delivered.length, 0);
 });
+
+test("user skips same-name MMmux Notebook option and selects @Mmmux connector | Given @ autocomplete popup listing MMmux Notebook first and Mmmux Connector second or two unannotated MMmux vs Mmmux rows | When GeminiAdapter.inspectComposerAppCandidates and getComposerAppCandidates run | Then Notebook row is skipped, connector row is returned uniquely, and exact-case Mmmux breaks ties", () => {
+  const { adapter, doc } = loadGeminiRuntime({ url: "https://gemini.google.com/app/regularchat1234" });
+  const editor = makeNode({ tag: "div", attrs: { contenteditable: "true" }, text: "@mmmux" });
+  doc.activeElement = editor;
+  adapter.getInputEl = () => editor;
+  adapter.elementVisible = () => true;
+  adapter.getComposerTextWithoutAppPills = () => "@mmmux";
+
+  // Case 1: Notebook first + explicit Connector second.
+  const nbIcon = makeNode({ tag: "mat-icon", attrs: { fonticon: "menu_book" } });
+  const nbSubtitle = makeNode({ tag: "span", attrs: { class: "option-subtitle" }, text: "Notebook" });
+  const nbOpt = makeNode({
+    tag: "mat-option",
+    attrs: { role: "option", class: "notebook-option" },
+    children: [nbIcon, makeNode({ tag: "span", text: "MMmux" }), nbSubtitle],
+  });
+  const connIcon = makeNode({ tag: "mat-icon", attrs: { fonticon: "extension" } });
+  const connSubtitle = makeNode({ tag: "span", attrs: { class: "option-subtitle" }, text: "Extension" });
+  const connOpt = makeNode({
+    tag: "mat-option",
+    attrs: { role: "option", "data-extension-id": "mmmux" },
+    children: [connIcon, makeNode({ tag: "span", text: "Mmmux" }), connSubtitle],
+  });
+  const popup1 = makeNode({ tag: "div", attrs: { role: "listbox" }, children: [nbOpt, connOpt] });
+  adapter.getComposerOwnedPopup = () => popup1;
+
+  const res1 = adapter.inspectComposerAppCandidates("mmmux");
+  assert.equal(res1.rawMatchCount, 2);
+  assert.equal(res1.blockedResourceCount, 1);
+  assert.equal(res1.connectorCount, 1);
+  assert.equal(res1.maskedByNotebook, false);
+  assert.deepEqual([...res1.candidates], [connOpt]);
+  assert.deepEqual([...adapter.getComposerAppCandidates("mmmux")], [connOpt]);
+
+  // Case 2: Unannotated MMmux vs exact-case Mmmux -> exact-case Mmmux preferred.
+  const upperOpt = makeNode({ tag: "mat-option", attrs: { role: "option" }, children: [makeNode({ tag: "span", text: "MMmux" })] });
+  const exactOpt = makeNode({ tag: "mat-option", attrs: { role: "option" }, children: [makeNode({ tag: "span", text: "Mmmux" })] });
+  const popup2 = makeNode({ tag: "div", attrs: { role: "listbox" }, children: [upperOpt, exactOpt] });
+  adapter.getComposerOwnedPopup = () => popup2;
+
+  assert.deepEqual([...adapter.getComposerAppCandidates("mmmux")], [exactOpt]);
+});
+
+test("user never clicks a Notebook-only @MMmux option and sees connector-masked diagnostic in Side Panel | Given @ autocomplete popup containing only MMmux Notebook option | When GeminiAdapter.inspectComposerAppCandidates, background recordWakeDiagnostic, and control-center renderPageContext execute | Then candidates is empty, maskedByNotebook is true, zero-plaintext connector-masked-by-notebook is persisted, and Side Panel renders localized guidance", async () => {
+  const { adapter, doc } = loadGeminiRuntime({ url: "https://gemini.google.com/u/1/app/cf27d19e03a95aff" });
+  const editor = makeNode({ tag: "div", attrs: { contenteditable: "true" }, text: "@mmmux" });
+  doc.activeElement = editor;
+  adapter.getInputEl = () => editor;
+  adapter.elementVisible = () => true;
+  adapter.getComposerTextWithoutAppPills = () => "@mmmux";
+
+  const nbOpt = makeNode({
+    tag: "mat-option",
+    attrs: { role: "option", "data-notebook-id": "3df8f10c-0000-0000-0000-000000000000", "aria-label": "MMmux Notebook" },
+    children: [makeNode({ tag: "span", text: "MMmux" }), makeNode({ tag: "span", text: "笔记本" })],
+  });
+  const popup = makeNode({ tag: "div", attrs: { role: "listbox" }, children: [nbOpt] });
+  adapter.getComposerOwnedPopup = () => popup;
+
+  const inspect = adapter.inspectComposerAppCandidates("mmmux");
+  assert.deepEqual([...inspect.candidates], []);
+  assert.equal(inspect.blockedResourceCount, 1);
+  assert.equal(inspect.maskedByNotebook, true);
+  assert.deepEqual([...adapter.getComposerAppCandidates("mmmux")], []);
+  const probe = adapter.describeComposerAppSearch("mmmux");
+  assert.equal(probe.masked_by_notebook, true);
+  assert.equal(probe.blocked_resource_count, 1);
+  assert.equal(JSON.stringify(probe).includes("3df8f10c"), false);
+
+  // Verify wake.js maps masked_by_notebook to connector-masked-by-notebook and reports diagnostic.
+  const wakeSource = readFileSync(new URL("../extension/content/wake.js", import.meta.url), "utf8");
+  assert.match(wakeSource, /'connector-masked-by-notebook'/);
+  assert.match(wakeSource, /h2w_report_connector_diag/);
+
+  // Verify background.js persists zero-plaintext connector diagnostic and preserves masked over generic locked within 60s.
+  const bgSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const start = bgSource.indexOf("let wakeDiagnosticsCache = null;");
+  const end = bgSource.indexOf("\nfunction rememberConversationNudgeState(", start);
+  assert.ok(start > 0 && end > start);
+  const store = {};
+  const bgCtx = {
+    WAKE_DIAGNOSTICS_STORAGE_KEY: "h2wWakeDiagnosticsV1",
+    WAKE_DIAGNOSTICS_MAX_KEYS: 32,
+    URL, Date, Math, Number, String, Boolean, Object, Array, Promise,
+    chrome: { storage: { local: { get: async (k) => ({ [k]: store[k] }), set: async (obj) => { Object.assign(store, obj); } } } },
+  };
+  vm.createContext(bgCtx);
+  vm.runInContext(`${bgSource.slice(start, end)}\nthis.recordWakeDiagnostic = recordWakeDiagnostic; this.getWakeDiagnosticForConv = getWakeDiagnosticForConv;`, bgCtx);
+  const rawUrl = "https://gemini.google.com/u/1/app/cf27d19e03a95aff?secret=xyz";
+  await bgCtx.recordWakeDiagnostic(rawUrl, {
+    site: "gemini",
+    tabId: 12,
+    connector: { at: 10000, ok: false, reason: "connector-masked-by-notebook", notebookLocked: true, blockedResourceCount: 1, notebookTitle: "PRIVATE TITLE" },
+  });
+  await bgCtx.recordWakeDiagnostic(rawUrl, {
+    site: "gemini",
+    tabId: 12,
+    connector: { at: 15000, ok: false, reason: "notebook-context-blocks-connector", notebookLocked: true, blockedResourceCount: 0 },
+  });
+  const saved = await bgCtx.getWakeDiagnosticForConv("https://gemini.google.com/u/1/app/cf27d19e03a95aff");
+  assert.equal(saved.connector.reason, "connector-masked-by-notebook");
+  assert.equal(saved.connector.blockedResourceCount, 1);
+  assert.equal(JSON.stringify(store).includes("PRIVATE TITLE"), false);
+  assert.equal(JSON.stringify(store).includes("secret=xyz"), false);
+
+  await bgCtx.recordWakeDiagnostic(rawUrl, {
+    site: "gemini",
+    tabId: 12,
+    connector: { at: 20000, ok: true, reason: null, notebookLocked: false, blockedResourceCount: 0 },
+  });
+  const cleared = await bgCtx.getWakeDiagnosticForConv("https://gemini.google.com/u/1/app/cf27d19e03a95aff");
+  assert.equal(cleared.connector.ok, true);
+  assert.equal(cleared.connector.reason, null);
+  assert.match(bgSource, /msg\?\.type === "h2w_report_connector_diag"/);
+
+  // Verify Side Panel renders localized guidance across en/zh/ja.
+  const ccSource = readFileSync(new URL("../extension/control-center.js", import.meta.url), "utf8");
+  assert.match(ccSource, /cc_page_diag_connector_masked_by_notebook/);
+  for (const lang of ["en", "zh", "ja"]) {
+    const loc = JSON.parse(readFileSync(new URL(`../extension/locales/${lang}.json`, import.meta.url), "utf8"));
+    assert.ok(loc.cc_page_diag_connector_masked_by_notebook?.includes("@Mmmux"), `locale ${lang}`);
+  }
+});
+
+test("user does not mistake a mounted MMmux Notebook chip for the @Mmmux connector | Given Gemini composer containing Notebook inline chip and Notebook toolbar chip vs real connector pill | When GeminiAdapter.getSelectedComposerApps runs | Then Notebook chips return empty while real @Mmmux connector pill returns mmmux", () => {
+  const { adapter } = loadGeminiRuntime({ url: "https://gemini.google.com/app/regularchat5678" });
+  adapter.elementVisible = () => true;
+  adapter.isSendButton = () => false;
+
+  // 1. Inline Notebook chip + toolbar Notebook button inside input-area-v2.
+  const inlineNbChip = makeNode({
+    tag: "mat-chip",
+    attrs: { contenteditable: "false", class: "notebook-chip", "data-notebook-id": "nb-1" },
+    text: "MMmux",
+  });
+  const inlineDriveChip = makeNode({
+    tag: "span",
+    attrs: { contenteditable: "false", class: "ql-mention" },
+    children: [makeNode({ tag: "mat-icon", attrs: { fonticon: "insert_drive_file" } }), makeNode({ tag: "span", text: "MMmux" })],
+  });
+  const nbToolbarBtn = makeNode({
+    tag: "button",
+    attrs: { "aria-label": "Remove MMmux Notebook" },
+    text: "MMmux",
+  });
+  const nbSourceWrap = makeNode({
+    tag: "div",
+    attrs: { class: "notebook-sources" },
+    children: [makeNode({ tag: "button", attrs: { "aria-label": "Remove MMmux" }, text: "MMmux" })],
+  });
+  const editorWithNb = makeNode({
+    tag: "div",
+    attrs: { contenteditable: "true" },
+    children: [inlineNbChip, inlineDriveChip],
+  });
+  const scopeWithNb = makeNode({
+    tag: "input-area-v2",
+    children: [editorWithNb, nbToolbarBtn, nbSourceWrap],
+  });
+  adapter.getInputEl = () => editorWithNb;
+  adapter.getComposerScope = () => scopeWithNb;
+  assert.deepEqual([...adapter.getSelectedComposerApps()], []);
+
+  // 2. Real @Mmmux connector chip still resolves ["mmmux"].
+  const realChip = makeNode({
+    tag: "span",
+    attrs: { contenteditable: "false", class: "ql-mention", "data-extension-id": "mmmux", "data-keyword": "mmmux" },
+    children: [makeNode({ tag: "mat-icon", attrs: { fonticon: "extension" } }), makeNode({ tag: "span", text: "Mmmux" })],
+  });
+  const editorWithConn = makeNode({
+    tag: "div",
+    attrs: { contenteditable: "true" },
+    children: [realChip],
+  });
+  const scopeWithConn = makeNode({ tag: "input-area-v2", children: [editorWithConn] });
+  adapter.getInputEl = () => editorWithConn;
+  adapter.getComposerScope = () => scopeWithConn;
+  assert.deepEqual([...adapter.getSelectedComposerApps()], ["mmmux"]);
+});
+
+test("user sees Notebook mode blocking hint when Gemini is in a Notebook route or drawer context | Given /notebooks/... URL or visible Notebook panel outside navigation rail | When GeminiAdapter.isNotebookContextActive runs and control-center renders notebook-context-blocks-connector | Then isNotebookContextActive returns true and Side Panel renders cc_page_diag_notebook_locked across en/zh/ja", () => {
+  // 1. URL /notebooks/<id> context.
+  const nbUrlRt = loadGeminiRuntime({ url: "https://gemini.google.com/u/1/notebooks/3df8f10c-1234" });
+  nbUrlRt.adapter.elementVisible = () => true;
+  assert.equal(nbUrlRt.adapter.isNotebookContextActive(), true);
+
+  // 2. Regular chat URL with no notebook panel -> false.
+  const chatRt = loadGeminiRuntime({ url: "https://gemini.google.com/app/regularchat9999" });
+  chatRt.adapter.elementVisible = () => true;
+  assert.equal(chatRt.adapter.isNotebookContextActive(), false);
+
+  // 3. Regular chat URL with visible Notebook drawer -> true.
+  const nbPanel = makeNode({ tag: "aside", attrs: { class: "notebook-panel", "aria-label": "Notebook sources" } });
+  chatRt.root.appendChild(nbPanel);
+  assert.equal(chatRt.adapter.isNotebookContextActive(), true);
+
+  // 4. Control Center rendering and locales.
+  const ccSource = readFileSync(new URL("../extension/control-center.js", import.meta.url), "utf8");
+  assert.match(ccSource, /notebook-context-blocks-connector/);
+  assert.match(ccSource, /cc_page_diag_notebook_locked/);
+  for (const lang of ["en", "zh", "ja"]) {
+    const loc = JSON.parse(readFileSync(new URL(`../extension/locales/${lang}.json`, import.meta.url), "utf8"));
+    assert.ok(loc.cc_page_diag_notebook_locked?.includes("Notebook"), `locale ${lang}`);
+    assert.ok(loc.cc_page_diag_notebook_locked?.includes("@Mmmux"), `locale ${lang}`);
+  }
+});
+
