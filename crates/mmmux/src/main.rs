@@ -50,6 +50,20 @@ async fn main() -> ExitCode {
             print!("{text}");
             return ExitCode::SUCCESS;
         }
+        if mmmux::cli_fallback::is_fallback_subcommand(first) {
+            return match mmmux::cli_fallback::run_fallback_cli(&args).await {
+                Ok(out) => {
+                    if !out.is_empty() {
+                        println!("{out}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("mm {first}: {err}");
+                    ExitCode::from(err.exit_code)
+                }
+            };
+        }
         #[cfg(unix)]
         if first == "login" {
             return match mmmux::cloud_client::run_login(&args[1..]) {
@@ -152,6 +166,14 @@ fn render_main_help() -> String {
          \tmmmuxd serve [--local-only] [--socket-dir <dir>] [--workspace <path>]\n\
          \tmmmuxd serve --cloud [--socket-dir <dir>] [--workspace <path>] [--allow-exec]\n\
          \n\
+         Fallback CLI (works with zero external multiplexers):\n\
+         \tmm doctor [--json] [--fix]\n\
+         \tmm runtime <check|install|upgrade|adopt> ...\n\
+         \tmm exec [--workspace <dir>] [--timeout <sec>] [--json] -- <cmd> [args...]\n\
+         \tmm command <start|list|read|kill> ...\n\
+         \tmm skill <list|load|install|sync> ...\n\
+         \tmm ls | mm spawn | mm send | mm wait | mm stop | mm graph [--format tree|json|dot]\n\
+         \n\
          AI self-check & onboarding:\n\
          \tmm status --json && mm computers --json && mm native-host status --json\n\
          \tmm mcp --print-config    # Claude Code, Codex, Cursor, Mira & remote OAuth templates\n\
@@ -236,7 +258,7 @@ fn render_subcommand_help(cmd: &str) -> Option<String> {
              \t{}\n",
             mmmux::cloud_client::LOGIN_USAGE
         ),
-        _ => return None,
+        other => return mmmux::cli_fallback::render_fallback_help(other),
     };
     Some(text)
 }
