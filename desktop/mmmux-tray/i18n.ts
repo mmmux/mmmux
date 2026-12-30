@@ -1,40 +1,5 @@
 export type Language = "zh-CN" | "en";
-export type ThemeMode = "light" | "dark";
-
-export const porcelainTheme = {
-  light: {
-    surface: "#f4f7f5",
-    chrome: "#ebf1ee",
-    panel: "#ffffff",
-    raised: "#eaf1ee",
-    border: "#d8e3de",
-    onSurface: "#10201b",
-    secondary: "#385249",
-    muted: "#5b726a",
-    primary: "#087f5b",
-    onPrimary: "#ffffff",
-    done: "#16a34a",
-    warn: "#d97706",
-    alert: "#dc2626",
-  },
-  dark: {
-    surface: "#0a1512",
-    chrome: "#0e1d18",
-    panel: "#10201b",
-    raised: "#162a24",
-    border: "#223b33",
-    onSurface: "#edf5f1",
-    secondary: "#b8ccc4",
-    muted: "#7e9990",
-    primary: "#2fbf8f",
-    onPrimary: "#0a1512",
-    done: "#3ecf8e",
-    warn: "#f2a33c",
-    alert: "#ff6b6b",
-  },
-} as const;
-
-export type Palette = (typeof porcelainTheme)[ThemeMode];
+export { neutralTokens, porcelainTheme, type Palette, type ThemeMode } from "./ui/tokens";
 
 export const messages = {
   "zh-CN": {

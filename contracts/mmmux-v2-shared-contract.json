@@ -373,5 +373,82 @@
     "error_code": "full_access_consent_required",
     "revoked_on_kill_switch": true,
     "revoked_on_revoke_all_trust": true
+  },
+  "design_tokens": {
+    "version": "2.2.0-neutral",
+    "status_soft_max_opacity": 0.1,
+    "brand_green_usage": "primary_cta_and_active_indicator_only",
+    "light": {
+      "canvas": "#f5f6f7",
+      "chrome": "#eef0f2",
+      "surface": "#ffffff",
+      "raised": "#f0f2f4",
+      "raised-hover": "#e6e9ec",
+      "border-subtle": "rgba(17, 24, 39, 0.08)",
+      "border-strong": "rgba(17, 24, 39, 0.16)",
+      "input-edge": "#d1d5db",
+      "text-primary": "#111315",
+      "text-secondary": "#525860",
+      "text-muted": "#7a828c",
+      "brand-primary": "#087f5b",
+      "brand-primary-hover": "#066a4c",
+      "brand-on-primary": "#ffffff",
+      "accent": "#2563eb",
+      "accent-soft": "rgba(37, 99, 235, 0.08)",
+      "logo": [
+        "#2563eb",
+        "#0891b2",
+        "#0d9488",
+        "#16a34a"
+      ]
+    },
+    "dark": {
+      "canvas": "#0e1012",
+      "chrome": "#14171a",
+      "surface": "#181b1f",
+      "raised": "#20242a",
+      "raised-hover": "#282d35",
+      "border-subtle": "rgba(255, 255, 255, 0.08)",
+      "border-strong": "rgba(255, 255, 255, 0.16)",
+      "input-edge": "#2f353f",
+      "text-primary": "#f3f4f6",
+      "text-secondary": "#9ca3af",
+      "text-muted": "#6b7280",
+      "brand-primary": "#2fbf8f",
+      "brand-primary-hover": "#3ad19f",
+      "brand-on-primary": "#0b1210",
+      "accent": "#6ea8ff",
+      "accent-soft": "rgba(110, 168, 255, 0.10)",
+      "logo": [
+        "#6ea8ff",
+        "#38bdf8",
+        "#2dd4bf",
+        "#3ecf8e"
+      ]
+    },
+    "status": {
+      "light": {
+        "working": "#087f5b",
+        "working-soft": "rgba(8, 127, 91, 0.08)",
+        "done": "#16a34a",
+        "done-soft": "rgba(22, 163, 74, 0.08)",
+        "blocked": "#b45309",
+        "blocked-amber": "#f2a33c",
+        "blocked-soft": "rgba(180, 83, 9, 0.09)",
+        "alert": "#dc2626",
+        "alert-soft": "rgba(220, 38, 38, 0.08)"
+      },
+      "dark": {
+        "working": "#2fbf8f",
+        "working-soft": "rgba(47, 191, 143, 0.10)",
+        "done": "#3ecf8e",
+        "done-soft": "rgba(62, 207, 142, 0.10)",
+        "blocked": "#f2a33c",
+        "blocked-amber": "#f2a33c",
+        "blocked-soft": "rgba(242, 163, 60, 0.10)",
+        "alert": "#ff6b6b",
+        "alert-soft": "rgba(255, 107, 107, 0.10)"
+      }
+    }
   }
 }
