@@ -3549,10 +3549,22 @@ impl HostV2Runtime {
                 }
             }
         } else {
+            let mut compiled_with_caller = compiled;
+            if let Some(params_obj) = compiled_with_caller
+                .get_mut("params")
+                .and_then(Value::as_object_mut)
+            {
+                params_obj.insert("caller_principal".to_owned(), json!(caller_principal));
+            }
             let (_cancel_tx, cancel_rx) = watch::channel(false);
             normalize_to_bare_tool_result(
-                execute_local_sandboxed_mcp_tool_with_proof(compiled, self, exec_proof, cancel_rx)
-                    .await,
+                execute_local_sandboxed_mcp_tool_with_proof(
+                    compiled_with_caller,
+                    self,
+                    exec_proof,
+                    cancel_rx,
+                )
+                .await,
             )
         };
         if let Some(ref key) = active_dedupe_key {
@@ -7445,7 +7457,303 @@ fn execute_mmmux_methods_tool() -> Value {
     })
 }
 
-fn execute_mmmux_since_tool(args: &Value, runtime: &HostV2Runtime) -> Value {
+fn configured_default_spawn_kernel() -> Option<mmmux_core::session_kernel::KernelKind> {
+    let dir = default_mmmux_config_dir().ok()?;
+    let raw = std::fs::read_to_string(dir.join("config.toml")).ok()?;
+    let mut in_runtime = false;
+    for line in raw.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_runtime = trimmed == "[runtime]";
+            continue;
+        }
+        if !in_runtime {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "default_spawn_kernel"
+        {
+            let clean = v.trim().trim_matches('"').trim_matches('\'');
+            if clean.eq_ignore_ascii_case("auto") || clean.is_empty() {
+                return None;
+            }
+            return mmmux_core::session_kernel::KernelKind::parse(clean);
+        }
+    }
+    None
+}
+
+fn kernel_to_task_channel(
+    kernel: mmmux_core::session_kernel::KernelKind,
+) -> mmmux_proto::orchestration::TaskChannelKind {
+    use mmmux_core::session_kernel::KernelKind;
+    use mmmux_proto::orchestration::TaskChannelKind;
+    match kernel {
+        KernelKind::HerdrCore => TaskChannelKind::Hc,
+        KernelKind::Rex => TaskChannelKind::Rex,
+        KernelKind::Tmux => TaskChannelKind::Tmux,
+        KernelKind::MmNative => TaskChannelKind::MmNative,
+    }
+}
+
+fn sanitize_caller_node_id(
+    raw: Option<&str>,
+) -> (String, mmmux_core::event_ledger::SessionNodeKind) {
+    use mmmux_core::event_ledger::SessionNodeKind;
+    if let Some(caller) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean: String = caller
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            .take(64)
+            .collect();
+        if !clean.is_empty() {
+            return (format!("mcp:{clean}"), SessionNodeKind::OnlineBot);
+        }
+    }
+    ("mcp:local_stdio".to_owned(), SessionNodeKind::LocalBot)
+}
+
+fn record_controlled_by_edge(
+    runtime: &HostV2Runtime,
+    caller_principal: Option<&str>,
+    target_session_id: &str,
+) {
+    use mmmux_core::event_ledger::{
+        SessionEdgeKind, SessionEdgeRecord, SessionNodeKind, generate_uuid_v7,
+    };
+    let (from_node_id, from_node_kind) = sanitize_caller_node_id(caller_principal);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let edge = SessionEdgeRecord {
+        edge_id: generate_uuid_v7(now_ms),
+        from_node_id,
+        from_node_kind,
+        to_node_id: target_session_id.to_owned(),
+        to_node_kind: SessionNodeKind::Session,
+        edge_kind: SessionEdgeKind::ControlledBy,
+        metadata_json: Some(json!({ "source": "mcp" }).to_string()),
+        created_at_ms: now_ms,
+        last_active_at_ms: now_ms,
+    };
+    let _ = runtime.ipc_state.upsert_graph_edge(edge);
+}
+
+fn map_kernel_exec_status(
+    lifecycle_state: &str,
+    exec_status: &str,
+) -> mmmux_proto::orchestration::TaskExecutionStatus {
+    use mmmux_proto::orchestration::TaskExecutionStatus;
+    let converged =
+        mmmux_core::session_kernel::converge_ended_exec_status(lifecycle_state, exec_status);
+    match converged.as_str() {
+        "working" | "running" | "active" => TaskExecutionStatus::Working,
+        "blocked" | "needs_input" | "waiting_approval" => TaskExecutionStatus::Blocked,
+        "done" | "completed" | "settled" => TaskExecutionStatus::Done,
+        "failed" | "error" => TaskExecutionStatus::Failed,
+        _ => TaskExecutionStatus::Idle,
+    }
+}
+
+fn map_kernel_status_confidence(
+    conf: mmmux_core::session_kernel::KernelStatusConfidence,
+) -> mmmux_proto::orchestration::StatusConfidence {
+    use mmmux_core::session_kernel::KernelStatusConfidence;
+    use mmmux_proto::orchestration::StatusConfidence;
+    match conf {
+        KernelStatusConfidence::Native => StatusConfidence::Exact,
+        KernelStatusConfidence::Heuristic => StatusConfidence::Inferred,
+    }
+}
+
+/// Refresh non-`hc` kernel sessions (`tmux`, `rex`, `mm_native`) into
+/// `SqliteEventLedger`, `task_wait`, loopback SSE, wake-hook, and cloud uplift.
+pub async fn refresh_kernel_transitions(runtime: &HostV2Runtime) {
+    use mmmux_core::session_kernel::KernelKind;
+    let sessions = runtime.kernel_registry.list_all_sessions().await;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    if let Ok(mut mon) = runtime.hc_monitor.lock() {
+        for snap in sessions {
+            if snap.kernel == KernelKind::HerdrCore {
+                continue;
+            }
+            let channel = kernel_to_task_channel(snap.kernel);
+            let status = map_kernel_exec_status(&snap.lifecycle_state, &snap.exec_status);
+            let confidence = map_kernel_status_confidence(snap.status_confidence);
+            let summary = snap
+                .compact_summary
+                .as_deref()
+                .or(snap.title.as_deref())
+                .map(|s| mmmux_core::secret_redactor::redact_and_truncate_summary(s).0)
+                .filter(|s| !s.is_empty());
+            let sample = mmmux_core::channel_adapter::ChannelSample {
+                task_id: snap.session_id.to_string(),
+                parent_session: snap.parent_session_id.as_ref().map(|p| p.to_string()),
+                turn_id: None,
+                dispatch_id: None,
+                status,
+                confidence,
+                foreground_is_shell: is_shell_agent(snap.agent_kind.as_deref()),
+                prompt_visible: matches!(
+                    status,
+                    mmmux_proto::orchestration::TaskExecutionStatus::Idle
+                        | mmmux_proto::orchestration::TaskExecutionStatus::Done
+                ),
+                last_activity_ms: snap.updated_at_ms.max(now_ms),
+                session_file_mtime_ms: None,
+                raw_summary: summary,
+            };
+            let id_hash = snap
+                .session_id
+                .as_str()
+                .bytes()
+                .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
+            let event_id = format!(
+                "01944200-0000-7000-8001-{:012x}",
+                (now_ms ^ id_hash ^ (status as u64).wrapping_mul(193)) & 0xffff_ffff_ffff
+            );
+            if let Some(ev) =
+                mon.observe(channel, snap.session_id.as_str(), &sample, now_ms, event_id)
+            {
+                let _ = runtime.ipc_state.publish_local_task_event(ev);
+            }
+        }
+    }
+}
+
+fn kernel_session_public_json(s: &mmmux_core::session_kernel::KernelSessionSnapshot) -> Value {
+    let converged =
+        mmmux_core::session_kernel::converge_ended_exec_status(&s.lifecycle_state, &s.exec_status);
+    let safe_title = s
+        .title
+        .as_deref()
+        .map(|t| mmmux_core::secret_redactor::redact_and_truncate_summary(t).0);
+    let safe_summary = s
+        .compact_summary
+        .as_deref()
+        .map(|m| mmmux_core::secret_redactor::redact_and_truncate_summary(m).0);
+    json!({
+        "address": s.session_id.as_str(),
+        "session_id": s.session_id.as_str(),
+        "kernel": s.kernel.as_str(),
+        "native_id": s.native_id,
+        "name": safe_title,
+        "title": safe_title,
+        "agent": s.agent_kind,
+        "agent_kind": s.agent_kind,
+        "cwd": s.cwd,
+        "lifecycle_state": s.lifecycle_state,
+        "status": converged,
+        "exec_status": converged,
+        "status_confidence": s.status_confidence.as_str(),
+        "compact_summary": safe_summary,
+        "enrollment_mode": s.enrollment_mode.as_str(),
+        "parent_session_id": s.parent_session_id.as_ref().map(|p| p.as_str()),
+    })
+}
+
+async fn resolve_kernel_session_target(
+    runtime: &HostV2Runtime,
+    hint: &str,
+) -> Result<mmmux_core::session_kernel::CanonicalSessionId, (String, String)> {
+    use mmmux_core::session_kernel::{CanonicalSessionId, KernelKind};
+    let trimmed = hint.trim().strip_prefix("task_").unwrap_or(hint.trim());
+    if trimmed.is_empty() {
+        return Err(("invalid_params".to_owned(), "empty target".to_owned()));
+    }
+    // Explicit `<kernel>:<native_id>` addressing.
+    if let Some((prefix, _rest)) = trimmed.split_once(':')
+        && let Some(kind) = KernelKind::parse(prefix)
+    {
+        let sid = CanonicalSessionId::parse(trimmed)
+            .map_err(|e| ("invalid_params".to_owned(), e.to_string()))?;
+        if kind == KernelKind::HerdrCore
+            && let Ok(hc) = discover_hc_adapter(runtime)
+            && let Ok(snap) = hc.ls_json()
+            && let Some(addr) = resolve_hc_terminal_address(&snap.terminals, sid.native_id())
+        {
+            return CanonicalSessionId::new(KernelKind::HerdrCore, &addr)
+                .map_err(|e| ("internal_error".to_owned(), e.to_string()));
+        }
+        if runtime.kernel_registry.get_session(&sid).await.is_some() {
+            return Ok(sid);
+        }
+        return Err((
+            "target_not_found".to_owned(),
+            format!("session '{trimmed}' not found"),
+        ));
+    }
+
+    // Bare hint compatibility: check hc terminals first, then active non-hc sessions.
+    if let Ok(hc) = discover_hc_adapter(runtime)
+        && let Ok(snap) = hc.ls_json()
+        && let Some(addr) = resolve_hc_terminal_address(&snap.terminals, trimmed)
+    {
+        return CanonicalSessionId::new(KernelKind::HerdrCore, &addr)
+            .map_err(|e| ("internal_error".to_owned(), e.to_string()));
+    }
+    let all = runtime.kernel_registry.list_all_sessions().await;
+    if let Some(found) = all.iter().find(|s| {
+        !matches!(s.lifecycle_state.as_str(), "ended" | "destroyed")
+            && (s.session_id.as_str() == trimmed
+                || s.native_id == trimmed
+                || s.title.as_deref() == Some(trimmed))
+    }) {
+        return Ok(found.session_id.clone());
+    }
+    if let Some(found) = all.iter().find(|s| {
+        s.session_id.as_str() == trimmed
+            || s.native_id == trimmed
+            || s.title.as_deref() == Some(trimmed)
+    }) {
+        return Ok(found.session_id.clone());
+    }
+    Err((
+        "target_not_found".to_owned(),
+        format!("terminal '{trimmed}' not found"),
+    ))
+}
+
+fn emit_working_dispatch_event(
+    runtime: &HostV2Runtime,
+    channel: mmmux_proto::orchestration::TaskChannelKind,
+    target_id: &str,
+    prompt: &str,
+) {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    if let Ok(mut mon) = runtime.hc_monitor.lock() {
+        let (summary, _sha) = mmmux_core::secret_redactor::redact_and_truncate_summary(prompt);
+        let sample = mmmux_core::channel_adapter::ChannelSample {
+            task_id: target_id.to_owned(),
+            parent_session: None,
+            turn_id: None,
+            dispatch_id: Some(format!("disp_{now_ms}")),
+            status: mmmux_proto::orchestration::TaskExecutionStatus::Working,
+            confidence: mmmux_proto::orchestration::StatusConfidence::Exact,
+            foreground_is_shell: false,
+            prompt_visible: false,
+            last_activity_ms: now_ms,
+            session_file_mtime_ms: None,
+            raw_summary: Some(summary),
+        };
+        let event_id = format!(
+            "01944200-0000-7000-8002-{:012x}",
+            (now_ms.wrapping_add(1)) & 0xffff_ffff_ffff
+        );
+        if let Some(ev) = mon.observe(channel, target_id, &sample, now_ms, event_id) {
+            let _ = runtime.ipc_state.publish_local_task_event(ev);
+        }
+    }
+}
+
+async fn execute_mmmux_since_tool(args: &Value, runtime: &HostV2Runtime) -> Value {
     let since = args.get("since").and_then(Value::as_u64).unwrap_or(0);
     let limit = args
         .get("limit")
@@ -7455,6 +7763,7 @@ fn execute_mmmux_since_tool(args: &Value, runtime: &HostV2Runtime) -> Value {
     let agents = discover_hc_adapter(runtime)
         .map(|hc| refresh_hc_transitions(runtime, &hc))
         .unwrap_or_default();
+    refresh_kernel_transitions(runtime).await;
     let (cursor, has_more, events) = runtime
         .ipc_state
         .query_local_task_events(since, true, None, limit);
@@ -7603,7 +7912,204 @@ fn dispatch_hc_prompt(
     })
 }
 
-fn execute_mmmux_prompt_tool(req_id: Value, args: &Value, runtime: &HostV2Runtime) -> Value {
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_kernel_prompt(
+    req_id: Value,
+    runtime: &HostV2Runtime,
+    caller_principal: Option<&str>,
+    target_hint: Option<&str>,
+    prompt: &str,
+    explicit_kernel: Option<mmmux_core::session_kernel::KernelKind>,
+    spawn_command: Option<Vec<String>>,
+    cwd: Option<PathBuf>,
+    title: Option<String>,
+) -> Value {
+    use mmmux_core::session_kernel::{KernelKind, SpawnSessionRequest};
+
+    // 1. Explicit target routing across all 4 kernels (plus bare hc compatibility).
+    if let Some(hint) = target_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let sid = match resolve_kernel_session_target(runtime, hint).await {
+            Ok(s) => s,
+            Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+        };
+        if sid.kernel() == Some(KernelKind::HerdrCore)
+            && let Ok(hc) = discover_hc_adapter(runtime)
+        {
+            let resp = dispatch_hc_prompt(req_id, runtime, &hc, Some(sid.native_id()), prompt);
+            if resp.get("isError").and_then(Value::as_bool) != Some(true) {
+                record_controlled_by_edge(runtime, caller_principal, sid.as_str());
+            }
+            return resp;
+        }
+        if let Err(e) = runtime.kernel_registry.send_text(&sid, prompt, true).await {
+            return mcp_tool_error(req_id, "dispatch_failed", e.to_string());
+        }
+        let kernel = sid.kernel().unwrap_or(KernelKind::MmNative);
+        emit_working_dispatch_event(
+            runtime,
+            kernel_to_task_channel(kernel),
+            sid.as_str(),
+            prompt,
+        );
+        record_controlled_by_edge(runtime, caller_principal, sid.as_str());
+        let payload = json!({
+            "ok": true,
+            "terminal": sid.as_str(),
+            "session_id": sid.as_str(),
+            "task_id": sid.as_str(),
+            "kernel": kernel.as_str(),
+            "delivery_state": "submitted",
+        });
+        return json!({
+            "content": [{ "type": "text", "text": format!("submitted prompt to {}", sid.as_str()) }],
+            "structuredContent": payload,
+        });
+    }
+
+    // 2. Explicit kernel or command spawn when no target session is specified.
+    if explicit_kernel.is_some() || spawn_command.is_some() {
+        let cmd_supplied = spawn_command.is_some();
+        let command = spawn_command.unwrap_or_else(|| vec!["/bin/sh".to_owned()]);
+        let selected_kernel = explicit_kernel.or_else(configured_default_spawn_kernel);
+        let snap = match runtime
+            .kernel_registry
+            .spawn(
+                selected_kernel,
+                SpawnSessionRequest {
+                    command,
+                    cwd,
+                    parent_session_id: None,
+                    title,
+                    agent_kind: None,
+                    cols: 100,
+                    rows: 30,
+                    extra_env: BTreeMap::new(),
+                },
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => return mcp_tool_error(req_id, "dispatch_failed", e.to_string()),
+        };
+        if !cmd_supplied && !prompt.is_empty() {
+            let _ = runtime
+                .kernel_registry
+                .send_text(&snap.session_id, prompt, true)
+                .await;
+        }
+        emit_working_dispatch_event(
+            runtime,
+            kernel_to_task_channel(snap.kernel),
+            snap.session_id.as_str(),
+            prompt,
+        );
+        record_controlled_by_edge(runtime, caller_principal, snap.session_id.as_str());
+        let payload = json!({
+            "ok": true,
+            "spawned": true,
+            "terminal": snap.session_id.as_str(),
+            "session_id": snap.session_id.as_str(),
+            "task_id": snap.session_id.as_str(),
+            "kernel": snap.kernel.as_str(),
+            "delivery_state": "submitted",
+        });
+        return json!({
+            "content": [{ "type": "text", "text": format!("spawned and dispatched to {}", snap.session_id.as_str()) }],
+            "structuredContent": payload,
+        });
+    }
+
+    // 3. No explicit target: prefer hc when live hc adapter is available.
+    if let Ok(hc) = discover_hc_adapter(runtime) {
+        let resp = dispatch_hc_prompt(req_id, runtime, &hc, None, prompt);
+        if resp.get("isError").and_then(Value::as_bool) != Some(true)
+            && let Some(term) = resp
+                .pointer("/structuredContent/terminal")
+                .and_then(Value::as_str)
+        {
+            let sid = format!("hc:{term}");
+            record_controlled_by_edge(runtime, caller_principal, &sid);
+        }
+        return resp;
+    }
+
+    // 4. Fallback to active non-hc kernel sessions (tmux / rex / mm_native).
+    let active: Vec<mmmux_core::session_kernel::KernelSessionSnapshot> = runtime
+        .kernel_registry
+        .list_all_sessions()
+        .await
+        .into_iter()
+        .filter(|s| {
+            s.kernel != KernelKind::HerdrCore
+                && !matches!(s.lifecycle_state.as_str(), "ended" | "destroyed")
+        })
+        .collect();
+    let ready: Vec<&mmmux_core::session_kernel::KernelSessionSnapshot> = active
+        .iter()
+        .filter(|s| matches!(s.exec_status.as_str(), "idle" | "done"))
+        .collect();
+    if ready.len() == 1 {
+        let sid = ready[0].session_id.clone();
+        let kernel = ready[0].kernel;
+        if let Err(e) = runtime.kernel_registry.send_text(&sid, prompt, true).await {
+            return mcp_tool_error(req_id, "dispatch_failed", e.to_string());
+        }
+        emit_working_dispatch_event(
+            runtime,
+            kernel_to_task_channel(kernel),
+            sid.as_str(),
+            prompt,
+        );
+        record_controlled_by_edge(runtime, caller_principal, sid.as_str());
+        let payload = json!({
+            "ok": true,
+            "terminal": sid.as_str(),
+            "session_id": sid.as_str(),
+            "task_id": sid.as_str(),
+            "kernel": kernel.as_str(),
+            "delivery_state": "submitted",
+        });
+        return json!({
+            "content": [{ "type": "text", "text": format!("submitted prompt to {}", sid.as_str()) }],
+            "structuredContent": payload,
+        });
+    }
+    if !active.is_empty() {
+        let choices: Vec<String> = active
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} [{} / {}]",
+                    s.session_id.as_str(),
+                    s.title.as_deref().unwrap_or("-"),
+                    s.exec_status
+                )
+            })
+            .collect();
+        return mcp_tool_error(
+            req_id,
+            "target_ambiguous",
+            format!(
+                "specify 'target' (<kernel>:<native_id>); idle/done candidates={} | sessions: {}",
+                ready.len(),
+                choices.join(", ")
+            ),
+        );
+    }
+
+    mcp_tool_error(
+        req_id,
+        "backend_unavailable",
+        "no active hc, rex, tmux, or mm_native target session found; pass 'kernel'/'command' to spawn a session",
+    )
+}
+
+async fn execute_mmmux_prompt_tool(
+    req_id: Value,
+    args: &Value,
+    runtime: &HostV2Runtime,
+    caller_principal: Option<&str>,
+) -> Value {
     let Some(prompt) = args
         .get("prompt")
         .and_then(Value::as_str)
@@ -7616,18 +8122,55 @@ fn execute_mmmux_prompt_tool(req_id: Value, args: &Value, runtime: &HostV2Runtim
             "mmmux_prompt requires non-empty prompt",
         );
     };
-    let hc = match discover_hc_adapter(runtime) {
-        Ok(h) => h,
-        Err(e) => return mcp_tool_error(req_id, "backend_unavailable", e),
-    };
     let target_hint = args
         .get("target")
         .or_else(|| args.get("terminal"))
         .and_then(Value::as_str);
-    dispatch_hc_prompt(req_id, runtime, &hc, target_hint, prompt)
+    let explicit_kernel = args
+        .get("kernel")
+        .and_then(Value::as_str)
+        .and_then(mmmux_core::session_kernel::KernelKind::parse);
+    let spawn_command = args
+        .get("command")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+    let cwd = args
+        .get("cwd")
+        .or_else(|| args.get("workspace_path"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let title = args
+        .get("name")
+        .or_else(|| args.get("title"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    dispatch_kernel_prompt(
+        req_id,
+        runtime,
+        caller_principal,
+        target_hint,
+        prompt,
+        explicit_kernel,
+        spawn_command,
+        cwd,
+        title,
+    )
+    .await
 }
 
-fn execute_mmmux_call_tool(req_id: Value, args: &Value, runtime: &HostV2Runtime) -> Value {
+async fn execute_mmmux_call_tool(
+    req_id: Value,
+    args: &Value,
+    runtime: &HostV2Runtime,
+    caller_principal: Option<&str>,
+) -> Value {
+    use mmmux_core::session_kernel::KernelKind;
     let Some(method) = args
         .get("method")
         .and_then(Value::as_str)
@@ -7637,107 +8180,164 @@ fn execute_mmmux_call_tool(req_id: Value, args: &Value, runtime: &HostV2Runtime)
         return mcp_tool_error(req_id, "invalid_params", "mmmux_call requires method");
     };
     let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
-    let hc = match discover_hc_adapter(runtime) {
-        Ok(h) => h,
-        Err(e) => return mcp_tool_error(req_id, "backend_unavailable", e),
-    };
-    let resolve_target = || -> Result<String, Value> {
-        let hint = params
+
+    let resolve_hint = || -> Result<&str, Value> {
+        params
             .get("terminal")
             .or_else(|| params.get("target"))
             .or_else(|| params.get("task_id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.strip_prefix("task_").unwrap_or(s))
             .ok_or_else(|| {
                 mcp_tool_error(
                     req_id.clone(),
                     "invalid_params",
                     format!("{method} requires terminal or target"),
                 )
-            })?;
-        let snap = hc
-            .ls_json()
-            .map_err(|e| mcp_tool_error(req_id.clone(), "backend_unavailable", e))?;
-        resolve_hc_terminal_address(&snap.terminals, hint).ok_or_else(|| {
-            mcp_tool_error(
-                req_id.clone(),
-                "target_not_found",
-                format!("terminal '{hint}' not found"),
-            )
-        })
+            })
     };
 
     match method {
-        "mmmux.terminals.list" => match hc.ls_json() {
-            Ok(snap) => {
-                let machines: Vec<Value> = snap
+        "mmmux.terminals.list" => {
+            let mut machines: Vec<Value> = Vec::new();
+            let mut terminals: Vec<Value> = Vec::new();
+            let include_ended = params
+                .get("include_ended")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Ok(hc) = discover_hc_adapter(runtime)
+                && let Ok(snap) = hc.ls_json()
+            {
+                machines = snap
                     .machines
                     .iter()
                     .map(|m| json!({ "name": m.name, "state": m.state }))
                     .collect();
-                let terminals: Vec<Value> =
-                    snap.terminals.iter().map(hc_terminal_public_json).collect();
-                let payload = json!({ "machines": machines, "terminals": terminals });
-                json!({
-                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
-                    "structuredContent": payload,
-                })
+                terminals.extend(snap.terminals.iter().map(hc_terminal_public_json));
             }
-            Err(e) => mcp_tool_error(req_id, "backend_unavailable", e),
-        },
+            let non_hc = runtime.kernel_registry.list_all_sessions().await;
+            for s in non_hc {
+                if s.kernel == KernelKind::HerdrCore {
+                    continue;
+                }
+                if !include_ended && matches!(s.lifecycle_state.as_str(), "ended" | "destroyed") {
+                    continue;
+                }
+                terminals.push(kernel_session_public_json(&s));
+            }
+            let payload = json!({ "machines": machines, "terminals": terminals });
+            json!({
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
+                "structuredContent": payload,
+            })
+        }
         "mmmux.terminals.get" | "mmmux.agent.task.status" => {
             if method == "mmmux.agent.task.status"
-                && params.get("terminal").is_none()
-                && params.get("target").is_none()
+                && params.get("terminal").and_then(Value::as_str).is_none()
+                && params.get("target").and_then(Value::as_str).is_none()
                 && params.get("task_id").and_then(Value::as_str).is_none()
             {
-                return match hc.ls_json() {
-                    Ok(snap) => {
-                        let terminals: Vec<Value> =
-                            snap.terminals.iter().map(hc_terminal_public_json).collect();
-                        let payload = json!({ "terminals": terminals });
-                        json!({
-                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
-                            "structuredContent": payload,
-                        })
+                let mut terminals: Vec<Value> = Vec::new();
+                if let Ok(hc) = discover_hc_adapter(runtime)
+                    && let Ok(snap) = hc.ls_json()
+                {
+                    terminals.extend(snap.terminals.iter().map(hc_terminal_public_json));
+                }
+                for s in runtime.kernel_registry.list_all_sessions().await {
+                    if s.kernel != KernelKind::HerdrCore
+                        && !matches!(s.lifecycle_state.as_str(), "ended" | "destroyed")
+                    {
+                        terminals.push(kernel_session_public_json(&s));
                     }
-                    Err(e) => mcp_tool_error(req_id, "backend_unavailable", e),
-                };
+                }
+                let payload = json!({ "terminals": terminals });
+                return json!({
+                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
+                    "structuredContent": payload,
+                });
             }
-            let addr = match resolve_target() {
-                Ok(a) => a,
+            let hint = match resolve_hint() {
+                Ok(h) => h,
                 Err(resp) => return resp,
             };
-            match hc.get_json(&addr) {
-                Ok(info) => {
-                    let payload = hc_terminal_public_json(&info);
+            let sid = match resolve_kernel_session_target(runtime, hint).await {
+                Ok(s) => s,
+                Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+            };
+            if sid.kernel() == Some(KernelKind::HerdrCore)
+                && let Ok(hc) = discover_hc_adapter(runtime)
+                && let Ok(info) = hc.get_json(sid.native_id())
+            {
+                let payload = hc_terminal_public_json(&info);
+                return json!({
+                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
+                    "structuredContent": payload,
+                });
+            }
+            match runtime.kernel_registry.get_session(&sid).await {
+                Some(snap) => {
+                    let payload = kernel_session_public_json(&snap);
                     json!({
                         "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
                         "structuredContent": payload,
                     })
                 }
-                Err(e) => mcp_tool_error(req_id, "backend_unavailable", e),
+                None => mcp_tool_error(
+                    req_id,
+                    "target_not_found",
+                    format!("session '{}' not found", sid.as_str()),
+                ),
             }
         }
         "mmmux.terminals.read" => {
-            let addr = match resolve_target() {
-                Ok(a) => a,
+            let hint = match resolve_hint() {
+                Ok(h) => h,
                 Err(resp) => return resp,
             };
+            let sid = match resolve_kernel_session_target(runtime, hint).await {
+                Ok(s) => s,
+                Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+            };
             let lines = params.get("lines").and_then(Value::as_u64).unwrap_or(80) as usize;
-            match hc.read_tail(&addr, lines) {
-                Ok(output) => json!({
-                    "content": [{ "type": "text", "text": output }],
-                    "structuredContent": { "terminal": addr, "output": output },
-                }),
+            let raw_res = if sid.kernel() == Some(KernelKind::HerdrCore)
+                && let Ok(hc) = discover_hc_adapter(runtime)
+            {
+                hc.read_tail(sid.native_id(), lines)
+            } else {
+                runtime
+                    .kernel_registry
+                    .read_tail(&sid, lines)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            match raw_res {
+                Ok(output) => {
+                    let redacted = mmmux_core::secret_redactor::redact_terminal_tail(
+                        &output,
+                        lines.clamp(1, 200),
+                        8192,
+                    );
+                    let terminal_label = if sid.kernel() == Some(KernelKind::HerdrCore) {
+                        sid.native_id()
+                    } else {
+                        sid.as_str()
+                    };
+                    json!({
+                        "content": [{ "type": "text", "text": redacted }],
+                        "structuredContent": {
+                            "terminal": terminal_label,
+                            "session_id": sid.as_str(),
+                            "output": redacted
+                        },
+                    })
+                }
                 Err(e) => mcp_tool_error(req_id, "backend_unavailable", e),
             }
         }
         "mmmux.terminals.send" | "mmmux.agent.task.reply" => {
-            let addr = match resolve_target() {
-                Ok(a) => a,
+            let hint = match resolve_hint() {
+                Ok(h) => h,
                 Err(resp) => return resp,
             };
             let Some(text) = params
@@ -7753,7 +8353,18 @@ fn execute_mmmux_call_tool(req_id: Value, args: &Value, runtime: &HostV2Runtime)
                     format!("{method} requires text or message"),
                 );
             };
-            dispatch_hc_prompt(req_id, runtime, &hc, Some(&addr), text)
+            dispatch_kernel_prompt(
+                req_id,
+                runtime,
+                caller_principal,
+                Some(hint),
+                text,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
         }
         "mmmux.agent.task.dispatch" => {
             let Some(instr) = params
@@ -7779,18 +8390,91 @@ fn execute_mmmux_call_tool(req_id: Value, args: &Value, runtime: &HostV2Runtime)
                         .and_then(Value::as_str)
                         .filter(|a| *a != "auto")
                 });
-            dispatch_hc_prompt(req_id, runtime, &hc, target_hint, instr)
+            let explicit_kernel = params
+                .get("kernel")
+                .and_then(Value::as_str)
+                .and_then(KernelKind::parse);
+            let spawn_command = params
+                .get("command")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            let cwd = params
+                .get("cwd")
+                .or_else(|| params.get("workspace_path"))
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let title = params
+                .get("name")
+                .or_else(|| params.get("title"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            dispatch_kernel_prompt(
+                req_id,
+                runtime,
+                caller_principal,
+                target_hint,
+                instr,
+                explicit_kernel,
+                spawn_command,
+                cwd,
+                title,
+            )
+            .await
         }
         "mmmux.terminals.interrupt" | "mmmux.agent.task.stop" => {
-            let addr = match resolve_target() {
-                Ok(a) => a,
+            let hint = match resolve_hint() {
+                Ok(h) => h,
                 Err(resp) => return resp,
             };
-            match hc.interrupt(&addr) {
-                Ok(()) => json!({
-                    "content": [{ "type": "text", "text": format!("interrupted {addr}") }],
-                    "structuredContent": { "ok": true, "terminal": addr, "interrupted": true },
-                }),
+            let sid = match resolve_kernel_session_target(runtime, hint).await {
+                Ok(s) => s,
+                Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+            };
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let res = if sid.kernel() == Some(KernelKind::HerdrCore)
+                && let Ok(hc) = discover_hc_adapter(runtime)
+            {
+                hc.interrupt(sid.native_id())
+            } else if force && method == "mmmux.agent.task.stop" {
+                runtime
+                    .kernel_registry
+                    .kill(&sid, true)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                runtime
+                    .kernel_registry
+                    .interrupt(&sid)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            match res {
+                Ok(()) => {
+                    record_controlled_by_edge(runtime, caller_principal, sid.as_str());
+                    let terminal_label = if sid.kernel() == Some(KernelKind::HerdrCore) {
+                        sid.native_id()
+                    } else {
+                        sid.as_str()
+                    };
+                    json!({
+                        "content": [{ "type": "text", "text": format!("interrupted {terminal_label}") }],
+                        "structuredContent": {
+                            "ok": true,
+                            "terminal": terminal_label,
+                            "session_id": sid.as_str(),
+                            "interrupted": true
+                        },
+                    })
+                }
                 Err(e) => mcp_tool_error(req_id, "backend_unavailable", e),
             }
         }
@@ -9227,12 +9911,20 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 obj.insert("hc_machines".to_owned(), Value::Array(machines));
                 obj.insert("hc_terminals".to_owned(), Value::Array(terminals));
             }
+            let include_ended = args
+                .get("include_ended")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if let Some(obj) = status.as_object_mut() {
                 let all_kernel_sessions = runtime.kernel_registry.list_all_sessions().await;
                 let filtered_non_hc: Vec<mmmux_core::session_kernel::KernelSessionSnapshot> =
                     all_kernel_sessions
                         .into_iter()
                         .filter(|s| s.kernel != mmmux_core::session_kernel::KernelKind::HerdrCore)
+                        .filter(|s| {
+                            include_ended
+                                || !matches!(s.lifecycle_state.as_str(), "ended" | "destroyed")
+                        })
                         .filter(|s| {
                             if targets.is_empty() {
                                 return true;
@@ -9349,9 +10041,21 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
         }
         "mmmux_skill" => execute_mmmux_skill_tool(req_id, &args),
         "mmmux_methods" => execute_mmmux_methods_tool(),
-        "mmmux_since" => execute_mmmux_since_tool(&args, runtime),
-        "mmmux_prompt" => execute_mmmux_prompt_tool(req_id, &args, runtime),
-        "mmmux_call" => execute_mmmux_call_tool(req_id, &args, runtime),
+        "mmmux_since" => execute_mmmux_since_tool(&args, runtime).await,
+        "mmmux_prompt" => {
+            let caller = compiled
+                .pointer("/params/caller_principal")
+                .or_else(|| args.get("caller_principal"))
+                .and_then(Value::as_str);
+            execute_mmmux_prompt_tool(req_id, &args, runtime, caller).await
+        }
+        "mmmux_call" => {
+            let caller = compiled
+                .pointer("/params/caller_principal")
+                .or_else(|| args.get("caller_principal"))
+                .and_then(Value::as_str);
+            execute_mmmux_call_tool(req_id, &args, runtime, caller).await
+        }
         "mmmux_fs_patch" => {
             #[cfg(unix)]
             {
@@ -10481,6 +11185,7 @@ where
                             })
                             .await;
                         }
+                        refresh_kernel_transitions(&rt_hc).await;
                     }
                 }
             }

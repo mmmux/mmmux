@@ -1204,7 +1204,17 @@ mod sqlite_ffi {
 
         pub fn graph_snapshot(&self) -> Result<SessionGraphSnapshot, String> {
             let cursor = self.max_local_seq()?.max(self.max_session_comm_seq()?);
-            let nodes = self.list_session_nodes(None, None)?;
+            let mut nodes = self.list_session_nodes(None, None)?;
+            for n in &mut nodes {
+                if matches!(n.lifecycle_state.as_str(), "ended" | "destroyed")
+                    && matches!(
+                        n.exec_status.as_str(),
+                        "working" | "running" | "active" | "blocked"
+                    )
+                {
+                    n.exec_status = "done".to_owned();
+                }
+            }
             let edges = self.list_session_edges(None, None)?;
             Ok(SessionGraphSnapshot {
                 cursor,
@@ -1381,7 +1391,17 @@ mod sqlite_ffi {
 
         pub fn graph_snapshot(&self) -> Result<SessionGraphSnapshot, String> {
             let cursor = self.max_local_seq()?.max(self.max_session_comm_seq()?);
-            let nodes = self.list_session_nodes(None, None)?;
+            let mut nodes = self.list_session_nodes(None, None)?;
+            for n in &mut nodes {
+                if matches!(n.lifecycle_state.as_str(), "ended" | "destroyed")
+                    && matches!(
+                        n.exec_status.as_str(),
+                        "working" | "running" | "active" | "blocked"
+                    )
+                {
+                    n.exec_status = "done".to_owned();
+                }
+            }
             let edges = self.list_session_edges(None, None)?;
             Ok(SessionGraphSnapshot {
                 cursor,

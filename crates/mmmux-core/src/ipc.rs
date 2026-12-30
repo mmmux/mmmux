@@ -467,11 +467,11 @@ impl DaemonIpcState {
         list
     }
 
-    async fn handle_graph_snapshot_async(&self, id: Value) -> JsonRpcResponse {
+    async fn handle_graph_snapshot_async(&self, id: Value, params: Value) -> JsonRpcResponse {
         if self.session_registry().is_some() {
             let _ = self.sync_session_registry_to_graph().await;
         }
-        self.handle_graph_snapshot(id)
+        self.handle_graph_snapshot(id, params)
     }
 
     async fn handle_sessions_list_async(&self, id: Value, params: Value) -> JsonRpcResponse {
@@ -485,9 +485,20 @@ impl DaemonIpcState {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let include_ended = params
+            .get("include_ended")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || matches!(
+                state_filter,
+                Some("ended" | "destroyed" | "done" | "failed")
+            );
         let sessions = self.sync_session_registry_to_graph().await;
         let out: Vec<Value> = sessions
             .into_iter()
+            .filter(|s| {
+                include_ended || !matches!(s.lifecycle_state.as_str(), "ended" | "destroyed")
+            })
             .filter(|s| kernel_filter.is_none_or(|k| s.kernel.as_str() == k))
             .filter(|s| {
                 let Some(sf) = state_filter else {
@@ -503,6 +514,10 @@ impl DaemonIpcState {
                 }
             })
             .map(|s| {
+                let exec_status = crate::session_kernel::converge_ended_exec_status(
+                    &s.lifecycle_state,
+                    &s.exec_status,
+                );
                 json!({
                     "session_id": s.session_id.as_str(),
                     "kernel": s.kernel.as_str(),
@@ -511,7 +526,7 @@ impl DaemonIpcState {
                     "remote_machine": s.remote_machine,
                     "name": s.title,
                     "parent_session_id": s.parent_session_id.map(|p| p.to_string()),
-                    "state": s.exec_status,
+                    "state": exec_status,
                     "lifecycle_state": s.lifecycle_state,
                     "workspace": s.cwd,
                     "agent": s.agent_kind,
@@ -1007,18 +1022,31 @@ impl DaemonIpcState {
     }
 
     pub fn graph_snapshot_payload(&self) -> Result<Value, String> {
+        self.graph_snapshot_payload_with_options(false)
+    }
+
+    pub fn graph_snapshot_payload_with_options(
+        &self,
+        include_ended: bool,
+    ) -> Result<Value, String> {
         let snapshot: SessionGraphSnapshot = if let Ok(lg) = self.event_ledger.lock()
             && let Some(ref ledger) = *lg
         {
             ledger.graph_snapshot()?
         } else {
-            let nodes = self
+            let mut nodes: Vec<SessionNodeRecord> = self
                 .graph_nodes_fallback
                 .read()
                 .map_err(|_| "graph_nodes lock poisoned".to_owned())?
                 .values()
                 .cloned()
                 .collect();
+            for n in &mut nodes {
+                n.exec_status = crate::session_kernel::converge_ended_exec_status(
+                    &n.lifecycle_state,
+                    &n.exec_status,
+                );
+            }
             let edges = self
                 .graph_edges_fallback
                 .read()
@@ -1033,20 +1061,41 @@ impl DaemonIpcState {
                 edges,
             }
         };
+        let (nodes, edges) = if include_ended {
+            (snapshot.nodes, snapshot.edges)
+        } else {
+            let active_nodes: Vec<SessionNodeRecord> = snapshot
+                .nodes
+                .into_iter()
+                .filter(|n| !matches!(n.lifecycle_state.as_str(), "ended" | "destroyed"))
+                .collect();
+            let active_ids: std::collections::BTreeSet<&str> =
+                active_nodes.iter().map(|n| n.session_id.as_str()).collect();
+            let active_edges: Vec<SessionEdgeRecord> = snapshot
+                .edges
+                .into_iter()
+                .filter(|e| active_ids.contains(e.to_node_id.as_str()))
+                .collect();
+            (active_nodes, active_edges)
+        };
         let cursor = snapshot
             .cursor
             .max(self.graph_seq.load(std::sync::atomic::Ordering::Acquire));
         let pending_approvals = self.guard.list_pending_approvals(current_unix_secs())?;
         Ok(json!({
             "cursor": cursor,
-            "nodes": snapshot.nodes,
-            "edges": snapshot.edges,
+            "nodes": nodes,
+            "edges": edges,
             "pending_approvals": pending_approvals,
         }))
     }
 
-    fn handle_graph_snapshot(&self, id: Value) -> JsonRpcResponse {
-        match self.graph_snapshot_payload() {
+    fn handle_graph_snapshot(&self, id: Value, params: Value) -> JsonRpcResponse {
+        let include_ended = params
+            .get("include_ended")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match self.graph_snapshot_payload_with_options(include_ended) {
             Ok(payload) => JsonRpcResponse::ok(id, payload),
             Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
         }
@@ -1545,7 +1594,7 @@ impl DaemonIpcState {
                 return self.handle_workspaces_revoke_async(id, req.params).await;
             }
             "session.act" => return self.handle_session_act_async(id, req.params).await,
-            "graph.snapshot" => return self.handle_graph_snapshot_async(id).await,
+            "graph.snapshot" => return self.handle_graph_snapshot_async(id, req.params).await,
             "sessions.list" => return self.handle_sessions_list_async(id, req.params).await,
             "sessions.spawn" => return self.handle_sessions_spawn_async(id, req.params).await,
             "sessions.send" => return self.handle_sessions_send_async(id, req.params).await,
@@ -1627,7 +1676,7 @@ impl DaemonIpcState {
             "events.publish" => self.handle_events_publish(id, req.params),
             "events.list" => self.handle_events_list(id, req.params),
             "events.ack" => self.handle_events_ack(id, req.params),
-            "graph.snapshot" => self.handle_graph_snapshot(id),
+            "graph.snapshot" => self.handle_graph_snapshot(id, req.params),
             "audit.ingest_local" => self.handle_audit_ingest_local(id, req.params),
             other => JsonRpcResponse::err(
                 id,
@@ -3257,8 +3306,20 @@ impl IpcClient {
         kernel: Option<&str>,
         state: Option<&str>,
     ) -> Result<Value, JsonRpcError> {
-        self.call("sessions.list", json!({ "kernel": kernel, "state": state }))
-            .await
+        self.sessions_list_with_options(kernel, state, false).await
+    }
+
+    pub async fn sessions_list_with_options(
+        &mut self,
+        kernel: Option<&str>,
+        state: Option<&str>,
+        include_ended: bool,
+    ) -> Result<Value, JsonRpcError> {
+        self.call(
+            "sessions.list",
+            json!({ "kernel": kernel, "state": state, "include_ended": include_ended }),
+        )
+        .await
     }
 
     pub async fn sessions_spawn(&mut self, params: Value) -> Result<Value, JsonRpcError> {

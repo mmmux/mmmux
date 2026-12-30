@@ -2129,6 +2129,7 @@ fn list_all_sessions(ctx: &CliContext) -> Vec<Value> {
                     "name": meta.name,
                     "parent_session_id": meta.parent_session_id,
                     "state": meta.status,
+                    "lifecycle_state": if meta.ended_at_ms.is_some() { "ended" } else { "active" },
                     "workspace": meta.workspace,
                     "pid": meta.pid,
                     "created_at_ms": meta.created_at_ms,
@@ -2270,6 +2271,7 @@ async fn connect_daemon_if_running(ctx: &CliContext) -> Option<IpcClient> {
 async fn run_session_ls(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
     let mut kernel_filter: Option<String> = None;
     let mut state_filter: Option<String> = None;
+    let mut include_ended = false;
     let mut json_mode = false;
     let mut i = 0;
     while i < args.len() {
@@ -2288,6 +2290,10 @@ async fn run_session_ls(args: &[String], ctx: &CliContext) -> Result<String, Fal
                 state_filter = Some(v.to_owned());
                 i += 2;
             }
+            "--all" | "-a" => {
+                include_ended = true;
+                i += 1;
+            }
             "--json" => {
                 json_mode = true;
                 i += 1;
@@ -2299,9 +2305,18 @@ async fn run_session_ls(args: &[String], ctx: &CliContext) -> Result<String, Fal
             }
         }
     }
+    let show_ended = include_ended
+        || matches!(
+            state_filter.as_deref(),
+            Some("ended" | "destroyed" | "done" | "failed")
+        );
     let sessions: Vec<Value> = if let Some(mut client) = connect_daemon_if_running(ctx).await {
         match client
-            .sessions_list(kernel_filter.as_deref(), state_filter.as_deref())
+            .sessions_list_with_options(
+                kernel_filter.as_deref(),
+                state_filter.as_deref(),
+                show_ended,
+            )
             .await
         {
             Ok(val) => val["sessions"].as_array().cloned().unwrap_or_default(),
@@ -2311,6 +2326,14 @@ async fn run_session_ls(args: &[String], ctx: &CliContext) -> Result<String, Fal
         list_all_sessions(ctx)
     }
     .into_iter()
+    .filter(|s| {
+        if show_ended {
+            return true;
+        }
+        let lc = s["lifecycle_state"].as_str().unwrap_or("");
+        let st = s["state"].as_str().unwrap_or("");
+        !matches!(lc, "ended" | "destroyed") && !(lc.is_empty() && st == "ended")
+    })
     .filter(|s| {
         kernel_filter
             .as_deref()
