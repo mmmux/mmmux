@@ -174,10 +174,14 @@ function registerH2WAdapter(adapter) {
 // cancel, dropdown, or unlabeled controls. Native browser permission bars are
 // outside the page DOM and cannot be automated by the extension.
 const H2W_PERMISSION_DIALOG_RE = /(允许|授权|权限|同意|allow|permission|grant|approve)/i;
+const H2W_GEM_BANNER_CONFIRM_RE = /(?:敏感|隐私|机密|安全提示|确认|继续发送|发送给|sensitive|confidential|confirm|privacy|share\s+with|send\s+to)/i;
 const H2W_ALLOW_BUTTON_RE = /^(ok|yes|continue)$/i;
 const H2W_PERSISTENT_ALLOW_BUTTON_RE = /^(?:始终允许|总是允许|always allow)(?:\s+.*)?$/i;
+const H2W_GEM_BANNER_ALLOW_EXTRA_RE = /^(?:继续|确认继续|继续发送|proceed|continue)$/i;
 const H2W_MMMUX_APP_RE = /(?:^|[^a-z0-9])(?:herdr|mmmux)(?:$|[^a-z0-9]|_[a-z0-9_]+)/i;
 const H2W_DENY_BUTTON_RE = /(拒绝|取消|不允许|cancel|don['’]t allow|do not allow|deny|decline|block|no\b)/i;
+const H2W_PERM_RETRY_DELAY_MS = 600;
+const H2W_PERM_MAX_RETRIES = 3;
 function isPermissionDialogText(text) {
   return H2W_PERMISSION_DIALOG_RE.test(text || "");
 }
@@ -195,6 +199,14 @@ function isPersistentAllowButtonText(text) {
   if (!t || t.length > 36) return false;
   if (H2W_DENY_BUTTON_RE.test(t)) return false;
   return H2W_PERSISTENT_ALLOW_BUTTON_RE.test(t);
+}
+function isGemBannerAllowButtonText(text) {
+  const t = String(text || "").trim();
+  if (!t || t.length > 36) return false;
+  if (H2W_DENY_BUTTON_RE.test(t)) return false;
+  return isPersistentAllowButtonText(t)
+    || isAllowButtonText(t)
+    || H2W_GEM_BANNER_ALLOW_EXTRA_RE.test(t);
 }
 function isDenyButtonText(text) {
   const t = String(text || "").trim();
@@ -273,6 +285,7 @@ function isPermissionActionButton(el) {
   if (!label) return true;
   return isPersistentAllowButtonText(label)
     || isAllowButtonText(label)
+    || isGemBannerAllowButtonText(label)
     || isDenyButtonText(label);
 }
 function textExcludingButtons(node) {
@@ -306,8 +319,85 @@ function permissionActionButtonsIn(node) {
     if (!label) return false;
     return isPersistentAllowButtonText(label)
       || isAllowButtonText(label)
+      || isGemBannerAllowButtonText(label)
       || isDenyButtonText(label);
   });
+}
+const H2W_TITLE_SLOT_SELECTOR = [
+  '[slot="title"]',
+  '[class*="title"]',
+  '[class*="header"]',
+  '[class*="heading"]',
+  '[class*="app-name"]',
+  '[class*="extension-name"]',
+  '[data-test-id*="title"]',
+  '[data-test-id*="header"]',
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "strong",
+  "button[aria-expanded]",
+].join(", ");
+function isGemBannerContainer(el) {
+  if (!el || el.nodeType !== 1) return false;
+  if (typeof el.matches === "function") {
+    try {
+      if (el.matches(".gem-banner-container")) return true;
+    } catch (_) {}
+  }
+  const cls = String((typeof el.getAttribute === "function" && el.getAttribute("class")) || el.className || "");
+  return /(?:^|\s)gem-banner-container(?:\s|$)/i.test(cls);
+}
+function titleSlotNodesIn(container) {
+  return qsa(container, H2W_TITLE_SLOT_SELECTOR).filter((el) => !isPermissionActionButton(el));
+}
+function titleSlotTextIn(container) {
+  const slots = titleSlotNodesIn(container);
+  if (!slots.length) return "";
+  return slots.map((el) => cardClassificationText(el)).join(" ").replace(/\s+/g, " ").trim();
+}
+function isGemBannerOwnedByMmmux(banner, btn = null) {
+  if (!banner) return false;
+  const innerTitleNodes = titleSlotNodesIn(banner);
+  if (innerTitleNodes.length > 0) {
+    const innerTitleText = innerTitleNodes.map((el) => cardClassificationText(el)).join(" ").trim();
+    if (H2W_MMMUX_APP_RE.test(innerTitleText)) return true;
+  } else if (H2W_MMMUX_APP_RE.test(cardClassificationText(banner))) {
+    return true;
+  }
+  const baseActions = permissionActionButtonsIn(banner);
+  if (baseActions.length === 0) return false;
+  const baseSet = new Set(baseActions);
+  const doc = (btn && btn.ownerDocument) || banner.ownerDocument || null;
+  const max = (doc && (doc.body || doc.documentElement)) || null;
+  let cur = banner;
+  for (let step = 0; step < 3; step += 1) {
+    const anc = parentOrShadowHost(cur);
+    if (!anc || anc === max || /^(BODY|HTML|MAIN|CHAT-HISTORY|INFINITE-SCROLLER)$/i.test(String(anc.tagName || ""))) break;
+    const ancCls = String((typeof anc.getAttribute === "function" && anc.getAttribute("class")) || anc.className || "");
+    if (/(?:^|\s)conversation-container(?:\s|$)/i.test(ancCls)) break;
+    const ancActions = permissionActionButtonsIn(anc);
+    if (ancActions.length !== baseActions.length || ancActions.some((b) => !baseSet.has(b))) break;
+    if (H2W_MMMUX_APP_RE.test(titleSlotTextIn(anc))) return true;
+    cur = anc;
+  }
+  return false;
+}
+function gemBannerCardForButton(btn) {
+  let node = parentOrShadowHost(btn);
+  const max = (btn.ownerDocument && (btn.ownerDocument.body || btn.ownerDocument.documentElement)) || null;
+  while (node && node !== max) {
+    if (isGemBannerContainer(node) && hasDenyButton(node)) {
+      const text = cardClassificationText(node);
+      if (isPermissionDialogText(text) || H2W_GEM_BANNER_CONFIRM_RE.test(text)) {
+        return node;
+      }
+      return null;
+    }
+    node = parentOrShadowHost(node);
+  }
+  return null;
 }
 function isHerdrPermissionCardForButton(card, btn = null) {
   if (!card) return false;
@@ -429,6 +519,15 @@ function findAllowAction(root, options = null) {
     const card = preciseCardForButton(b) || dialogCardForButton(b);
     if (card && isHerdrPermissionCardForButton(card, b)) return { button: b, card };
   }
+  // Pass 0.5: Gemini `.gem-banner-container` sensitive-info confirmation cards.
+  // Strictly gated by title-slot Mmmux ownership verification (fail closed).
+  for (const b of btns) {
+    if (!isClickableAllowButton(b, isGemBannerAllowButtonText)) continue;
+    const banner = gemBannerCardForButton(b);
+    if (banner && isGemBannerOwnedByMmmux(banner, b)) {
+      return { button: b, card: banner, isGemBanner: true };
+    }
+  }
   // Pass 1: exact tool-action path.
   for (const b of btns) {
     if (!isClickableAllowButton(b)) continue;
@@ -471,31 +570,92 @@ function dispatchPermissionClick(btn) {
   btn.click();
 }
 
-// Factory shared with wake.js; mark a button only after clicking it exactly once.
+// Factory shared with wake.js; supports bounded retry when a confirmation card
+// stays mounted after the initial click (default: 600ms delay, max 3 retries).
 function createPermissionClicker(options = null) {
-  const clicked = new WeakSet();
+  const clickState = new WeakMap();
+  const retryDelayMs = Number.isFinite(options?.retryDelayMs) && options.retryDelayMs >= 0
+    ? options.retryDelayMs
+    : H2W_PERM_RETRY_DELAY_MS;
+  const maxRetries = Number.isInteger(options?.maxRetries) && options.maxRetries >= 0
+    ? options.maxRetries
+    : H2W_PERM_MAX_RETRIES;
   return {
     findCandidate(root) {
       return findAllowAction(root, options);
     },
-    tryClick(root) {
+    tryClick(root, now = Date.now()) {
       const found = findAllowAction(root, options);
       if (!found) return { handled: false };
       const btn = found.button;
-      if (clicked.has(btn)) return { handled: false, duplicate: true };
+      const state = clickState.get(btn) || null;
+      if (state) {
+        if (state.attempts > maxRetries) {
+          return { handled: false, duplicate: true, exhausted: true, attempts: state.attempts };
+        }
+        if (now - state.lastClickAt < retryDelayMs) {
+          return { handled: false, duplicate: true, retryPending: true, attempts: state.attempts };
+        }
+        dispatchPermissionClick(btn);
+        const nextAttempts = state.attempts + 1;
+        clickState.set(btn, { attempts: nextAttempts, lastClickAt: now });
+        return {
+          handled: true,
+          retry: true,
+          button: btn,
+          card: found.card,
+          isGemBanner: Boolean(found.isGemBanner),
+          attempts: nextAttempts,
+        };
+      }
       dispatchPermissionClick(btn);
-      clicked.add(btn);
-      return { handled: true, button: btn };
+      clickState.set(btn, { attempts: 1, lastClickAt: now });
+      return {
+        handled: true,
+        button: btn,
+        card: found.card,
+        isGemBanner: Boolean(found.isGemBanner),
+        attempts: 1,
+      };
     },
-    isClicked(btn) { return clicked.has(btn); },
+    recordAttempt(btn, now = Date.now()) {
+      if (!btn) return 0;
+      const state = clickState.get(btn) || { attempts: 0, lastClickAt: 0 };
+      const nextAttempts = state.attempts + 1;
+      clickState.set(btn, { attempts: nextAttempts, lastClickAt: now });
+      return nextAttempts;
+    },
+    isClicked(btn) {
+      const state = btn ? clickState.get(btn) : null;
+      return Boolean(state && state.attempts > 0);
+    },
+    canRetry(btn, now = Date.now()) {
+      const state = btn ? clickState.get(btn) : null;
+      return Boolean(state && state.attempts <= maxRetries && (now - state.lastClickAt) >= retryDelayMs);
+    },
+    isRetryPending(btn, now = Date.now()) {
+      const state = btn ? clickState.get(btn) : null;
+      return Boolean(state && (state.attempts <= maxRetries || (now - state.lastClickAt) < retryDelayMs));
+    },
+    nextRetryDelayMs(btn, now = Date.now()) {
+      const state = btn ? clickState.get(btn) : null;
+      if (!state || state.attempts > maxRetries) return 0;
+      return Math.max(0, retryDelayMs - (now - state.lastClickAt));
+    },
   };
 }
 
 // Test hook for pure logic without Chrome globals.
 window.__H2W_PERMISSION__ = {
+  H2W_PERM_RETRY_DELAY_MS,
+  H2W_PERM_MAX_RETRIES,
   isPermissionDialogText,
   isAllowButtonText,
   isPersistentAllowButtonText,
+  isGemBannerAllowButtonText,
+  isGemBannerContainer,
+  gemBannerCardForButton,
+  isGemBannerOwnedByMmmux,
   isHerdrPermissionCard,
   isHerdrPermissionCardForButton,
   isDenyButtonText,

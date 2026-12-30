@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "26.1228.21";
+const H2W_CONTENT_VERSION = "26.1228.22";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -607,9 +607,12 @@ function normalizeHerdrMentionAlias(value) {
     }
   }
   let activeSearchSelfWriteOpId = null;
+  let activeSearchExpectedBodyText = null;
   async function insertMainWorld(text, selector, append = false, extraOptions = null) {
     const inheritedSelfWriteOpId = activeSearchSelfWriteOpId;
+    const inheritedExpectedBodyText = activeSearchExpectedBodyText;
     activeSearchSelfWriteOpId = null;
+    activeSearchExpectedBodyText = null;
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
       return { ok: false, error: "experimental-site-disabled" };
     }
@@ -633,9 +636,15 @@ function normalizeHerdrMentionAlias(value) {
         if (resolvedSelfWriteOpId) {
           msgPayload.selfWriteOpId = resolvedSelfWriteOpId;
         }
+        if (typeof inheritedExpectedBodyText === "string") {
+          msgPayload.expectedBodyText = inheritedExpectedBodyText;
+        }
         if (extraOptions && typeof extraOptions === "object") {
           if (typeof extraOptions.expectedDraftText === "string") {
             msgPayload.expectedDraftText = extraOptions.expectedDraftText;
+          }
+          if (typeof extraOptions.expectedBodyText === "string") {
+            msgPayload.expectedBodyText = extraOptions.expectedBodyText;
           }
           if (typeof extraOptions.expectedConvKey === "string"
               && extraOptions.expectedConvKey
@@ -813,7 +822,8 @@ function normalizeHerdrMentionAlias(value) {
     }
     const selector = ADAPTER.getWatchMainWorldSelector();
     if (!selector) return false;
-    const result = await insertMainWorld(text, selector, true);
+    const expectedOwned = typeof ownedPrefix === "string" ? normText(ownedPrefix) : "";
+    const result = await insertMainWorld(text, selector, true, { expectedBodyText: expectedOwned });
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     if (!(await verifyActiveActuationGuard()).ok) return false;
     if (isComposingNow() || ADAPTER.getInputEl() !== baseEl || baseEl.isConnected === false) return false;
@@ -1941,9 +1951,11 @@ function normalizeHerdrMentionAlias(value) {
         let search = null;
         try {
           activeSearchSelfWriteOpId = searchSw?.selfWriteOpId || null;
+          activeSearchExpectedBodyText = "@";
           search = await insertMainWorld(app, selector, true);
         } finally {
           activeSearchSelfWriteOpId = null;
+          activeSearchExpectedBodyText = null;
           searchSw?.cleanup?.();
         }
         const postSearchText = ADAPTER.getComposerTextWithoutAppPills();
@@ -2492,10 +2504,51 @@ function normalizeHerdrMentionAlias(value) {
   let permObs = null;
   let permScheduler = null;
   let permDeadline = 0;
+  let permRetryTimer = null;
+  let providerTurnArmed = false;
   let lastPermClickAt = 0;
   let permVerifyInFlight = false;
   let permVerifyPending = false;
   let permWatchOptions = null;
+  function schedulePermRetryIfNeeded(btn) {
+    if (!permClicker || !btn || typeof permClicker.isRetryPending !== "function") return;
+    if (!permClicker.isRetryPending(btn)) return;
+    if (permRetryTimer !== null || typeof setTimeout !== "function") return;
+    const delayMs = typeof permClicker.nextRetryDelayMs === "function"
+      ? Math.max(50, permClicker.nextRetryDelayMs(btn))
+      : (PERM?.H2W_PERM_RETRY_DELAY_MS || 600);
+    permRetryTimer = setTimeout(() => {
+      permRetryTimer = null;
+      permissionTryClick();
+    }, delayMs);
+  }
+  async function tryTrustedPermissionClick(btn, guard) {
+    if (typeof chrome === "undefined" || !chrome?.runtime?.sendMessage) return { ok: false, error: "runtime-unavailable" };
+    if (typeof btn?.getBoundingClientRect !== "function") return { ok: false, error: "no-rect" };
+    let rect = null;
+    try { rect = btn.getBoundingClientRect(); } catch (_) { return { ok: false, error: "rect-error" }; }
+    if (!rect || !(rect.width > 0) || !(rect.height > 0)) return { ok: false, error: "empty-rect" };
+    const x = Math.round(rect.left + rect.width / 2);
+    const y = Math.round(rect.top + rect.height / 2);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0) return { ok: false, error: "bad-coords" };
+    return await new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage({
+          type: "h2w_click_trusted_permission",
+          site: ADAPTER.name,
+          convKey: typeof ADAPTER.getConversationKey === "function" ? ADAPTER.getConversationKey() : null,
+          x,
+          y,
+          ...(typeof activeActuationScopePayload === "function" ? activeActuationScopePayload(guard) : {}),
+        }, (resp) => {
+          if (chrome.runtime.lastError || !resp) resolve({ ok: false, error: "no-response" });
+          else resolve(resp);
+        });
+      } catch (e) {
+        resolve({ ok: false, error: String(e) });
+      }
+    });
+  }
   function permissionTryClick() {
     if ((typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive())
         || !runtimeAlive()
@@ -2504,12 +2557,19 @@ function normalizeHerdrMentionAlias(value) {
       permissionStop();
       return;
     }
-    // Fast-exit with zero identity read when no unclicked Allow button exists.
+    // Fast-exit with zero identity read when no unclicked or retry-ready Allow button exists.
+    let initialCandidate = null;
     if (typeof permClicker.findCandidate === "function" || typeof PERM?.findAllowAction === "function") {
-      const candidate = typeof permClicker.findCandidate === "function"
+      initialCandidate = typeof permClicker.findCandidate === "function"
         ? permClicker.findCandidate(document)
         : PERM.findAllowAction(document, permWatchOptions);
-      if (!candidate || permClicker.isClicked(candidate.button)) return;
+      if (!initialCandidate) return;
+      const alreadyClicked = permClicker.isClicked(initialCandidate.button);
+      const retryReady = typeof permClicker.canRetry === "function" && permClicker.canRetry(initialCandidate.button);
+      if (alreadyClicked && !retryReady) {
+        schedulePermRetryIfNeeded(initialCandidate.button);
+        return;
+      }
     }
     if (permVerifyInFlight) {
       permVerifyPending = true;
@@ -2605,11 +2665,31 @@ function normalizeHerdrMentionAlias(value) {
           return;
         }
 
-        const r = permClicker.tryClick(document);
-        if (r.handled) {
+        const liveCandidate = typeof permClicker.findCandidate === "function"
+          ? permClicker.findCandidate(document)
+          : initialCandidate;
+        let handled = false;
+        let clickedBtn = null;
+        if (liveCandidate && (liveCandidate.isGemBanner || permClicker.isClicked(liveCandidate.button))) {
+          const cdpRes = await tryTrustedPermissionClick(liveCandidate.button, currentGuard);
+          if (cdpRes?.ok === true && typeof permClicker.recordAttempt === "function") {
+            permClicker.recordAttempt(liveCandidate.button);
+            handled = true;
+            clickedBtn = liveCandidate.button;
+          }
+        }
+        if (!handled) {
+          const r = permClicker.tryClick(document);
+          if (r.handled) {
+            handled = true;
+            clickedBtn = r.button;
+          }
+        }
+        if (handled && clickedBtn) {
           lastPermClickAt = Date.now();
           currentGuard?.noteAttempted?.();
-          console.log(`[h2w] auto-clicked permission action "${(r.button.innerText || r.button.textContent || "?").trim()}"`);
+          schedulePermRetryIfNeeded(clickedBtn);
+          console.log(`[h2w] auto-clicked permission action "${(clickedBtn.innerText || clickedBtn.textContent || "?").trim()}"`);
         }
       } finally {
         permVerifyInFlight = false;
@@ -2624,6 +2704,7 @@ function normalizeHerdrMentionAlias(value) {
   function permissionStop() {
     if (permObs) { try { permObs.disconnect(); } catch (e) {} permObs = null; }
     if (permScheduler) { try { permScheduler.cancel(); } catch (_) {} permScheduler = null; }
+    if (permRetryTimer !== null) { try { clearTimeout(permRetryTimer); } catch (_) {} permRetryTimer = null; }
     if (permVisibilityHandler) {
       try { document.removeEventListener("visibilitychange", permVisibilityHandler); } catch (_) {}
       try { window.removeEventListener("focus", permVisibilityHandler); } catch (_) {}
@@ -2648,17 +2729,17 @@ function normalizeHerdrMentionAlias(value) {
     permScheduler = BROWSER_PERFORMANCE?.createCoalescedScheduler
       ? BROWSER_PERFORMANCE.createCoalescedScheduler(permissionTryClick, {
           minIntervalMs: BROWSER_PERFORMANCE.DEFAULT_PERMISSION_COALESCE_MS,
-          isSuspended: () => document.hidden,
+          isSuspended: () => Boolean(document.hidden && !providerTurnArmed),
         })
       : null;
     permObs = new MutationObserver(() => {
-      if (document.hidden) return;
+      if (document.hidden && !providerTurnArmed) return;
       uiPressure?.recordMutation();
       if (permScheduler) permScheduler.schedule();
       else permissionTryClick();
     });
     permVisibilityHandler = () => {
-      if (document.hidden) return;
+      if (document.hidden && !providerTurnArmed) return;
       if (permScheduler) permScheduler.schedule();
       else permissionTryClick();
     };
@@ -2812,7 +2893,10 @@ function normalizeHerdrMentionAlias(value) {
     const requiredAppsOnly = appsForOnlyCheck.length > 0
       && typeof ADAPTER.composerHasOnlyAppPills === 'function'
       && ADAPTER.composerHasOnlyAppPills(appsForOnlyCheck);
-    if (ADAPTER.inputHasContent() && !data.llmNudge && !requiredAppsOnly) {
+    const hasUserDraftAtWake = typeof composerHasUserDraftText === "function"
+      ? composerHasUserDraftText()
+      : Boolean(ADAPTER.inputHasContent());
+    if (hasUserDraftAtWake && !requiredAppsOnly) {
       if (boundedBrowserActuation) {
         return { ok: false, blocked: "user-typing" };
       }
@@ -3582,7 +3666,8 @@ function normalizeHerdrMentionAlias(value) {
       if (typeof permClicker !== "undefined"
           && permClicker
           && typeof permClicker.isClicked === "function"
-          && permClicker.isClicked(found.button)) {
+          && permClicker.isClicked(found.button)
+          && !(typeof permClicker.isRetryPending === "function" && permClicker.isRetryPending(found.button))) {
         return false;
       }
       return true;
@@ -10936,6 +11021,8 @@ function normalizeHerdrMentionAlias(value) {
     let lastSettledKey = readTurnKey(lastSettledSig, initialStruct);
     let turnArmed = false;
     let turnStartedAt = 0;
+    let lastRealTurnSubmittedAt = 0;
+    let lastRealTurnSubmittedConvKey = "";
     let wakeTriggeredTurn = false;
     let idleMcpActivityBaseline = null;
     let turnStartMcpActivity = null;
@@ -10991,6 +11078,7 @@ function normalizeHerdrMentionAlias(value) {
     const armTurn = (fromWake = false, opts = {}) => {
       const wasArmed = turnArmed;
       turnArmed = true;
+      providerTurnArmed = true;
       if (!wasArmed || !turnStartedAt) {
         turnStartedAt = Date.now();
         captureTurnStartActivity(fromWake, opts);
@@ -10999,9 +11087,15 @@ function normalizeHerdrMentionAlias(value) {
       }
       resetStability();
     };
+    const markRealSubmission = () => {
+      lastRealTurnSubmittedAt = Date.now();
+      lastRealTurnSubmittedConvKey = ADAPTER.getConversationKey() || watchedConvKey || "";
+    };
     providerTurnEndArmHook = () => {
       turnArmed = true;
+      providerTurnArmed = true;
       turnStartedAt = Date.now();
+      markRealSubmission();
       captureTurnStartActivity(true);
       resetStability();
     };
@@ -11012,14 +11106,20 @@ function normalizeHerdrMentionAlias(value) {
         if (!runtimeAlive()) return;
         if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
         const btn = event?.target?.closest?.("button") || null;
-        if (btn && (isSendButton(btn) || btn === findSendButton())) armTurn(false);
+        if (btn && (isSendButton(btn) || btn === findSendButton())) {
+          markRealSubmission();
+          armTurn(false);
+        }
       }, true);
       document.addEventListener("keydown", (event) => {
         if (!runtimeAlive()) return;
         if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
         if (event?.key !== "Enter" || event.shiftKey || event.isComposing) return;
         const input = ADAPTER.getInputEl?.();
-        if (input && (event.target === input || input.contains?.(event.target))) armTurn(false);
+        if (input && (event.target === input || input.contains?.(event.target))) {
+          markRealSubmission();
+          armTurn(false);
+        }
       }, true);
     } catch (_) {}
 
@@ -11030,7 +11130,7 @@ function normalizeHerdrMentionAlias(value) {
       }
       if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
       if (document.hidden === true && !turnArmed) return;
-      if (!document.hidden && typeof permObs !== "undefined" && permObs && typeof permissionTryClick === "function") {
+      if ((!document.hidden || providerTurnArmed) && typeof permObs !== "undefined" && permObs && typeof permissionTryClick === "function") {
         permissionTryClick();
       }
       const curConvKey = ADAPTER.getConversationKey() || "";
@@ -11043,7 +11143,10 @@ function normalizeHerdrMentionAlias(value) {
           lastSettledTurnId = String(struct?.turnId || "");
           lastSettledKey = readTurnKey(lastSettledSig, struct);
           turnArmed = false;
+          providerTurnArmed = false;
           turnStartedAt = 0;
+          lastRealTurnSubmittedAt = 0;
+          lastRealTurnSubmittedConvKey = "";
           wakeTriggeredTurn = false;
           turnStartMcpActivity = null;
           resetStability();
@@ -11109,8 +11212,14 @@ function normalizeHerdrMentionAlias(value) {
           lastSettledTurnId = curTurnId;
           lastSettledKey = `${curTurnId}:empty`;
           turnArmed = false;
+          providerTurnArmed = false;
           const endedAt = Date.now();
           const startedAt = turnStartedAt || endedAt;
+          const submittedAt = lastRealTurnSubmittedConvKey === curConvKey && lastRealTurnSubmittedAt > 0
+            ? lastRealTurnSubmittedAt
+            : null;
+          lastRealTurnSubmittedAt = 0;
+          lastRealTurnSubmittedConvKey = "";
           const capturedWake = wakeTriggeredTurn;
           const capturedMcp = turnStartMcpActivity;
           turnStartedAt = 0;
@@ -11130,6 +11239,7 @@ function normalizeHerdrMentionAlias(value) {
               : null,
             startedAt,
             endedAt,
+            ...(submittedAt !== null ? { submittedAt } : {}),
             emptyResponse: true,
             userText: normText(lastMessageByRole("user")),
             assistantText: "",
@@ -11210,8 +11320,14 @@ function normalizeHerdrMentionAlias(value) {
       if (curTurnId) lastSettledTurnId = curTurnId;
       lastSettledKey = turnKey;
       turnArmed = false;
+      providerTurnArmed = false;
       const endedAt = Date.now();
       const startedAt = turnStartedAt || endedAt;
+      const submittedAt = lastRealTurnSubmittedConvKey === curConvKey && lastRealTurnSubmittedAt > 0
+        ? lastRealTurnSubmittedAt
+        : null;
+      lastRealTurnSubmittedAt = 0;
+      lastRealTurnSubmittedConvKey = "";
       const capturedWake = wakeTriggeredTurn;
       const capturedMcp = turnStartMcpActivity;
       turnStartedAt = 0;
@@ -11231,6 +11347,7 @@ function normalizeHerdrMentionAlias(value) {
           : null,
         startedAt,
         endedAt,
+        ...(submittedAt !== null ? { submittedAt } : {}),
         userText: normText(lastMessageByRole("user")),
         assistantText,
         ...(turnStructure ? { turnStructure } : {}),

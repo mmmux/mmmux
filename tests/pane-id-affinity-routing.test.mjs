@@ -483,20 +483,22 @@ test("user commits Gemini wake messages with in-editor or toolbar @Mmmux pills w
 
 test("user resumes only leased automation drafts on Gemini retries and sees wake_failed cause in HUD feedback | Given performWake guard branch and autoDecisionFeedback from wake.js | When checking leased vs unleased matching drafts and wake_failed with cause insert-failed | Then leased drafts resumeOnly, unleased or boundedBrowserActuation drafts return user-typing, and HUD message surfaces submit failed (insert-failed)", () => {
   const wakeSource = readFileSync(new URL("../extension/content/wake.js", import.meta.url), "utf8");
-  const branchStart = wakeSource.indexOf("if (ADAPTER.inputHasContent() && !data.llmNudge && !requiredAppsOnly) {");
+  const branchStart = wakeSource.indexOf("const hasUserDraftAtWake = typeof composerHasUserDraftText === \"function\"");
   const branchEnd = wakeSource.indexOf("\n    wakeInFlight = true;", branchStart);
   assert.ok(branchStart > 0 && branchEnd > branchStart);
   const branchCode = wakeSource.slice(branchStart, branchEnd);
+  assert.match(branchCode, /composerHasUserDraftText\(\)/);
   assert.match(branchCode, /automationDraftOpByEl\.get\(curInputEl\)/);
   assert.match(branchCode, /ownedOp\.editRevision === composerEditRevision/);
   assert.match(branchCode, /if \(hasValidAutomationLease && composerHasSameWake\(text\)\)\s*\{\s*resumeOnly = true;\s*\}/);
 
-  const evalBranch = ({ leased, boundedBrowserActuation, sameWake }) => {
+  const evalBranch = ({ leased, boundedBrowserActuation, sameWake, hasUserDraft = true }) => {
     const editorEl = {};
     const draftMap = new WeakMap();
     if (leased) draftMap.set(editorEl, { editRevision: 4 });
     const ctx = {
       ADAPTER: { policy: { exactComposerMatch: true }, inputHasContent: () => true, getInputEl: () => editorEl },
+      composerHasUserDraftText: () => hasUserDraft,
       data: { llmNudge: false },
       requiredAppsOnly: false,
       boundedBrowserActuation,
@@ -520,6 +522,7 @@ test("user resumes only leased automation drafts on Gemini retries and sees wake
   assert.equal(evalBranch({ leased: true, boundedBrowserActuation: false, sameWake: true }).resumeOnly, true);
   assert.equal(evalBranch({ leased: false, boundedBrowserActuation: false, sameWake: true }).blocked, "user-typing");
   assert.equal(evalBranch({ leased: true, boundedBrowserActuation: true, sameWake: true }).blocked, "user-typing");
+  assert.equal(evalBranch({ leased: false, boundedBrowserActuation: false, sameWake: false, hasUserDraft: false }).blocked, undefined);
 
   const fbStart = wakeSource.indexOf("function autoDecisionFeedback(last)");
   const fbEnd = wakeSource.indexOf("\n  function hudLabelsReady(", fbStart);
