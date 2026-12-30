@@ -476,10 +476,21 @@ async fn zero_mux_session_orchestration_ls_spawn_send_wait_graph_stop() {
             .any(|e| { e["from"] == root_id && e["to"] == child_id && e["kind"] == "spawned_by" })
     );
 
-    // 7. Stop root cleanly.
-    let ls_out = run_fallback_cli_with_ctx(&argv(&["ls", "--kernel", "mm_native", "--json"]), &ctx)
-        .await
-        .unwrap();
+    // 7. Stop root cleanly; default ls hides ended child, --all includes it.
+    let ls_active_out =
+        run_fallback_cli_with_ctx(&argv(&["ls", "--kernel", "mm_native", "--json"]), &ctx)
+            .await
+            .unwrap();
+    let ls_active: Value = serde_json::from_str(&ls_active_out).unwrap();
+    assert_eq!(ls_active["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(ls_active["sessions"][0]["session_id"], root_id);
+
+    let ls_out = run_fallback_cli_with_ctx(
+        &argv(&["ls", "--kernel", "mm_native", "--all", "--json"]),
+        &ctx,
+    )
+    .await
+    .unwrap();
     let ls: Value = serde_json::from_str(&ls_out).unwrap();
     assert_eq!(ls["sessions"].as_array().unwrap().len(), 2);
 

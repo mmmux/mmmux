@@ -623,7 +623,22 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Converge any ended/destroyed session away from stale active statuses (`working`/`blocked`).
+pub fn converge_ended_exec_status(lifecycle_state: &str, exec_status: &str) -> String {
+    if matches!(lifecycle_state, "ended" | "destroyed")
+        && matches!(
+            exec_status,
+            "working" | "running" | "active" | "blocked" | "needs_input" | "waiting_approval"
+        )
+    {
+        "done".to_owned()
+    } else {
+        exec_status.to_owned()
+    }
+}
+
 pub fn snapshot_to_node_record(device_id: &str, snap: &KernelSessionSnapshot) -> SessionNodeRecord {
+    let converged_status = converge_ended_exec_status(&snap.lifecycle_state, &snap.exec_status);
     SessionNodeRecord {
         session_id: snap.session_id.to_string(),
         device_id: device_id.to_owned(),
@@ -640,9 +655,9 @@ pub fn snapshot_to_node_record(device_id: &str, snap: &KernelSessionSnapshot) ->
         agent_kind: snap.agent_kind.clone(),
         title: snap.title.clone(),
         lifecycle_state: snap.lifecycle_state.clone(),
-        exec_status: snap.exec_status.clone(),
+        exec_status: converged_status.clone(),
         status_confidence: snap.status_confidence.as_str().to_owned(),
-        decision_gate_kind: if snap.exec_status == "blocked" {
+        decision_gate_kind: if converged_status == "blocked" {
             Some("option_select".to_owned())
         } else {
             None
@@ -1435,15 +1450,62 @@ impl MmNativeSession {
         self.output_notify.notify_waiters();
     }
 
-    fn mark_eof(&self, events_tx: &broadcast::Sender<KernelEvent>) {
+    fn mark_eof(
+        &self,
+        events_tx: &broadcast::Sender<KernelEvent>,
+        exit_status: Option<std::process::ExitStatus>,
+        forced_kill: bool,
+    ) {
         self.output_eof.store(true, Ordering::Release);
         self.alive.store(false, Ordering::Release);
         let ts = now_ms();
         self.updated_at_ms.store(ts, Ordering::Release);
+        let prev_status = {
+            self.exec_status
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "idle".to_owned())
+        };
+        let (final_status, exit_summary): (String, Option<String>) = match exit_status {
+            Some(st) if st.success() => ("done".to_owned(), None),
+            Some(st) => {
+                let detail = match st.code() {
+                    Some(code) => format!("exit_code={code}"),
+                    None => "terminated_by_signal".to_owned(),
+                };
+                ("failed".to_owned(), Some(detail))
+            }
+            None if forced_kill => ("failed".to_owned(), Some("terminated".to_owned())),
+            None => (converge_ended_exec_status("ended", &prev_status), None),
+        };
         if let Ok(mut lc) = self.lifecycle_state.lock() {
             *lc = "ended".to_owned();
         }
+        if let Ok(mut st) = self.exec_status.lock() {
+            *st = final_status.clone();
+        }
+        if exit_status.is_some()
+            && let Ok(mut conf) = self.status_confidence.lock()
+        {
+            *conf = KernelStatusConfidence::Native;
+        }
+        if let Some(detail) = exit_summary.clone()
+            && let Ok(mut sum) = self.compact_summary.lock()
+            && sum.is_none()
+        {
+            *sum = Some(detail);
+        }
         self.output_notify.notify_waiters();
+        if prev_status != final_status {
+            let _ = events_tx.send(KernelEvent::SessionStatusChanged {
+                session_id: self.session_id.clone(),
+                prev_status,
+                status: final_status,
+                status_confidence: KernelStatusConfidence::Native,
+                compact_summary: exit_summary,
+                at_ms: ts,
+            });
+        }
         let _ = events_tx.send(KernelEvent::SessionEnded {
             session_id: self.session_id.clone(),
             at_ms: ts,
@@ -1451,6 +1513,17 @@ impl MmNativeSession {
     }
 
     fn snapshot(&self) -> KernelSessionSnapshot {
+        let lifecycle_state = self
+            .lifecycle_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "active".to_owned());
+        let raw_exec_status = self
+            .exec_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "idle".to_owned());
+        let exec_status = converge_ended_exec_status(&lifecycle_state, &raw_exec_status);
         KernelSessionSnapshot {
             session_id: self.session_id.clone(),
             kernel: KernelKind::MmNative,
@@ -1461,16 +1534,8 @@ impl MmNativeSession {
             agent_kind: self.agent_kind.clone(),
             title: self.title.clone(),
             cwd: self.cwd.clone(),
-            lifecycle_state: self
-                .lifecycle_state
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_else(|_| "active".to_owned()),
-            exec_status: self
-                .exec_status
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_else(|_| "idle".to_owned()),
+            lifecycle_state,
+            exec_status,
             status_confidence: self
                 .status_confidence
                 .lock()
@@ -1760,7 +1825,7 @@ impl MmNativeKernel {
             }
         }
         let _ = force;
-        session.mark_eof(&self.events_tx);
+        session.mark_eof(&self.events_tx, None, force);
         session.cleanup_tmp_dir();
         let snap = session.snapshot();
         record_snapshot_in_ledger(&self.current_ledger(), &self.device_id, &snap);
@@ -1970,8 +2035,8 @@ impl MmNativeKernel {
                         break;
                     }
                 }
-                let _ = child.wait();
-                s_clone.mark_eof(&tx_clone);
+                let exit_status = child.wait().ok();
+                s_clone.mark_eof(&tx_clone, exit_status, false);
                 let snap = s_clone.snapshot();
                 record_snapshot_in_ledger(&ledger_clone, &dev_clone, &snap);
             });
@@ -4304,6 +4369,7 @@ impl SessionKernel for TmuxControlKernel {
                     "active"
                 }
                 .to_owned();
+                let exec_status = converge_ended_exec_status(&lifecycle_state, &eval.status);
                 let snap = KernelSessionSnapshot {
                     session_id,
                     kernel: KernelKind::Tmux,
@@ -4315,7 +4381,7 @@ impl SessionKernel for TmuxControlKernel {
                     title: Some(title),
                     cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
                     lifecycle_state,
-                    exec_status: eval.status,
+                    exec_status,
                     status_confidence: eval.confidence,
                     compact_summary: eval.compact_summary,
                     updated_at_ms: ts,

@@ -234,6 +234,10 @@ pub fn pro_tool_catalog() -> Vec<Value> {
                     "include_git": {
                         "type": "boolean",
                         "description": "Include bounded git status/HEAD summary for authorized local terminal cwds."
+                    },
+                    "include_ended": {
+                        "type": "boolean",
+                        "description": "When true, include ended/destroyed sessions in kernel_sessions (default false)."
                     }
                 }
             }),
@@ -456,7 +460,9 @@ pub fn pro_tool_catalog() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "computer": { "type": "string", "description": "Target direct_enrolled device when >1 computer is online." },
-                    "target": { "type": "string", "description": "Agent pane address or name; use \"<machine>/<pane>\" for hc_remote targets." },
+                    "target": { "type": "string", "description": "Agent pane address or name; accepts `<kernel>:<native_id>` (hc/rex/tmux/mm_native) or `<machine>/<pane>` for hc_remote." },
+                    "kernel": { "type": "string", "description": "Optional kernel to spawn on when no target is supplied (hc|rex|tmux|mm_native)." },
+                    "command": { "type": "array", "items": { "type": "string" }, "description": "Optional command argv when spawning a new kernel session." },
                     "prompt": { "type": "string", "description": "Scoped task instruction with acceptance criteria." },
                     "approval_id": { "type": "string", "description": "Single-use ticket from approval_pending to resume in-place after human approval." }
                 },
@@ -743,6 +749,7 @@ pub async fn handle_jsonrpc_request_with_caller(
                             .collect()
                     });
                 let resp = if tool_name == "task_events" {
+                    crate::host::refresh_kernel_transitions(runtime).await;
                     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
                     let (latest_cursor, has_more, events) = runtime
                         .ipc_state
@@ -761,6 +768,7 @@ pub async fn handle_jsonrpc_request_with_caller(
                     let deadline =
                         std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
                     loop {
+                        crate::host::refresh_kernel_transitions(runtime).await;
                         let (latest_cursor, _has_more, events) = runtime
                             .ipc_state
                             .query_local_task_events(since_cursor, true, task_ids.as_deref(), 50);

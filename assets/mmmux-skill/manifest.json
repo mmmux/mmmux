@@ -1,10 +1,10 @@
 {
   "name": "mmmux",
-  "version": "26.1228.23",
-  "server_version_pin": "26.1228.23",
+  "version": "26.1228.24",
+  "server_version_pin": "26.1228.24",
   "entrypoint": "SKILL.md",
   "sha256": {
-    "SKILL.md": "2fe907e2c7d60aad0b471f9262c0ec6269a4de200868cee8660a53157503fb14",
+    "SKILL.md": "dc3d3db8d5f995e3d9cddfb00a3b1aeef11c307d75d010916bfe2c4612d75290",
     "references/bootstrap-and-self-optimization.md": "2d6edb9f01d591db4f008ff7c1934e9cadfab00a866a84a52877b6ac792019c5",
     "references/middleware-backends.md": "b5cfd1a37f7c558307db342ba5d57ae87394bc7f724859f499e38125f4de5c60",
     "references/orchestration-protocol.md": "7386612b0cc520cf9a85f6528ed7484fa7653da4904e09be329e450a9455f4dc",
