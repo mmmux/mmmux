@@ -1811,12 +1811,523 @@ impl PtyTerminalBackend for LocalPtySessionRegistry {
     }
 }
 
+#[cfg(unix)]
+static ATTACH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+fn build_sanitized_attach_cmd(bin: &str, isolated_tmp_dir: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "TMUX",
+        "TMUX_TMPDIR",
+        "HC_SOCKET",
+        "REX_SOCKET",
+        "XDG_RUNTIME_DIR",
+    ] {
+        if let Ok(val) = std::env::var(key)
+            && !val.is_empty()
+        {
+            cmd.env(key, val);
+        }
+    }
+    if std::env::var_os("PATH").is_none_or(|v| v.is_empty()) {
+        cmd.env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+    }
+    cmd.env("TERM", "xterm-256color");
+    let tmp_s = isolated_tmp_dir.to_string_lossy().into_owned();
+    cmd.env("TMPDIR", &tmp_s);
+    cmd.env("TMP", &tmp_s);
+    cmd.env("TEMP", tmp_s);
+    cmd
+}
+
+#[cfg(unix)]
+fn create_isolated_attach_tmp_dir(tmp_root: &Path, tag: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let seq = ATTACH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = tmp_root.join(format!(
+        "attach-{tag}-{}-{}-{seq}",
+        std::process::id(),
+        unix_now()
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create isolated attach dir: {e}"))?;
+    let perms = std::fs::Permissions::from_mode(0o700);
+    let _ = std::fs::set_permissions(&dir, perms);
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn resolve_tmux_session_target(
+    tmux_bin: &str,
+    server_name: Option<&str>,
+    native_pane_id: &str,
+    tmp_dir: &Path,
+) -> String {
+    let mut sel = build_sanitized_attach_cmd(tmux_bin, tmp_dir);
+    if let Some(srv) = server_name.filter(|s| !s.is_empty()) {
+        sel.args(["-L", srv]);
+    }
+    let _ = sel.args(["select-pane", "-t", native_pane_id]).output();
+
+    let mut query = build_sanitized_attach_cmd(tmux_bin, tmp_dir);
+    if let Some(srv) = server_name.filter(|s| !s.is_empty()) {
+        query.args(["-L", srv]);
+    }
+    if let Ok(out) = query
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            native_pane_id,
+            "#{session_name}",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let sess = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !sess.is_empty() {
+            return sess;
+        }
+    }
+    native_pane_id.to_owned()
+}
+
+/// Non-destructive sub-PTY bridge wrapping an external kernel attach client
+/// (`hc attach`, `tmux attach-session`, `rex attach`) inside an isolated
+/// `setsid()` + `env_clear()` + `0700` temp-dir child process.
+#[cfg(unix)]
+struct ExternalKernelPtyHandle {
+    session: Arc<LocalPtySession>,
+    kernel: mmmux_core::session_kernel::KernelKind,
+    child: Mutex<Option<std::process::Child>>,
+    isolated_tmp_dir: PathBuf,
+    detached: AtomicBool,
+}
+
+#[cfg(unix)]
+impl ExternalKernelPtyHandle {
+    fn open(
+        kernel_registry: &mmmux_core::session_kernel::SessionKernelRegistry,
+        tmp_root: &Path,
+        kernel: mmmux_core::session_kernel::KernelKind,
+        native_id: &str,
+        spec: PtyOpenSpec,
+    ) -> Result<Arc<Self>, String> {
+        use mmmux_core::session_kernel::KernelKind;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::process::CommandExt as _;
+
+        let isolated_tmp_dir = create_isolated_attach_tmp_dir(tmp_root, kernel.as_str())?;
+        let mut cmd = match kernel {
+            KernelKind::HerdrCore => {
+                let bin = kernel_registry
+                    .herdr()
+                    .cli_binary()
+                    .map(str::to_owned)
+                    .or({
+                        #[cfg(not(test))]
+                        {
+                            mmmux_core::channel_adapter::discover_hc_binary()
+                        }
+                        #[cfg(test)]
+                        {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| "hc binary not available for attach".to_owned())?;
+                let mut c = build_sanitized_attach_cmd(&bin, &isolated_tmp_dir);
+                c.arg("attach");
+                if spec.rw_mode == PtyAttachMode::ReadOnly {
+                    c.arg("--observe");
+                }
+                c.arg(native_id);
+                c
+            }
+            KernelKind::Tmux => {
+                let tmux = kernel_registry.tmux();
+                let bin = tmux
+                    .cli_binary()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "tmux binary not available for attach".to_owned())?;
+                let srv = tmux.server_name().map(str::to_owned);
+                let target_session =
+                    resolve_tmux_session_target(&bin, srv.as_deref(), native_id, &isolated_tmp_dir);
+                let mut c = build_sanitized_attach_cmd(&bin, &isolated_tmp_dir);
+                if let Some(s) = srv.as_deref().filter(|v| !v.is_empty()) {
+                    c.args(["-L", s]);
+                }
+                c.args(["attach-session", "-t", &target_session]);
+                if spec.rw_mode == PtyAttachMode::ReadOnly {
+                    c.arg("-r");
+                }
+                c
+            }
+            KernelKind::Rex => {
+                let bin = kernel_registry
+                    .rex()
+                    .cli_binary()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "rex binary not available for attach".to_owned())?;
+                let mut c = build_sanitized_attach_cmd(&bin, &isolated_tmp_dir);
+                c.args(["attach", native_id]);
+                c
+            }
+            KernelKind::MmNative => {
+                let _ = std::fs::remove_dir_all(&isolated_tmp_dir);
+                return Err("mm_native does not use ExternalKernelPtyHandle".to_owned());
+            }
+        };
+
+        let mut master_raw: libc::c_int = -1;
+        let mut slave_raw: libc::c_int = -1;
+        if unsafe {
+            libc::openpty(
+                &mut master_raw,
+                &mut slave_raw,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } != 0
+        {
+            let _ = std::fs::remove_dir_all(&isolated_tmp_dir);
+            return Err(format!("openpty: {}", std::io::Error::last_os_error()));
+        }
+        let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
+        let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+        let ws = libc::winsize {
+            ws_row: spec.rows.max(1),
+            ws_col: spec.cols.max(1),
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let _ = unsafe { libc::ioctl(master_fd.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+
+        let slave_in = unsafe { OwnedFd::from_raw_fd(libc::dup(slave_fd.as_raw_fd())) };
+        let slave_out = unsafe { OwnedFd::from_raw_fd(libc::dup(slave_fd.as_raw_fd())) };
+        let slave_err = unsafe { OwnedFd::from_raw_fd(libc::dup(slave_fd.as_raw_fd())) };
+        cmd.stdin(std::process::Stdio::from(slave_in))
+            .stdout(std::process::Stdio::from(slave_out))
+            .stderr(std::process::Stdio::from(slave_err));
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(target_env = "musl")]
+                let _ = libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as libc::c_int, 0);
+                #[cfg(not(target_env = "musl"))]
+                let _ = libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as libc::c_ulong, 0);
+                Ok(())
+            });
+        }
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                drop(slave_fd);
+                drop(master_fd);
+                let _ = std::fs::remove_dir_all(&isolated_tmp_dir);
+                return Err(format!("spawn {} attach client: {e}", kernel.as_str()));
+            }
+        };
+        drop(slave_fd);
+
+        let session = Arc::new(LocalPtySession::new(spec.terminal_id.clone()));
+        if let Ok(mut c) = session.cols.lock() {
+            *c = spec.cols;
+        }
+        if let Ok(mut r) = session.rows.lock() {
+            *r = spec.rows;
+        }
+        let read_raw = unsafe { libc::dup(master_fd.as_raw_fd()) };
+        if read_raw >= 0 {
+            let read_fd = unsafe { OwnedFd::from_raw_fd(read_raw) };
+            let session_reader = Arc::clone(&session);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let rc = unsafe {
+                        libc::read(
+                            read_fd.as_raw_fd(),
+                            buf.as_mut_ptr().cast::<libc::c_void>(),
+                            buf.len(),
+                        )
+                    };
+                    if rc > 0 {
+                        session_reader.push_output(&buf[..rc as usize]);
+                    } else if rc == 0 {
+                        session_reader.mark_output_eof();
+                        break;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        session_reader.mark_output_eof();
+                        break;
+                    }
+                }
+            });
+        }
+        if let Ok(mut g) = session.pty_master.lock() {
+            *g = Some(master_fd);
+        }
+
+        Ok(Arc::new(Self {
+            session,
+            kernel,
+            child: Mutex::new(Some(child)),
+            isolated_tmp_dir,
+            detached: AtomicBool::new(false),
+        }))
+    }
+
+    fn detach_internal(&self) {
+        if self.detached.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Best-effort client-side detach sequence before tearing down the bridge PTY.
+        match self.kernel {
+            mmmux_core::session_kernel::KernelKind::HerdrCore => {
+                let _ = self.session.write_raw_input(b"\x1c");
+            }
+            mmmux_core::session_kernel::KernelKind::Tmux => {
+                let _ = self.session.write_raw_input(b"\x02d");
+            }
+            _ => {}
+        }
+        self.session.alive.store(false, Ordering::Release);
+        if let Ok(mut g) = self.session.pty_master.lock() {
+            drop(g.take());
+        }
+        if let Ok(mut child_opt) = self.child.lock()
+            && let Some(mut child) = child_opt.take()
+        {
+            // Terminate ONLY the local attach client child, never the underlying pane/server.
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+        self.session.mark_output_eof();
+        let _ = std::fs::remove_dir_all(&self.isolated_tmp_dir);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ExternalKernelPtyHandle {
+    fn drop(&mut self) {
+        self.detach_internal();
+    }
+}
+
+#[cfg(unix)]
+impl PtyTerminalHandle for ExternalKernelPtyHandle {
+    fn terminal_generation(&self) -> u64 {
+        self.session.generation.load(Ordering::Acquire)
+    }
+
+    fn read_output(
+        &self,
+        max_bytes: usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PtyReadOutcome, String>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            loop {
+                let notified = self.session.output_notify.notified();
+                {
+                    let mut buf = self
+                        .session
+                        .output_buf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !buf.is_empty() {
+                        let take = buf.len().min(max_bytes.max(1));
+                        let chunk: Vec<u8> = buf.drain(..take).collect();
+                        return Ok(PtyReadOutcome::Data(chunk));
+                    }
+                    if self.session.output_eof.load(Ordering::Acquire) {
+                        return Ok(PtyReadOutcome::Eof);
+                    }
+                }
+                notified.await;
+            }
+        })
+    }
+
+    fn write_input(&self, data: &[u8]) -> Result<(), String> {
+        self.session.write_raw_input(data)
+    }
+
+    fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        if let Ok(mut c) = self.session.cols.lock() {
+            *c = cols;
+        }
+        if let Ok(mut r) = self.session.rows.lock() {
+            *r = rows;
+        }
+        if let Ok(guard) = self.session.pty_master.lock()
+            && let Some(ref fd) = *guard
+        {
+            use std::os::fd::AsRawFd as _;
+            let ws = libc::winsize {
+                ws_row: rows.max(1),
+                ws_col: cols.max(1),
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            let _ = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+        }
+        Ok(())
+    }
+
+    fn close_input_eof(&self) -> Result<(), String> {
+        self.session.input_eof_closed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn detach(&self) {
+        self.detach_internal();
+    }
+}
+
 /// Composite PTY backend unifying legacy [`LocalPtySessionRegistry`] entries
-/// and live in-process [`mmmux_core::session_kernel::MmNativeKernel`] PTY sessions
-/// behind one [`PtyAttachHostManager`] single-writer lease table.
+/// and all four [`mmmux_core::session_kernel::SessionKernelRegistry`] kernels
+/// (`hc`, `rex`, `tmux`, `mm_native`) behind one [`PtyAttachHostManager`]
+/// single-writer lease table.
 pub struct CompositePtyBackend {
     legacy: Arc<LocalPtySessionRegistry>,
-    mm_native: Arc<mmmux_core::session_kernel::MmNativeKernel>,
+    kernel_registry: Arc<mmmux_core::session_kernel::SessionKernelRegistry>,
+    tmp_root: PathBuf,
+}
+
+impl CompositePtyBackend {
+    fn verify_external_target(
+        &self,
+        kernel: mmmux_core::session_kernel::KernelKind,
+        native_id: &str,
+        terminal_id: &str,
+    ) -> Result<u64, String> {
+        use mmmux_core::session_kernel::KernelKind;
+        match kernel {
+            KernelKind::Tmux => {
+                let tmux = self.kernel_registry.tmux();
+                let bin = tmux
+                    .cli_binary()
+                    .ok_or_else(|| format!("unknown terminal_id '{terminal_id}'"))?;
+                let mut cmd = std::process::Command::new(bin);
+                if let Some(srv) = tmux.server_name().filter(|s| !s.is_empty()) {
+                    cmd.args(["-L", srv]);
+                }
+                let out = cmd
+                    .args(["list-panes", "-a", "-F", "#{pane_id}"])
+                    .output()
+                    .map_err(|e| format!("tmux list-panes failed: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!("unknown terminal_id '{terminal_id}'"));
+                }
+                let exists = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .any(|line| line.trim() == native_id);
+                if exists {
+                    Ok(1)
+                } else {
+                    Err(format!("unknown terminal_id '{terminal_id}'"))
+                }
+            }
+            KernelKind::HerdrCore => {
+                let bin = self
+                    .kernel_registry
+                    .herdr()
+                    .cli_binary()
+                    .map(str::to_owned)
+                    .or({
+                        #[cfg(not(test))]
+                        {
+                            mmmux_core::channel_adapter::discover_hc_binary()
+                        }
+                        #[cfg(test)]
+                        {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| format!("unknown terminal_id '{terminal_id}'"))?;
+                let adapter = HcCliAdapter { binary: bin };
+                let snap = adapter
+                    .ls_json()
+                    .map_err(|e| format!("hc ls failed: {e}"))?;
+                let exists = snap
+                    .terminals
+                    .iter()
+                    .any(|t| t.address == native_id || t.name.as_deref() == Some(native_id));
+                if exists {
+                    Ok(1)
+                } else {
+                    Err(format!("unknown terminal_id '{terminal_id}'"))
+                }
+            }
+            KernelKind::Rex => {
+                let rex = self.kernel_registry.rex();
+                let bin = rex
+                    .cli_binary()
+                    .ok_or_else(|| format!("unknown terminal_id '{terminal_id}'"))?;
+                let out = std::process::Command::new(bin)
+                    .args(["ls", "--json"])
+                    .output()
+                    .map_err(|e| format!("rex ls failed: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!("unknown terminal_id '{terminal_id}'"));
+                }
+                let val: Value = serde_json::from_slice(&out.stdout)
+                    .map_err(|e| format!("parse rex ls: {e}"))?;
+                let arr = val
+                    .get("sessions")
+                    .or_else(|| val.get("panes"))
+                    .or_else(|| val.get("blocks"))
+                    .and_then(Value::as_array)
+                    .or_else(|| val.as_array());
+                let exists = arr.is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("id")
+                            .or_else(|| item.get("session_id"))
+                            .or_else(|| item.get("block_id"))
+                            .and_then(Value::as_str)
+                            == Some(native_id)
+                    })
+                });
+                if exists {
+                    Ok(1)
+                } else {
+                    Err(format!("unknown terminal_id '{terminal_id}'"))
+                }
+            }
+            KernelKind::MmNative => self
+                .kernel_registry
+                .mm_native()
+                .terminal_generation(terminal_id),
+        }
+    }
 }
 
 impl PtyTerminalBackend for CompositePtyBackend {
@@ -1828,7 +2339,22 @@ impl PtyTerminalBackend for CompositePtyBackend {
         if stripped != terminal_id && self.legacy.get_session(stripped).is_some() {
             return self.legacy.terminal_generation(stripped);
         }
-        self.mm_native.terminal_generation(terminal_id)
+        if let Ok(gen_id) = self
+            .kernel_registry
+            .mm_native()
+            .terminal_generation(terminal_id)
+        {
+            return Ok(gen_id);
+        }
+        let parsed = mmmux_core::session_kernel::CanonicalSessionId::parse(terminal_id)
+            .map_err(|_| format!("unknown terminal_id '{terminal_id}'"))?;
+        let Some(kernel) = parsed.kernel() else {
+            return Err(format!("unknown terminal_id '{terminal_id}'"));
+        };
+        if kernel == mmmux_core::session_kernel::KernelKind::MmNative {
+            return Err(format!("unknown terminal_id '{terminal_id}'"));
+        }
+        self.verify_external_target(kernel, parsed.native_id(), terminal_id)
     }
 
     fn open_session(&self, spec: PtyOpenSpec) -> Result<Arc<dyn PtyTerminalHandle>, String> {
@@ -1841,7 +2367,31 @@ impl PtyTerminalBackend for CompositePtyBackend {
             adjusted.terminal_id = stripped;
             return self.legacy.open_session(adjusted);
         }
-        self.mm_native.open_session(spec)
+        let parsed = mmmux_core::session_kernel::CanonicalSessionId::parse(&spec.terminal_id)
+            .map_err(|_| format!("unknown terminal_id '{}'", spec.terminal_id))?;
+        let Some(kernel) = parsed.kernel() else {
+            return Err(format!("unknown terminal_id '{}'", spec.terminal_id));
+        };
+        if kernel == mmmux_core::session_kernel::KernelKind::MmNative {
+            return self.kernel_registry.mm_native().open_session(spec);
+        }
+        #[cfg(unix)]
+        {
+            self.verify_external_target(kernel, parsed.native_id(), &spec.terminal_id)?;
+            let handle = ExternalKernelPtyHandle::open(
+                &self.kernel_registry,
+                &self.tmp_root,
+                kernel,
+                parsed.native_id(),
+                spec,
+            )?;
+            Ok(handle as Arc<dyn PtyTerminalHandle>)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = kernel;
+            Err("external kernel sub-PTY attach requires unix".to_owned())
+        }
     }
 }
 
@@ -1926,7 +2476,7 @@ impl HostV2Runtime {
         let kernel_registry = Arc::new(mmmux_core::session_kernel::SessionKernelRegistry::new(
             resolved_dev_id.clone(),
             default_sock,
-            default_tmp_root,
+            default_tmp_root.clone(),
             None,
             None,
             None,
@@ -1934,7 +2484,8 @@ impl HostV2Runtime {
         ipc_state.set_session_registry(Some(Arc::clone(&kernel_registry)));
         let composite_pty = Arc::new(CompositePtyBackend {
             legacy: Arc::clone(&pty_backend),
-            mm_native: kernel_registry.mm_native(),
+            kernel_registry: Arc::clone(&kernel_registry),
+            tmp_root: default_tmp_root,
         });
         let pty_attach = Arc::new(PtyAttachHostManager::new(
             Arc::clone(&guard),
@@ -8550,11 +9101,24 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 "kill_switch": kill_switch,
                 "relay_rtt_ms": runtime.ipc_state.relay_rtt_ms(),
             });
-            if let Ok(hc) = discover_hc_adapter(runtime)
-                && let Ok(snap) = hc.ls_json()
+            let health_matrix = runtime.kernel_registry.kernel_health_matrix().await;
+            let mut local_backends: Vec<String> = health_matrix
+                .into_iter()
+                .filter(|h| h.available)
+                .map(|h| h.kernel.as_str().to_owned())
+                .collect();
+            let hc_snap_opt = discover_hc_adapter(runtime)
+                .ok()
+                .and_then(|hc| hc.ls_json().ok().map(|snap| (hc, snap)));
+            if hc_snap_opt.is_some() && !local_backends.iter().any(|b| b == "hc") {
+                local_backends.insert(0, "hc".to_owned());
+            }
+            if let Some(obj) = status.as_object_mut() {
+                obj.insert("local_backends".to_owned(), json!(local_backends));
+            }
+            if let Some((hc, snap)) = hc_snap_opt
                 && let Some(obj) = status.as_object_mut()
             {
-                obj.insert("local_backends".to_owned(), json!(["hc"]));
                 let machines: Vec<Value> = snap
                     .machines
                     .iter()
@@ -8657,6 +9221,121 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 obj.insert("filtered_terminals".to_owned(), json!(filtered_terminals));
                 obj.insert("hc_machines".to_owned(), Value::Array(machines));
                 obj.insert("hc_terminals".to_owned(), Value::Array(terminals));
+            }
+            if let Some(obj) = status.as_object_mut() {
+                let all_kernel_sessions = runtime.kernel_registry.list_all_sessions().await;
+                let filtered_non_hc: Vec<mmmux_core::session_kernel::KernelSessionSnapshot> =
+                    all_kernel_sessions
+                        .into_iter()
+                        .filter(|s| s.kernel != mmmux_core::session_kernel::KernelKind::HerdrCore)
+                        .filter(|s| {
+                            if targets.is_empty() {
+                                return true;
+                            }
+                            targets.iter().any(|raw_t| {
+                                let t = raw_t.trim();
+                                s.session_id.as_str() == t
+                                    || s.native_id == t
+                                    || s.title.as_deref() == Some(t)
+                            })
+                        })
+                        .filter(|s| {
+                            if status_filter.is_empty() {
+                                return true;
+                            }
+                            status_filter.iter().any(|raw_f| {
+                                let f = raw_f.trim().to_ascii_lowercase();
+                                s.exec_status.eq_ignore_ascii_case(&f)
+                                    || s.lifecycle_state.eq_ignore_ascii_case(&f)
+                            })
+                        })
+                        .collect();
+                let allow_kernel_enrich = filtered_non_hc.len() <= MAX_AUTO_ENRICH
+                    || (!targets.is_empty() && filtered_non_hc.len() <= MAX_EXPLICIT_ENRICH);
+                let mut kernel_sessions_json = Vec::with_capacity(filtered_non_hc.len());
+                for s in filtered_non_hc {
+                    let safe_title = s
+                        .title
+                        .as_deref()
+                        .map(|t| mmmux_core::secret_redactor::redact_and_truncate_summary(t).0);
+                    let safe_summary = s
+                        .compact_summary
+                        .as_deref()
+                        .map(|m| mmmux_core::secret_redactor::redact_and_truncate_summary(m).0);
+                    let mut entry = json!({
+                        "session_id": s.session_id.as_str(),
+                        "kernel": s.kernel.as_str(),
+                        "native_id": s.native_id,
+                        "title": safe_title,
+                        "agent_kind": s.agent_kind,
+                        "cwd": s.cwd,
+                        "lifecycle_state": s.lifecycle_state,
+                        "exec_status": s.exec_status,
+                        "status_confidence": s.status_confidence.as_str(),
+                        "compact_summary": safe_summary,
+                        "enrollment_mode": s.enrollment_mode.as_str(),
+                        "parent_session_id": s.parent_session_id.as_ref().map(|p| p.as_str()),
+                    });
+                    if allow_kernel_enrich
+                        && (include_tail_lines > 0 || include_git)
+                        && let Some(map) = entry.as_object_mut()
+                    {
+                        let cwd_auth = if full_access_enabled {
+                            Ok(())
+                        } else if let Some(cwd) =
+                            s.cwd.as_deref().map(str::trim).filter(|v| !v.is_empty())
+                        {
+                            match authorize_git_cwd(cwd, false, &authorized_workspaces) {
+                                Ok(_) => Ok(()),
+                                Err("unauthorized_workspace") => {
+                                    Err("cwd_outside_authorized_workspace")
+                                }
+                                Err(other) => Err(other),
+                            }
+                        } else {
+                            Err("missing_cwd")
+                        };
+                        if include_tail_lines > 0 {
+                            match cwd_auth {
+                                Err(reason) => {
+                                    map.insert("tail_skipped_reason".to_owned(), json!(reason));
+                                }
+                                Ok(()) => {
+                                    let tail = runtime
+                                        .kernel_registry
+                                        .read_tail(&s.session_id, include_tail_lines)
+                                        .await
+                                        .map(|raw| {
+                                            mmmux_core::secret_redactor::redact_terminal_tail(
+                                                &raw,
+                                                include_tail_lines,
+                                                8192,
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    map.insert("tail".to_owned(), json!(tail));
+                                }
+                            }
+                        }
+                        if include_git {
+                            let git_val = if let Some(cwd) = s.cwd.as_deref() {
+                                collect_bounded_git_snapshot(
+                                    cwd,
+                                    full_access_enabled,
+                                    &authorized_workspaces,
+                                )
+                            } else {
+                                json!({ "ok": false, "reason": "missing_cwd" })
+                            };
+                            map.insert("git".to_owned(), git_val);
+                        }
+                    }
+                    kernel_sessions_json.push(entry);
+                }
+                obj.insert(
+                    "kernel_sessions".to_owned(),
+                    Value::Array(kernel_sessions_json),
+                );
             }
             json!({
                 "content": [{ "type": "text", "text": serde_json::to_string_pretty(&status).unwrap_or_default() }],
@@ -16889,9 +17568,16 @@ esac
             cancel_rx.clone(),
         )
         .await;
-        assert_eq!(
-            inspect_res["structuredContent"]["local_backends"],
-            json!(["hc"])
+        let backends = inspect_res["structuredContent"]["local_backends"]
+            .as_array()
+            .expect("local_backends array");
+        assert!(
+            backends.iter().any(|b| b == "hc"),
+            "missing hc in {backends:?}"
+        );
+        assert!(
+            backends.iter().any(|b| b == "mm_native"),
+            "missing mm_native in {backends:?}"
         );
         assert_eq!(
             inspect_res["structuredContent"]["hc_terminals"][0]["address"],
@@ -18096,5 +18782,257 @@ esac
         let _ = stop_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
         srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m2c_composite_pty_backend_bridges_all_four_kernels_and_detaches_cleanly() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = std::env::temp_dir().join(format!(
+            "m2c_pty_bridge_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let marker_dir = tmp.join("markers");
+        std::fs::create_dir_all(&marker_dir).unwrap();
+
+        let mk_script = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            std::fs::write(&p, body).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+
+        let hc_bin = mk_script(
+            "fake_hc.sh",
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = "ls" ]; then
+  echo '{{"terminals":[{{"address":"t77","status":"working","name":"hc-live"}}]}}'
+  exit 0
+fi
+if [ "$1" = "attach" ]; then
+  echo "HC_BRIDGE_READY:$2"
+  echo "alive" > "{}/hc_attached"
+  trap 'echo "clean" > "{}/hc_detached"; exit 0' TERM
+  while true; do sleep 0.1; done
+fi
+exit 1
+"#,
+                marker_dir.display(),
+                marker_dir.display()
+            ),
+        );
+        let tmux_bin = mk_script(
+            "fake_tmux.sh",
+            &format!(
+                r#"#!/bin/sh
+case "$1" in
+  list-panes) echo "%9"; exit 0 ;;
+  select-pane) exit 0 ;;
+  display-message) echo "m2c_sess"; exit 0 ;;
+  attach-session)
+    echo "TMUX_BRIDGE_READY:$3"
+    echo "alive" > "{}/tmux_attached"
+    trap 'echo "clean" > "{}/tmux_detached"; exit 0' TERM
+    while true; do sleep 0.1; done
+    ;;
+  *) exit 0 ;;
+esac
+"#,
+                marker_dir.display(),
+                marker_dir.display()
+            ),
+        );
+        let rex_bin = mk_script(
+            "fake_rex.sh",
+            &format!(
+                r#"#!/bin/sh
+case "$1" in
+  ls) echo '[{{"id":"blk_8","status":"idle"}}]' ; exit 0 ;;
+  attach)
+    echo "REX_BRIDGE_READY:$2"
+    echo "alive" > "{}/rex_attached"
+    trap 'echo "clean" > "{}/rex_detached"; exit 0' TERM
+    while true; do sleep 0.1; done
+    ;;
+  *) exit 0 ;;
+esac
+"#,
+                marker_dir.display(),
+                marker_dir.display()
+            ),
+        );
+
+        let reg = Arc::new(mmmux_core::session_kernel::SessionKernelRegistry::new(
+            "dev_m2c",
+            tmp.join("mmmuxd.sock"),
+            tmp.join("pty-tmp"),
+            Some(tmp.join("no_hc.sock")),
+            Some(hc_bin),
+            None,
+        ));
+        reg.reconfigure_rex(Some(tmp.join("no_rex.sock")), Some(rex_bin));
+        reg.reconfigure_tmux(Some(tmux_bin), None);
+
+        let backend = CompositePtyBackend {
+            legacy: Arc::new(LocalPtySessionRegistry::new()),
+            kernel_registry: Arc::clone(&reg),
+            tmp_root: tmp.join("attach-tmp"),
+        };
+
+        for (tid, expect_marker) in [
+            ("hc:t77", "HC_BRIDGE_READY:t77"),
+            ("tmux:%9", "TMUX_BRIDGE_READY:m2c_sess"),
+            ("rex:blk_8", "REX_BRIDGE_READY:blk_8"),
+        ] {
+            let gen_id = backend.terminal_generation(tid).expect("target generation");
+            assert_eq!(gen_id, 1);
+            let handle = backend
+                .open_session(PtyOpenSpec {
+                    terminal_id: tid.to_owned(),
+                    cols: 80,
+                    rows: 24,
+                    rw_mode: mmmux_proto::pty_attach::PtyAttachMode::ReadWrite,
+                })
+                .expect("open external attach handle");
+            let mut seen = String::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline && !seen.contains(expect_marker) {
+                match tokio::time::timeout(Duration::from_millis(500), handle.read_output(4096))
+                    .await
+                {
+                    Ok(Ok(PtyReadOutcome::Data(bytes))) => {
+                        seen.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    _ => break,
+                }
+            }
+            assert!(
+                seen.contains(expect_marker),
+                "tid={tid} expected {expect_marker}, got {seen:?}"
+            );
+            handle.resize(100, 30).expect("resize");
+            handle.detach();
+        }
+
+        // mm_native continues routing directly to the in-process kernel.
+        let spawned = reg
+            .spawn(
+                Some(mmmux_core::session_kernel::KernelKind::MmNative),
+                mmmux_core::session_kernel::SpawnSessionRequest {
+                    command: vec![
+                        "/bin/sh".to_owned(),
+                        "-c".to_owned(),
+                        "echo NATIVE_OK; sleep 5".to_owned(),
+                    ],
+                    cwd: None,
+                    parent_session_id: None,
+                    title: Some("m2c-native".to_owned()),
+                    agent_kind: None,
+                    cols: 80,
+                    rows: 24,
+                    extra_env: BTreeMap::new(),
+                },
+            )
+            .await
+            .expect("spawn mm_native");
+        let n_gen = backend
+            .terminal_generation(spawned.session_id.as_str())
+            .expect("mm_native generation");
+        assert!(n_gen >= 1);
+        let n_handle = backend
+            .open_session(PtyOpenSpec {
+                terminal_id: spawned.session_id.to_string(),
+                cols: 80,
+                rows: 24,
+                rw_mode: mmmux_proto::pty_attach::PtyAttachMode::ReadOnly,
+            })
+            .expect("open mm_native");
+        n_handle.detach();
+        let _ = reg.kill(&spawned.session_id, true).await;
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m2c_mmmux_inspect_exposes_dynamic_local_backends_and_kernel_sessions_safely() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = std::env::temp_dir().join(format!(
+            "m2c_inspect_kernels_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let auth_dir = tmp.join("allowed");
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        let fake_tmux = tmp.join("fake_tmux.sh");
+        std::fs::write(
+            &fake_tmux,
+            r#"#!/bin/sh
+case "$1" in
+  -V) echo "tmux 3.6b" ;;
+  list-panes) printf "%%5\tsess\twin\t/nonexistent_outside\tcodex\t0\ttok=ghp_CanarySecret1234567890abcdef\n" ;;
+  capture-pane) printf "SECRET_SHOULD_NOT_LEAK\n" ;;
+  *) exit 0 ;;
+esac
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_tmux).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_tmux, perms).unwrap();
+
+        let rt = Arc::new(HostV2Runtime::new(
+            crate::pool_slot::CrossDevicePoolSlot::default(),
+            Some("dev_m2c_insp".to_owned()),
+        ));
+        let auth_canon = auth_dir.canonicalize().unwrap();
+        rt.guard.authorize_workspace(&auth_canon).unwrap();
+        rt.kernel_registry
+            .reconfigure_tmux(Some(fake_tmux.to_string_lossy().into_owned()), None);
+
+        let (_tx, cancel_rx) = watch::channel(false);
+        let res = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({
+                "id": 99,
+                "params": {
+                    "name": "mmmux_inspect",
+                    "arguments": { "include_tail_lines": 10 }
+                }
+            }),
+            &rt,
+            None,
+            cancel_rx,
+        )
+        .await;
+        let sc = &res["structuredContent"];
+        let backends = sc["local_backends"].as_array().expect("local_backends");
+        assert!(
+            backends.iter().any(|b| b == "tmux"),
+            "backends={backends:?}"
+        );
+        assert!(
+            backends.iter().any(|b| b == "mm_native"),
+            "backends={backends:?}"
+        );
+        let ksessions = sc["kernel_sessions"].as_array().expect("kernel_sessions");
+        let tmux_entry = ksessions
+            .iter()
+            .find(|s| s["session_id"] == "tmux:%5")
+            .expect("tmux session present");
+        let title = tmux_entry["title"].as_str().unwrap_or("");
+        assert!(!title.contains("ghp_CanarySecret1234567890abcdef"));
+        assert_eq!(
+            tmux_entry["tail_skipped_reason"],
+            "cwd_outside_authorized_workspace"
+        );
+        assert!(tmux_entry.get("tail").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

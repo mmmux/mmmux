@@ -792,6 +792,10 @@ impl HerdrCoreKernel {
         self.socket_path.as_deref()
     }
 
+    pub fn cli_binary(&self) -> Option<&str> {
+        self.cli_binary.as_deref()
+    }
+
     async fn socket_rpc_try_methods(
         &self,
         primary: (&str, Value),

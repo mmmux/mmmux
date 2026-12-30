@@ -41,9 +41,10 @@ test("user keeps native approvals and onboarding interoperable | Given the share
   assert.equal(stages.reduce((total, stage) => total + stage.budget_ms, 0), contract.funnel.total_budget_ms);
   assert.match(onboarding, /signal<Array<\{ event: FunnelStage; duration_ms: number \}>>/);
   assert.ok(ipc.includes('"tray.subscribe"'));
-  assert.ok(view.includes(contract.status_groups.needs_input_border_color));
+  const tokens = read("desktop/mmmux-tray/ui/tokens.ts");
+  assert.ok((view + "\n" + tokens).includes(contract.status_groups.needs_input_border_color));
   for (const [token, properties] of Object.entries(contract.motion_tokens.tokens)) {
-    const implementation = view.match(new RegExp('"' + token + '": \\{ ([^}]+) \\}'))[1];
+    const implementation = (view + "\n" + tokens).match(new RegExp('"' + token + '": \\{ ([^}]+) \\}'))[1];
     const designToken = design.match(new RegExp('  ' + token + ':\\n((?:    [^\\n]+\\n)+)'))[1];
     assert.ok(implementation.includes('duration_ms: ' + properties.duration_ms), token);
     const controls = properties.timing_function.match(/\((.*)\)/)[1];
