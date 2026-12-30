@@ -1,12 +1,8 @@
 import { Animated, Scroll, Text, View, createAnimatedValue, createMotion, effect, reduceMotion, signal } from "nsh";
 import type { ApprovalDecisionWire, PendingApproval, TrayTask } from "./state";
+import { approvalAmber, motionTokens, neutralTokens } from "./ui/tokens";
 
-export const motionTokens = {
-  "approval-enter": { duration_ms: 220, easing: [0.2, 0.9, 0.3, 1.04], paint_only: true },
-  "queue-shift": { duration_ms: 200, easing: [0.2, 0.8, 0.2, 1], paint_only: false },
-  "status-color": { duration_ms: 180, easing: [0.2, 0.7, 0.2, 1], color_space: "oklab", paint_only: true },
-} as const;
-export const approvalAmber = "#f2a33c";
+export { approvalAmber, motionTokens };
 
 export function locateApproval(url: string): string | null {
   return /^mmmux:\/\/guard\?approval_id=(apr_[1-9][0-9]{0,19})$/.exec(url)?.[1] ?? null;
@@ -97,8 +93,8 @@ function oklab(hex: string): number[] {
     1.9779984951*l - 2.428592205*m + 0.4505937099*s,
     0.0259040371*l + 0.7827717662*m - 0.808675766*s];
 }
-const from = oklab("6b7280");
-const to = oklab("f2a33c");
+const from = oklab(neutralTokens.dark.textMuted.slice(1));
+const to = oklab(approvalAmber.slice(1));
 const colors = stops.map(t => "oklab(" + from.map((c, i) => (c + (to[i] - c) * t).toFixed(6)).join(" ") + ")");
 
 export function ApprovalCard(props: {

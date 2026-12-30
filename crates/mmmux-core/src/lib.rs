@@ -13,6 +13,7 @@ pub mod pty_attach_host;
 pub mod screen_rules;
 pub mod secret_redactor;
 pub mod session_kernel;
+pub mod vt_grid;
 
 /// Raw SHA-256 digest of `bytes`.
 pub fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
