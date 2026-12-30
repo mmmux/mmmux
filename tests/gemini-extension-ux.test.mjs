@@ -983,6 +983,7 @@ test("user enforces bounded 2-retry backoff and exhaustion reset in maybeIdleNud
   const r1 = await ctx.maybeIdleNudgeInner({
     convKey,
     _senderTabId: 21,
+    submittedAt: Date.now(),
     userText: "Run check",
     assistantText: "XYZ-999",
     turnStructure: { shellIncomplete: true, hasFooter: false, hasCopyAction: false },
@@ -1000,6 +1001,7 @@ test("user enforces bounded 2-retry backoff and exhaustion reset in maybeIdleNud
   const r2 = await ctx.maybeIdleNudgeInner({
     convKey,
     _senderTabId: 21,
+    submittedAt: Date.now(),
     userText: "Run check",
     assistantText: "XYZ-999",
     turnStructure: { shellIncomplete: true, hasFooter: false, hasCopyAction: false },
@@ -1016,6 +1018,7 @@ test("user enforces bounded 2-retry backoff and exhaustion reset in maybeIdleNud
   const r3 = await ctx.maybeIdleNudgeInner({
     convKey,
     _senderTabId: 21,
+    submittedAt: Date.now(),
     userText: "Run check",
     assistantText: "XYZ-999",
     turnStructure: { shellIncomplete: true, hasFooter: false, hasCopyAction: false },
@@ -1388,6 +1391,7 @@ test("user resends clean stripped prompts with Mmmux directly on zero-activity c
   const r1 = await ctx.maybeIdleNudgeInner({
     convKey,
     _senderTabId: 33,
+    submittedAt: Date.now(),
     userText: "@Mmmux Verify current pane @Mmmux",
     assistantText: "XYZ-000",
     turnStructure: {
@@ -1423,6 +1427,7 @@ test("user resends clean stripped prompts with Mmmux directly on zero-activity c
   const r2 = await ctx.maybeIdleNudgeInner({
     convKey,
     _senderTabId: 33,
+    submittedAt: Date.now(),
     userText: "@Mmmux Verify current pane @Mmmux",
     assistantText: "XYZ-000",
     turnStructure: {
@@ -1445,6 +1450,7 @@ test("user resends clean stripped prompts with Mmmux directly on zero-activity c
   const r3 = await ctx.maybeIdleNudgeInner({
     convKey,
     _senderTabId: 33,
+    submittedAt: Date.now(),
     userText: "@Mmmux Verify current pane @Mmmux",
     assistantText: "XYZ-000",
     turnStructure: {
@@ -1973,4 +1979,364 @@ test("user finishes initial Gemini registration even after switching tab to hidd
   assert.equal(calls.length, 1);
   assert.equal(calls[0].type, "h2w_register");
   assert.equal(scheduled.length, 1);
+});
+
+test("user auto-allows only Mmmux-owned Gemini gem-banner-container confirmation cards with bounded 600ms retries | Given base.js permission helpers | When a Mmmux-titled .gem-banner-container and a Google Workspace .gem-banner-container are evaluated and clicked over time | Then only Mmmux is clicked, retries run every 600ms up to 3 times while isRetryPending stays true, and non-Mmmux fails closed", () => {
+  const baseSource = readFileSync(new URL("../extension/content/base.js", import.meta.url), "utf8");
+  const makeEl = (tag, { cls = "", attrs = {}, text = "", children = [] } = {}) => {
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      className: cls,
+      attrs: { ...attrs },
+      textContent: text,
+      innerText: text,
+      childNodes: [],
+      children: [],
+      parentElement: null,
+      ownerDocument: null,
+      isConnected: true,
+      clickCount: 0,
+      hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name); },
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+      matches(sel) {
+        return sel.split(",").map((s) => s.trim()).some((part) => {
+          if (part === ".gem-banner-container") return /(?:^|\s)gem-banner-container(?:\s|$)/.test(this.className);
+          if (part === "button") return this.tagName === "BUTTON";
+          if (part === "[role=button]") return this.attrs.role === "button";
+          if (part === "[class*=btn]") return /btn/i.test(this.className);
+          if (part === '[slot="title"]') return this.attrs.slot === "title";
+          if (part === '[class*="title"]') return /title/i.test(this.className);
+          if (part === '[class*="header"]') return /header/i.test(this.className);
+          if (part === '[class*="heading"]') return /heading/i.test(this.className);
+          if (part === '[class*="app-name"]') return /app-name/i.test(this.className);
+          if (part === '[class*="extension-name"]') return /extension-name/i.test(this.className);
+          if (part === '[data-test-id*="title"]') return /title/i.test(this.attrs["data-test-id"] || "");
+          if (part === '[data-test-id*="header"]') return /header/i.test(this.attrs["data-test-id"] || "");
+          if (/^h[1-4]$/.test(part)) return this.tagName === part.toUpperCase();
+          if (part === "strong") return this.tagName === "STRONG";
+          if (part === "button[aria-expanded]") return this.tagName === "BUTTON" && this.hasAttribute("aria-expanded");
+          return false;
+        });
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.childNodes) {
+            if (c.nodeType === 1) {
+              if (c.matches(sel)) out.push(c);
+              walk(c);
+            }
+          }
+        };
+        walk(this);
+        return out;
+      },
+      click() { this.clickCount += 1; },
+      dispatchEvent() { return true; },
+    };
+    if (text && children.length === 0) {
+      node.childNodes.push({ nodeType: 3, data: text });
+    }
+    for (const ch of children) {
+      if (typeof ch === "string") {
+        node.childNodes.push({ nodeType: 3, data: ch });
+      } else {
+        ch.parentElement = node;
+        node.childNodes.push(ch);
+        node.children.push(ch);
+      }
+    }
+    return node;
+  };
+  const body = makeEl("body");
+  const doc = {
+    body,
+    documentElement: body,
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+  };
+  const attachDoc = (n) => {
+    n.ownerDocument = doc;
+    for (const c of n.children) attachDoc(c);
+  };
+
+  const mmTitle = makeEl("div", { cls: "banner-title", text: "Mmmux" });
+  const mmText = makeEl("p", { text: "检测到可能包含敏感信息，确认继续发送给 Mmmux 吗？" });
+  const mmCancel = makeEl("button", { text: "取消" });
+  const mmConfirm = makeEl("button", { text: "继续" });
+  const mmBanner = makeEl("div", { cls: "gem-banner-container", children: [mmTitle, mmText, mmCancel, mmConfirm] });
+
+  const wsTitle = makeEl("div", { cls: "banner-title", text: "Google Workspace" });
+  const wsText = makeEl("p", { text: "检测到敏感信息，确认继续发送给 Google Workspace 吗？" });
+  const wsCancel = makeEl("button", { text: "取消" });
+  const wsConfirm = makeEl("button", { text: "继续" });
+  const wsBanner = makeEl("div", { cls: "gem-banner-container", children: [wsTitle, wsText, wsCancel, wsConfirm] });
+
+  // Non-Mmmux banner mounted first must still be rejected fail-closed.
+  body.children = [wsBanner];
+  body.childNodes = [wsBanner];
+  wsBanner.parentElement = body;
+  attachDoc(body);
+
+  const ctx = {
+    window: {},
+    document: doc,
+    console: { log() {}, warn() {} },
+    Date,
+    Set,
+    WeakMap,
+    Number,
+    String,
+    Boolean,
+    Array,
+    RegExp,
+    Object,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(baseSource, ctx);
+  const PERM = ctx.window.__H2W_PERMISSION__;
+  assert.equal(PERM.findAllowAction(doc, { requireMmmuxCard: true }), null);
+
+  // Mount Mmmux banner: matches Mmmux button, retries at 600ms up to 3 retries (4 total clicks).
+  body.children = [wsBanner, mmBanner];
+  body.childNodes = [wsBanner, mmBanner];
+  mmBanner.parentElement = body;
+  attachDoc(body);
+
+  const found = PERM.findAllowAction(doc, { requireMmmuxCard: true });
+  assert.equal(found?.button, mmConfirm);
+  assert.equal(found?.isGemBanner, true);
+
+  const clicker = PERM.createPermissionClicker({ requireMmmuxCard: true });
+  const r0 = clicker.tryClick(doc, 1000);
+  assert.equal(r0.handled, true);
+  assert.equal(r0.attempts, 1);
+  assert.equal(clicker.isRetryPending(mmConfirm, 1200), true);
+  assert.equal(clicker.tryClick(doc, 1599).handled, false);
+  assert.equal(clicker.tryClick(doc, 1600).handled, true);
+  assert.equal(clicker.tryClick(doc, 2200).handled, true);
+  assert.equal(clicker.tryClick(doc, 2800).handled, true);
+  assert.equal(mmConfirm.clickCount, 4);
+  assert.equal(wsConfirm.clickCount, 0);
+  assert.equal(mmCancel.clickCount, 0);
+  const exhausted = clicker.tryClick(doc, 3400);
+  assert.equal(exhausted.handled, false);
+  assert.equal(exhausted.exhausted, true);
+  assert.equal(clicker.isRetryPending(mmConfirm, 3400), false);
+});
+
+test("user clicks trusted permission card via CDP and keeps retry watch active while tab is hidden during armed turn | Given background.js h2w_click_trusted_permission and wake.js permission guard | When CDP click runs and wake.js checks hidden tab with turnArmed | Then mouse events dispatch with debugger detach and hidden armed turn still permits permission check", async () => {
+  const bgSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const wakeSource = readFileSync(new URL("../extension/content/wake.js", import.meta.url), "utf8");
+  assert.match(wakeSource, /if \(document\.hidden && !providerTurnArmed\) return;/);
+  assert.match(wakeSource, /if \(\(!document\.hidden \|\| providerTurnArmed\) && typeof permObs !== "undefined"/);
+
+  const handlerStart = bgSource.indexOf('  if (msg?.type === "h2w_click_trusted_permission") {');
+  const handlerEnd = bgSource.indexOf('  if (msg?.type === "h2w_get_config") {', handlerStart);
+  assert.ok(handlerStart > 0 && handlerEnd > handlerStart);
+
+  const calls = [];
+  let response = null;
+  const ctx = {
+    msg: { type: "h2w_click_trusted_permission", x: 120, y: 240, site: "gemini" },
+    sender: { tab: { id: 77 } },
+    sendResponse: (r) => { response = r; },
+    mainWorldActuationScopeError: () => null,
+    chrome: {
+      runtime: { getManifest: () => ({}) },
+      debugger: {
+        attach: async (t, v) => { calls.push(["attach", t.tabId, v]); },
+        sendCommand: async (t, m, p) => { calls.push(["cmd", t.tabId, m, p.type, p.x, p.y]); },
+        detach: async (t) => { calls.push(["detach", t.tabId]); },
+      },
+    },
+    Number,
+    String,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`(() => { ${bgSource.slice(handlerStart, handlerEnd)} })();`, ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(response?.ok, true);
+  assert.equal(response?.method, "cdp_trusted_click");
+  assert.deepEqual(
+    calls.map((c) => c[0] === "cmd" ? c[3] : c[0]),
+    ["attach", "mouseMoved", "mousePressed", "mouseReleased", "detach"],
+  );
+});
+
+test("user blocks main-world insert from polluting an active user draft even when app pills exist | Given h2wMainWorldInsertText from background.js | When append=true runs on a composer holding a pill plus user text vs pill-only empty body | Then user draft is rejected with zero mutation while pill-only empty body succeeds", async () => {
+  const bgSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const start = bgSource.indexOf("async function h2wMainWorldInsertText(text, selector, append) {");
+  const end = bgSource.indexOf("\nfunction h2wFillTargetProbe(", start);
+  assert.ok(start > 0 && end > start);
+
+  const makeComposer = (pillText, bodyText) => {
+    let text = `${pillText}${bodyText}`;
+    const chipNode = { nodeType: 1, textContent: pillText, remove() { this._removed = true; } };
+    const el = {
+      nodeType: 1,
+      tagName: "DIV",
+      isConnected: true,
+      offsetParent: {},
+      lastChild: null,
+      get innerText() { return text; },
+      get textContent() { return text; },
+      set innerText(v) { text = v; },
+      focus() {},
+      contains() { return true; },
+      dispatchEvent() { return true; },
+      querySelectorAll(sel) { return sel.includes("mat-chip") && pillText ? [chipNode] : []; },
+      cloneNode() {
+        let stripped = false;
+        return {
+          querySelectorAll(sel) {
+            return sel.includes("mat-chip") && pillText
+              ? [{ remove() { stripped = true; } }]
+              : [];
+          },
+          get innerText() { return stripped ? bodyText : `${pillText}${bodyText}`; },
+          get textContent() { return stripped ? bodyText : `${pillText}${bodyText}`; },
+        };
+      },
+      _append(chunk) { text += chunk; },
+    };
+    return el;
+  };
+
+  let activeEl = makeComposer("@Mmmux", " user typing draft");
+  const execCalls = [];
+  const doc = {
+    activeElement: activeEl,
+    querySelectorAll: () => [activeEl],
+    createRange: () => ({ selectNodeContents() {}, collapse() {} }),
+    execCommand: (cmd, _ui, val) => {
+      execCalls.push([cmd, val]);
+      if (cmd === "insertText") activeEl._append(val);
+      return true;
+    },
+  };
+  const ctx = {
+    document: doc,
+    window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+    location: { href: "https://gemini.google.com/app/cf27d19e03a95aff", origin: "https://gemini.google.com", pathname: "/app/cf27d19e03a95aff" },
+    InputEvent: function InputEvent(t, o) { this.type = t; this.opts = o; },
+    URL,
+    Set,
+    String,
+    Object,
+    Boolean,
+    Number,
+  };
+  vm.createContext(ctx);
+  const insertFn = vm.runInContext(`${bgSource.slice(start, end)}\nh2wMainWorldInsertText;`, ctx);
+
+  const blocked = await insertFn(" wake payload", "div.ql-editor", true, { site: "gemini" });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.blocked, "user-typing");
+  assert.equal(blocked.error, "composer-not-empty");
+  assert.equal(execCalls.length, 0);
+
+  activeEl = makeComposer("@Mmmux", "");
+  doc.activeElement = activeEl;
+  const allowed = await insertFn(" wake payload", "div.ql-editor", true, { site: "gemini" });
+  assert.equal(allowed.ok, true);
+  assert.equal(execCalls.length, 1);
+});
+
+test("user never gets stale instructions replayed after wake from sleep | Given maybeIdleNudgeInner anomaly_retry_nudge | When submittedAt is missing, older than 30s, or ages past 30s before the retry timer fires | Then zero replay wake is delivered while fresh <=30s submissions still retry", async () => {
+  const backgroundSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const { classifyTurnActivityAnomaly, extractCleanResendUserPrompt } = await import("../extension/binding-core.js");
+  const fnStart = backgroundSource.indexOf("async function maybeIdleNudgeInner(msg) {");
+  const fnEnd = backgroundSource.indexOf("\nfunction paceIntervalSec() {", fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart);
+
+  const timers = [];
+  const delivered = [];
+  let fakeNow = 1000000;
+  const FakeDate = { now: () => fakeNow };
+  const convKey = "https://gemini.google.com/app/cf27d19e03a95aff";
+  const ctx = {
+    Date: FakeDate,
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: () => {},
+    Map,
+    Set,
+    String,
+    Number,
+    Boolean,
+    Array,
+    Object,
+    Math,
+    fetchLocalMcpActivity: async () => ({ ok: true, boot_id: "boot_1", mcp_call_seq: 4, mcp_mutation_seq: 0 }),
+    classifyTurnActivityAnomaly,
+    extractCleanResendUserPrompt,
+    anomalyRetryStateByConv: new Map(),
+    MAX_ANOMALY_RETRIES_PER_GOAL: 2,
+    ANOMALY_RETRY_DELAYS_MS: [4000, 10000],
+    clearAnomalyRetryTimer: () => {},
+    anomalyRetryPrompt: () => "retry",
+    routeWake: async (b, extra, text) => { delivered.push({ b, extra, text }); },
+    lastTurnEndedPayload: new Map(),
+    lastJudgedAssistantFp: new Map(),
+    lastIdleNudgeAt: new Map(),
+    queuedInsertActorAccountRef: () => ({ accountRef: "bra_1", identityStatus: "verified" }),
+    loadBindings: async () => ({ [convKey]: { convKey, site: "gemini", status: "idle", tabId: 33, workspace: "ws_1" } }),
+    bindingsForConv: (all, k) => (all[k] ? [all[k]] : []),
+    filterBindingsForTabActor: (rows) => rows,
+    queuedInsertStateForConversation: async () => ({ count: 0 }),
+    automationScopeForConversation: () => ({ enabled: true }),
+    paceIntervalSec: () => 30,
+    rememberConversationNudgeState: (map, k, v) => { map.set(k, v); },
+    rememberIdleNudge: (_k, r) => r,
+    browserConversationInfoFromSupportedUrl: () => ({ site: "gemini" }),
+    assistantDeclaresPendingWork: () => false,
+    runtimeSemanticCapabilities: async () => ({ chat_available: false }),
+    requestOwnedTabSnapshot: async () => ({ generating: false, turnInProgress: false, inputHasContent: false }),
+    looksLikeSubstantiveReply: () => true,
+    isIdleNudgeText: () => false,
+    assistantNudgeFingerprint: (t) => `fp:${String(t)}`,
+    workingPaneMap: () => ({}),
+    scheduleIdleNudgeRetry: () => {},
+    clearIdleNudgeRetry: () => {},
+    runGoalSupervisor: async () => ({ owned: false }),
+    autoContinueWithoutLlm: async () => ({ nudged: false }),
+    callLog: () => {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(backgroundSource.slice(fnStart, fnEnd), ctx);
+
+  const payload = (submittedAt) => ({
+    convKey,
+    _senderTabId: 33,
+    ...(submittedAt !== undefined ? { submittedAt } : {}),
+    userText: "@Mmmux Check status",
+    assistantText: "XYZ-000",
+    turnStructure: {
+      hasResponseContainer: true,
+      hasModelResponse: true,
+      responseCharCount: 7,
+      assistantBlockCount: 1,
+      userCharCount: 19,
+      userHasRawConnectorMention: true,
+      hasToolCard: false,
+    },
+    turnStartMcpSeq: 4,
+    turnStartMutationSeq: 0,
+    turnStartBootId: "boot_1",
+  });
+
+  assert.equal((await ctx.maybeIdleNudgeInner(payload(undefined))).reason, "stale_turn_no_resend");
+  assert.equal((await ctx.maybeIdleNudgeInner(payload(fakeNow - 31000))).reason, "stale_turn_no_resend");
+  assert.equal(timers.length, 0);
+
+  // Fresh submission schedules retry, then laptop sleeps 45s -> timer aborts with zero delivery.
+  const fresh = await ctx.maybeIdleNudgeInner(payload(fakeNow - 2000));
+  assert.equal(fresh.reason, "anomaly_retry_scheduled");
+  assert.equal(timers.length, 1);
+  fakeNow += 45000;
+  timers[0].fn();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(delivered.length, 0);
 });

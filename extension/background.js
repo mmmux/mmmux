@@ -76,7 +76,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "26.1228.21";
+const H2W_SCRIPT_VERSION = "26.1228.22";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -4325,6 +4325,9 @@ function buildMainWorldIdentityFence(msg, tabId) {
   const expectedDraftText = (site === "gemini" || isClearFence) && typeof msg?.expectedDraftText === "string"
     ? msg.expectedDraftText
     : null;
+  const expectedBodyText = typeof msg?.expectedBodyText === "string"
+    ? msg.expectedBodyText
+    : null;
   const clearExtras = {
     ...(clearMode ? { clearMode: true } : {}),
     ...(clearOpId ? { clearOpId } : {}),
@@ -4334,6 +4337,7 @@ function buildMainWorldIdentityFence(msg, tabId) {
     ...(expectedDocHref ? { expectedDocHref } : {}),
     ...(expectedSiteEpoch !== null ? { expectedSiteEpoch } : {}),
     ...(expectedDraftText !== null ? { expectedDraftText } : {}),
+    ...(expectedBodyText !== null ? { expectedBodyText } : {}),
   };
   if (!expectedSessionRef && !expectedAccountRef && !expectedAccountNativeIdentity) {
     if (site === "gemini") {
@@ -10660,6 +10664,22 @@ async function maybeIdleNudgeInner(msg) {
       row?.status === "working" || Object.keys(workingPaneMap(row)).length > 0
     ));
     if (!hasWorkingWorkspaceForAnomaly) {
+      const ANOMALY_RESEND_MAX_AGE_MS = 30000;
+      const submittedAtMs = Number(msg?.submittedAt);
+      const isFreshRealSubmission = (ts, now = Date.now()) => (
+        Number.isFinite(ts)
+        && ts > 0
+        && (now - ts) >= -5000
+        && (now - ts) <= ANOMALY_RESEND_MAX_AGE_MS
+      );
+      if (anomaly.retryMode === "safe_retry" && !isFreshRealSubmission(submittedAtMs)) {
+        return rememberIdleNudge(convKey, {
+          nudged: false,
+          reason: "stale_turn_no_resend",
+          cause: anomaly.kind,
+          assistant_fp: fp,
+        });
+      }
       const repeatableAnomalyKind = anomaly.kind === "aborted_shell"
         || anomaly.kind === "empty_response"
         || anomaly.kind === "zero_activity_collapse";
@@ -10711,6 +10731,9 @@ async function maybeIdleNudgeInner(msg) {
             if (!cur || cur.timerId !== retryState.timerId) return;
             cur.timerId = null;
             if (!automationScopeForConversation(convKey).enabled) return;
+            if (anomaly.retryMode === "safe_retry" && !isFreshRealSubmission(submittedAtMs, Date.now())) {
+              return;
+            }
             if (typeof automationRuntimeGate === "function") {
               const gate = await automationRuntimeGate();
               if (!gate?.ok) return;
@@ -15324,6 +15347,90 @@ async function h2wMainWorldInsertText(text, selector, append) {
         .replace(/\s+/g, " ")
         .trim();
     };
+    const readNormalizedElTextWithoutAppPills = (targetEl) => {
+      if (targetEl && (targetEl.tagName === "TEXTAREA" || targetEl.tagName === "INPUT") && typeof targetEl.value === "string") {
+        return targetEl.value
+          .replace(/[\u00a0\ufeff\u200b-\u200d\u2060]/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+      const pillSelector = [
+        "[data-inline-selection-pill]",
+        'span[data-appearance="inline-mention"][app-mention-name]',
+        "[data-mention]",
+        "[data-app-id]",
+        "[data-extension-id]",
+        "[data-tool-id]",
+        "[data-connector-id]",
+        ".ql-mention",
+        "mat-chip",
+        "mat-chip-row",
+        ".cdk-visually-hidden",
+      ].join(", ");
+      try {
+        if (typeof targetEl.cloneNode === "function" && typeof targetEl.querySelectorAll === "function") {
+          const clone = targetEl.cloneNode(true);
+          for (const node of clone.querySelectorAll(pillSelector)) {
+            node.remove?.();
+          }
+          return String(clone.innerText || clone.textContent || "")
+            .replace(/[\u00a0\ufeff\u200b-\u200d\u2060]/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+        }
+      } catch (_) {}
+      const stripSet = new Set();
+      if (typeof targetEl.querySelectorAll === "function") {
+        try {
+          for (const node of targetEl.querySelectorAll(pillSelector)) stripSet.add(node);
+        } catch (_) {}
+      }
+      if (stripSet.size > 0 && targetEl.childNodes) {
+        const chunks = [];
+        const walk = (n) => {
+          if (!n || stripSet.has(n)) return;
+          if (n.nodeType === 3) {
+            chunks.push(String(n.data ?? n.textContent ?? ""));
+            return;
+          }
+          if (n.nodeType === 1 && n.childNodes) {
+            for (const c of n.childNodes) walk(c);
+          }
+        };
+        walk(targetEl);
+        return chunks.join("")
+          .replace(/[\u00a0\ufeff\u200b-\u200d\u2060]/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+      return readNormalizedElText(targetEl);
+    };
+    const hasExpectedBodyText = Boolean(
+      identityFence
+      && Object.prototype.hasOwnProperty.call(identityFence, "expectedBodyText")
+      && typeof identityFence.expectedBodyText === "string",
+    );
+    const expectedBodyNorm = hasExpectedBodyText
+      ? identityFence.expectedBodyText
+          .replace(/[\u00a0\ufeff\u200b-\u200d\u2060]/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+      : "";
+    const verifyBodyBeforeInsert = (targetEl) => {
+      if (isClearMode || want === "" || !identityFence || typeof identityFence !== "object") return null;
+      if (identityFence.allowNonEmptyComposer === true && !hasExpectedBodyText) return null;
+      const bodyNow = readNormalizedElTextWithoutAppPills(targetEl);
+      if (hasExpectedBodyText) {
+        if (bodyNow !== expectedBodyNorm) {
+          return { ok: false, committed: false, blocked: "user-typing", error: "composer-not-empty", ...clearOpReply };
+        }
+        return null;
+      }
+      if (bodyNow !== "") {
+        return { ok: false, committed: false, blocked: "user-typing", error: "composer-not-empty", ...clearOpReply };
+      }
+      return null;
+    };
     const expectedDraft = hasExpectedDraft
       ? identityFence.expectedDraftText
           .replace(/[\u00a0\ufeff\u200b-\u200d\u2060]/g, " ")
@@ -15346,6 +15453,8 @@ async function h2wMainWorldInsertText(text, selector, append) {
         }
       }
     }
+    const preFocusBodyErr = verifyBodyBeforeInsert(el);
+    if (preFocusBodyErr) return preFocusBodyErr;
     if (isClearMode && identityFence && typeof identityFence === "object") {
       const hasWebChatEpoch = expectedSiteEpoch !== null;
       const hasBrowserPageFence = identityFence.browserPageClear === true
@@ -15473,6 +15582,8 @@ async function h2wMainWorldInsertText(text, selector, append) {
         } catch (_) {}
         return (el.innerText || el.textContent || "").replace(/[\u00a0\ufeff\u200b-\u200d\u2060]/g, " ").replace(/\s+/g, " ").trim();
       };
+      const preExecBodyErr = verifyBodyBeforeInsert(el);
+      if (preExecBodyErr) return preExecBodyErr;
       const beforeExec = readNormalized();
       ok = withSelfWriteMark(el, () => {
         let inserted = document.execCommand("insertText", false, text);
@@ -17495,6 +17606,47 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       sendResponse(r);
     })().catch((e) => sendResponse({ ok: false, error: e.message }));
+    return true;
+  }
+  if (msg?.type === "h2w_click_trusted_permission") {
+    const tabId = sender.tab?.id;
+    const x = Number(msg?.x);
+    const y = Number(msg?.y);
+    if (!tabId) { sendResponse({ ok: false, error: "no-tab" }); return; }
+    if (chrome.runtime.getManifest().update_url
+        || !chrome.debugger?.attach
+        || !chrome.debugger?.sendCommand
+        || !chrome.debugger?.detach) {
+      sendResponse({ ok: false, error: "trusted-click-unavailable" });
+      return;
+    }
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0) {
+      sendResponse({ ok: false, error: "bad-coords" });
+      return;
+    }
+    const scopeError = typeof mainWorldActuationScopeError === "function"
+      ? mainWorldActuationScopeError(msg, tabId)
+      : null;
+    if (scopeError) { sendResponse({ ok: false, error: scopeError }); return; }
+    const target = { tabId };
+    const send = (method, params) => chrome.debugger.sendCommand(target, method, params);
+    (async () => {
+      let attached = false;
+      try {
+        await chrome.debugger.attach(target, "1.3");
+        attached = true;
+        await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none", buttons: 0 });
+        await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+        await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
+        return { ok: true, method: "cdp_trusted_click" };
+      } catch (e) {
+        return { ok: false, error: `trusted-click-failed:${String(e?.message || e).slice(0, 80)}` };
+      } finally {
+        if (attached) {
+          try { await chrome.debugger.detach(target); } catch (_) {}
+        }
+      }
+    })().then(sendResponse);
     return true;
   }
   if (msg?.type === "h2w_get_config") {

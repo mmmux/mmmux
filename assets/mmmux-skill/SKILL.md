@@ -1,10 +1,10 @@
 ---
 name: mmmux
-version: 26.1228.21
+version: 26.1228.22
 description: Unified mmmux middleware orchestration skill for Run / Task / Dispatch / Decision Gate / SessionStream across hc, rex, and tmux backends, with upper Web Chat, IDE/ADE, Bot, and passthrough MCP support.
 ---
 
-# mmmux Orchestration Skill (`26.1228.21`)
+# mmmux Orchestration Skill (`26.1228.22`)
 
 `mmmux` is the **middleware control plane** between any upper orchestrator (Web Chat, IDE/ADE, Bot, or Webhook) and local or remote execution backends (`hc`, `rex`, `tmux`). Keep this entrypoint compact; load `references/*.md` on demand.
 
@@ -44,7 +44,7 @@ description: Unified mmmux middleware orchestration skill for Run / Task / Dispa
 - **Token-Value Maximization**: Read `final_excerpt` / `[mmmux wake]` first; dispatch-and-yield with zero spin-polling; strip ANSI; resolve interactive blocks in `/supervisor` or tray; triage routine checks to fast models.
 - **Step-Budget Conservation (10–14 Turn Cap)**: Prefer scoped `mmmux_inspect(targets/status_filter)` over unfiltered snapshots, batch file reads into one `mmmux_fs_read(reads=[...])` call (up to 32 slices), issue independent read-only probes in parallel, offload multi-step build/deploy pipelines to `mmmux_exec_start` → `task_wait(timeout_ms<=45000)` → `mmmux_exec_read(offset/max_bytes)`, and yield to `[mmmux wake]` instead of spin-polling.
 
-## On-Demand References (Server `26.1228.21`)
+## On-Demand References (Server `26.1228.22`)
 
 - `references/middleware-backends.md` — `hc` / `rex` / `tmux` normalization matrix & `SessionStream`
 - `references/orchestration-protocol.md` — `Run / Task / Dispatch / Decision Gate`, `worker_done`, `Settled/Ended/Destroyed`
