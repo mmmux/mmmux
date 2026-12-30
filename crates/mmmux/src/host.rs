@@ -1840,6 +1840,11 @@ fn build_sanitized_attach_cmd(bin: &str, isolated_tmp_dir: &Path) -> std::proces
     if std::env::var_os("PATH").is_none_or(|v| v.is_empty()) {
         cmd.env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
     }
+    if std::env::var_os("LANG").is_none_or(|v| v.is_empty())
+        && std::env::var_os("LC_ALL").is_none_or(|v| v.is_empty())
+    {
+        cmd.env("LANG", "C.UTF-8");
+    }
     cmd.env("TERM", "xterm-256color");
     let tmp_s = isolated_tmp_dir.to_string_lossy().into_owned();
     cmd.env("TMPDIR", &tmp_s);

@@ -2169,14 +2169,18 @@ fn list_all_sessions(ctx: &CliContext) -> Vec<Value> {
                 "list-panes",
                 "-a",
                 "-F",
-                "#{pane_id}\t#{session_name}\t#{window_name}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_dead}\t#{pane_title}",
+                "#{pane_id}|MM|#{session_name}|MM|#{window_name}|MM|#{pane_current_path}|MM|#{pane_current_command}|MM|#{pane_dead}|MM|#{pane_title}",
             ])
             .output();
         if let Ok(o) = out
             && o.status.success()
         {
             for line in String::from_utf8_lossy(&o.stdout).lines() {
-                let parts: Vec<&str> = line.split('\t').collect();
+                let parts: Vec<&str> = if line.contains("|MM|") {
+                    line.split("|MM|").collect()
+                } else {
+                    line.split('\t').collect()
+                };
                 if parts.len() < 7 {
                     continue;
                 }
