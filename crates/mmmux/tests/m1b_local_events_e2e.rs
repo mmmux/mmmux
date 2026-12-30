@@ -305,12 +305,39 @@ async fn wake_hook_enforces_loopback_dedupe_redaction_and_kill_switch() {
     let cap_clone = Arc::clone(&captured);
     let srv = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let mut buf = vec![0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
-            if n == 0 {
+            let mut data = Vec::new();
+            let mut tmp = [0u8; 2048];
+            let mut expected_total: Option<usize> = None;
+            while let Ok(n) = stream.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&tmp[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&data[..pos]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + content_len);
+                }
+                if let Some(total) = expected_total
+                    && data.len() >= total
+                {
+                    break;
+                }
+            }
+            if data.is_empty() {
                 continue;
             }
-            let raw = String::from_utf8_lossy(&buf[..n]);
+            let raw = String::from_utf8_lossy(&data);
             if let Some((_, body)) = raw.split_once("\r\n\r\n")
                 && let Ok(val) = serde_json::from_str::<Value>(body.trim())
             {

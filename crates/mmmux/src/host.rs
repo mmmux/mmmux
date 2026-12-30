@@ -7143,10 +7143,52 @@ fn probe_cached_runtime_bins() -> Vec<RuntimeProbeEntry> {
     probed
 }
 
-fn collect_device_inventory_uplift(
-    runtime: &HostV2Runtime,
+fn inventory_session_state_priority(state: &str) -> u8 {
+    match state {
+        "blocked" => 0,
+        "working" => 1,
+        "idle" => 2,
+        "done" => 3,
+        _ => 4,
+    }
+}
+
+fn map_kernel_exec_status_to_inventory_state(
+    lifecycle_state: &str,
+    exec_status: &str,
+) -> &'static str {
+    let converged =
+        mmmux_core::session_kernel::converge_ended_exec_status(lifecycle_state, exec_status);
+    match converged.as_str() {
+        "blocked" | "needs_input" | "waiting_approval" | "failed" | "error" => "blocked",
+        "working" | "running" | "active" => "working",
+        "done" | "completed" | "exited" => "done",
+        _ => "idle",
+    }
+}
+
+fn session_cwd_allowed_for_inventory(
+    cwd: Option<&str>,
+    full_access: bool,
+    authorized_workspaces: &[PathBuf],
+) -> bool {
+    if full_access {
+        return true;
+    }
+    let Some(raw) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Ok(canonical) = SensitivePathGuard::check_path(Path::new(raw)) else {
+        return false;
+    };
+    SensitivePathGuard::is_inside_authorized_roots(&canonical, authorized_workspaces)
+}
+
+pub async fn collect_device_inventory_uplift(
+    runtime: &Arc<HostV2Runtime>,
     transport: &str,
 ) -> mmmux_proto::orchestration::DeviceInventoryUpliftV2 {
+    use mmmux_core::session_kernel::{KernelHealth, KernelKind};
     use mmmux_proto::orchestration::{
         DeviceInventoryUpliftV2, MAX_INVENTORY_SESSIONS, MAX_INVENTORY_WORKSPACES,
         RuntimeInventoryItem, SupervisorSessionSnapshot, TaskExecutionStatus,
@@ -7154,86 +7196,262 @@ fn collect_device_inventory_uplift(
     };
 
     let now = unix_now();
-    let workspaces: Vec<WorkspaceInventoryItem> = runtime
+    let full_access =
+        runtime.is_full_host_access_active(now) || runtime.guard.is_local_full_access();
+    let authorized_roots: Vec<PathBuf> = runtime
         .guard
         .authorized_workspaces
         .lock()
-        .map(|list| {
-            list.iter()
-                .take(MAX_INVENTORY_WORKSPACES)
-                .map(|p| {
-                    let raw = p.to_string_lossy().into_owned();
-                    let (_, path_hash) =
-                        mmmux_core::secret_redactor::redact_and_truncate_summary(&raw);
-                    WorkspaceInventoryItem {
-                        display_name: shorten_workspace_display(p),
-                        path_hash,
-                        mode: "read_write".to_owned(),
-                        generation: 1,
-                    }
-                })
-                .collect()
-        })
+        .map(|list| list.clone())
         .unwrap_or_default();
 
-    let (hc_ok, hc_terminals) = match discover_hc_adapter(runtime) {
-        Ok(hc) => match hc.ls_json() {
-            Ok(snap) => (true, snap.terminals),
-            Err(_) => (false, Vec::new()),
-        },
-        Err(_) => (false, Vec::new()),
-    };
+    let workspaces: Vec<WorkspaceInventoryItem> = authorized_roots
+        .iter()
+        .take(MAX_INVENTORY_WORKSPACES)
+        .map(|p| {
+            let raw = p.to_string_lossy().into_owned();
+            let (_, path_hash) = mmmux_core::secret_redactor::redact_and_truncate_summary(&raw);
+            WorkspaceInventoryItem {
+                display_name: shorten_workspace_display(p),
+                path_hash,
+                mode: "read_write".to_owned(),
+                generation: 1,
+            }
+        })
+        .collect();
 
-    let hc_pane_count = hc_terminals.len() as u32;
-    let probed = probe_cached_runtime_bins();
-    let runtimes: Vec<RuntimeInventoryItem> = probed
-        .into_iter()
-        .map(|(id, kind, installed, version)| {
-            let (is_installed, running, active_panes) = if id == "hc" {
-                (installed || hc_ok, hc_ok, hc_pane_count)
-            } else {
-                (installed, false, 0)
-            };
-            RuntimeInventoryItem {
+    let rt_blocking = Arc::clone(runtime);
+    let (hc_ok, hc_terminals, probed) = tokio::task::spawn_blocking(move || {
+        let (hc_ok, hc_terminals) = match discover_hc_adapter(&rt_blocking) {
+            Ok(hc) => match hc.ls_json() {
+                Ok(snap) => (true, snap.terminals),
+                Err(_) => (false, Vec::new()),
+            },
+            Err(_) => (false, Vec::new()),
+        };
+        let probed = probe_cached_runtime_bins();
+        (hc_ok, hc_terminals, probed)
+    })
+    .await
+    .unwrap_or_else(|_| (false, Vec::new(), Vec::new()));
+
+    let (health_matrix, kernel_sessions) = tokio::join!(
+        runtime.kernel_registry.kernel_health_matrix(),
+        runtime.kernel_registry.list_all_sessions(),
+    );
+
+    let health_by_kernel: std::collections::HashMap<KernelKind, KernelHealth> =
+        health_matrix.into_iter().map(|h| (h.kernel, h)).collect();
+
+    let mut active_kernel_counts: std::collections::HashMap<KernelKind, u32> =
+        std::collections::HashMap::new();
+    let mut active_non_hc_sessions = Vec::new();
+    let mut fallback_hc_sessions = Vec::new();
+
+    for snap in kernel_sessions {
+        if matches!(snap.lifecycle_state.as_str(), "ended" | "destroyed") {
+            continue;
+        }
+        if !session_cwd_allowed_for_inventory(snap.cwd.as_deref(), full_access, &authorized_roots) {
+            continue;
+        }
+        *active_kernel_counts.entry(snap.kernel).or_insert(0) += 1;
+        if snap.kernel == KernelKind::HerdrCore {
+            if !hc_ok {
+                fallback_hc_sessions.push(snap);
+            }
+        } else {
+            active_non_hc_sessions.push(snap);
+        }
+    }
+
+    let hc_pane_count = if hc_ok {
+        hc_terminals.len() as u32
+    } else {
+        active_kernel_counts
+            .get(&KernelKind::HerdrCore)
+            .copied()
+            .unwrap_or(0)
+    };
+    let rex_pane_count = active_kernel_counts
+        .get(&KernelKind::Rex)
+        .copied()
+        .unwrap_or(0);
+    let tmux_pane_count = active_kernel_counts
+        .get(&KernelKind::Tmux)
+        .copied()
+        .unwrap_or(0);
+    let mm_native_pane_count = active_kernel_counts
+        .get(&KernelKind::MmNative)
+        .copied()
+        .unwrap_or(0);
+
+    let mut runtimes: Vec<RuntimeInventoryItem> = Vec::with_capacity(probed.len() + 1);
+    let mut inserted_mm_native = false;
+
+    for (id, kind, installed, version) in probed {
+        let item = match id {
+            "hc" => {
+                let health = health_by_kernel.get(&KernelKind::HerdrCore);
+                let available = health.is_some_and(|h| h.available);
+                RuntimeInventoryItem {
+                    runtime_id: id.to_owned(),
+                    kind: kind.to_owned(),
+                    installed: installed || hc_ok || available,
+                    running: hc_ok || available,
+                    version: health.and_then(|h| h.version.clone()).or(version),
+                    active_panes: hc_pane_count,
+                }
+            }
+            "rex" => {
+                let health = health_by_kernel.get(&KernelKind::Rex);
+                let available = health.is_some_and(|h| h.available);
+                RuntimeInventoryItem {
+                    runtime_id: id.to_owned(),
+                    kind: kind.to_owned(),
+                    installed: installed || available,
+                    running: available,
+                    version: health.and_then(|h| h.version.clone()).or(version),
+                    active_panes: rex_pane_count,
+                }
+            }
+            "tmux" => {
+                let health = health_by_kernel.get(&KernelKind::Tmux);
+                let available = health.is_some_and(|h| h.available);
+                RuntimeInventoryItem {
+                    runtime_id: id.to_owned(),
+                    kind: kind.to_owned(),
+                    installed: installed || available,
+                    running: available,
+                    version: health.and_then(|h| h.version.clone()).or(version),
+                    active_panes: tmux_pane_count,
+                }
+            }
+            _ => RuntimeInventoryItem {
                 runtime_id: id.to_owned(),
                 kind: kind.to_owned(),
-                installed: is_installed,
-                running,
+                installed,
+                running: false,
                 version,
-                active_panes,
-            }
-        })
-        .collect();
+                active_panes: 0,
+            },
+        };
+        runtimes.push(item);
+        if id == "tmux" && !inserted_mm_native {
+            let mm_health = health_by_kernel.get(&KernelKind::MmNative);
+            runtimes.push(RuntimeInventoryItem {
+                runtime_id: KernelKind::MmNative.as_str().to_owned(),
+                kind: "channel".to_owned(),
+                installed: true,
+                running: mm_health.is_none_or(|h| h.available),
+                version: mm_health
+                    .and_then(|h| h.version.clone())
+                    .or_else(|| Some(env!("CARGO_PKG_VERSION").to_owned())),
+                active_panes: mm_native_pane_count,
+            });
+            inserted_mm_native = true;
+        }
+    }
+    if !inserted_mm_native {
+        let mm_health = health_by_kernel.get(&KernelKind::MmNative);
+        runtimes.push(RuntimeInventoryItem {
+            runtime_id: KernelKind::MmNative.as_str().to_owned(),
+            kind: "channel".to_owned(),
+            installed: true,
+            running: mm_health.is_none_or(|h| h.available),
+            version: mm_health
+                .and_then(|h| h.version.clone())
+                .or_else(|| Some(env!("CARGO_PKG_VERSION").to_owned())),
+            active_panes: mm_native_pane_count,
+        });
+    }
 
-    let sessions: Vec<SupervisorSessionSnapshot> = hc_terminals
+    let mut seen_panes = std::collections::HashSet::new();
+    let mut sessions: Vec<SupervisorSessionSnapshot> = Vec::new();
+
+    for t in hc_terminals {
+        if !session_cwd_allowed_for_inventory(t.cwd.as_deref(), full_access, &authorized_roots) {
+            continue;
+        }
+        if !seen_panes.insert(t.address.clone()) {
+            continue;
+        }
+        let (mapped, _) = HcCliAdapter::map_status(t.status.as_deref());
+        let state = match mapped {
+            TaskExecutionStatus::Blocked | TaskExecutionStatus::Failed => "blocked",
+            TaskExecutionStatus::Done => "done",
+            TaskExecutionStatus::Idle => "idle",
+            TaskExecutionStatus::Working => "working",
+        };
+        let title = t
+            .name
+            .as_deref()
+            .or(t.status_title.as_deref())
+            .map(|s| mmmux_core::secret_redactor::redact_and_truncate_summary(s).0)
+            .filter(|s| !s.is_empty());
+        let summary = t
+            .where_label
+            .as_deref()
+            .or(t.status_msg.as_deref())
+            .map(|s| mmmux_core::secret_redactor::redact_and_truncate_summary(s).0)
+            .filter(|s| !s.is_empty());
+        sessions.push(SupervisorSessionSnapshot {
+            pane_id: t.address,
+            title,
+            agent: t.agent,
+            backend: "hc".to_owned(),
+            state: state.to_owned(),
+            turn: t.turn,
+            summary,
+            updated_at_unix: now,
+        });
+    }
+
+    for snap in fallback_hc_sessions
         .into_iter()
-        .take(MAX_INVENTORY_SESSIONS)
-        .map(|t| {
-            let (mapped, _) = HcCliAdapter::map_status(t.status.as_deref());
-            let state = match mapped {
-                TaskExecutionStatus::Blocked | TaskExecutionStatus::Failed => "blocked",
-                TaskExecutionStatus::Done => "done",
-                TaskExecutionStatus::Idle => "idle",
-                TaskExecutionStatus::Working => "working",
-            };
-            let summary = t
-                .where_label
-                .as_deref()
-                .or(t.status_msg.as_deref())
-                .map(|s| mmmux_core::secret_redactor::redact_and_truncate_summary(s).0)
-                .filter(|s| !s.is_empty());
-            SupervisorSessionSnapshot {
-                pane_id: t.address,
-                title: t.name.or(t.status_title),
-                agent: t.agent,
-                backend: "hc".to_owned(),
-                state: state.to_owned(),
-                turn: t.turn,
-                summary,
-                updated_at_unix: now,
-            }
-        })
-        .collect();
+        .chain(active_non_hc_sessions)
+    {
+        let pane_id = snap.session_id.as_str().to_owned();
+        if !seen_panes.insert(pane_id.clone()) {
+            continue;
+        }
+        let state =
+            map_kernel_exec_status_to_inventory_state(&snap.lifecycle_state, &snap.exec_status);
+        let title = snap
+            .title
+            .as_deref()
+            .map(|s| mmmux_core::secret_redactor::redact_and_truncate_summary(s).0)
+            .filter(|s| !s.is_empty());
+        let summary = snap
+            .compact_summary
+            .as_deref()
+            .map(|s| mmmux_core::secret_redactor::redact_and_truncate_summary(s).0)
+            .filter(|s| !s.is_empty());
+        let updated_at_unix = if snap.updated_at_ms > 0 {
+            snap.updated_at_ms / 1000
+        } else {
+            now
+        };
+        sessions.push(SupervisorSessionSnapshot {
+            pane_id,
+            title,
+            agent: snap.agent_kind,
+            backend: snap.kernel.as_str().to_owned(),
+            state: state.to_owned(),
+            turn: None,
+            summary,
+            updated_at_unix,
+        });
+    }
+
+    // Prioritize blocked and working sessions before capping at MAX_INVENTORY_SESSIONS.
+    sessions.sort_by(|a, b| {
+        inventory_session_state_priority(&a.state)
+            .cmp(&inventory_session_state_priority(&b.state))
+            .then_with(|| b.updated_at_unix.cmp(&a.updated_at_unix))
+            .then_with(|| a.pane_id.cmp(&b.pane_id))
+    });
+    sessions.truncate(MAX_INVENTORY_SESSIONS);
 
     DeviceInventoryUpliftV2 {
         client_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -11217,12 +11435,7 @@ where
                         if !*inv_alive.borrow() {
                             break;
                         }
-                        let rt_bg = Arc::clone(&rt_inv);
-                        let inv = tokio::task::spawn_blocking(move || {
-                            collect_device_inventory_uplift(&rt_bg, "managed_wss")
-                        })
-                        .await
-                        .ok();
+                        let inv = Some(collect_device_inventory_uplift(&rt_inv, "managed_wss").await);
                         if let Some(inv) = inv {
                             let fp = serde_json::json!({
                                 "full_access": inv.full_access_enabled,

@@ -101,11 +101,38 @@ async fn serve_wires_local_events_sse_wake_hooks_and_cli_delegates_to_daemon_mm_
     let (wh_tx, mut wh_rx) = tokio::sync::mpsc::channel::<String>(4);
     let wh_srv = tokio::spawn(async move {
         while let Ok((mut stream, _)) = wh_listener.accept().await {
-            let mut buf = vec![0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
-            if n > 0 {
+            let mut data = Vec::new();
+            let mut tmp = [0u8; 2048];
+            let mut expected_total: Option<usize> = None;
+            while let Ok(n) = stream.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&tmp[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&data[..pos]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + content_len);
+                }
+                if let Some(total) = expected_total
+                    && data.len() >= total
+                {
+                    break;
+                }
+            }
+            if !data.is_empty() {
                 let _ = wh_tx
-                    .send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                    .send(String::from_utf8_lossy(&data).into_owned())
                     .await;
             }
             let _ = stream
