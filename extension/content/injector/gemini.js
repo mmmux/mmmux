@@ -659,6 +659,17 @@ class GeminiAdapter extends BaseAdapter {
       if (/(?:^|\/)(?:u\/\d+\/)?notebooks?(?:\/|$)/i.test(path)) return true;
     } catch (_) {}
     if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return false;
+    // Detect active Notebook-bound conversations on /u/<n>/app/<id> routes where
+    // Gemini marks the bound Notebook entry in the sidebar with aria-current="page".
+    try {
+      const activeNotebookLinks = [
+        ...document.querySelectorAll('a[aria-current="page"][href*="/notebook/"], a[aria-current="page"][href*="/notebooks/"]'),
+      ];
+      for (const link of activeNotebookLinks) {
+        if (!link || link.isConnected === false || !this.elementVisible(link)) continue;
+        return true;
+      }
+    } catch (_) {}
     const selector = [
       "notebook-panel",
       "notebook-drawer",
@@ -678,9 +689,6 @@ class GeminiAdapter extends BaseAdapter {
       '[class*="notebook-header" i]',
       '[class*="notebook-context" i]',
       '[aria-label*="Notebook sources" i]',
-      '[aria-label*="Notebook" i]',
-      '[aria-label*="笔记本"]',
-      '[aria-label*="ノートブック"]',
     ].join(", ");
     let nodes = [];
     try {
