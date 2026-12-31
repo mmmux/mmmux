@@ -6,15 +6,18 @@ import {
   applyDirtyRowPatch,
   buildExternalAttachCommand,
   buildSessionGraphTree,
+  classifyAttachErrorReason,
   createEmptyTerminalBuffer,
   createInMemoryWorkbenchPort,
   createWorkbenchStore,
   dispatchMmmuxDeepLink,
   encodeKeyEventToTerminalBytes,
+  groupDelegatedWorkersByParent,
   groupRadarSessions,
   isDetachShortcut,
   parseMmmuxDeepLink,
   resolveVtColor,
+  verifySessionIdentityFingerprint,
   type SessionEdgeRecord,
   type SessionNodeRecord,
 } from "./workbench";
@@ -391,4 +394,125 @@ test("classifyTransportPath distinguishes LAN Direct, P2P UDP, and Relay WSS wit
     rttText: "-- ms",
     tone: "working",
   });
+});
+
+test("5-step delegated worker acceptance scenario: strict spawned_by grouping, read-only default, detach/reopen, parent closed survival, 3 unreachable states, and pane identity fingerprint", async () => {
+  // Parent chat delegates a test runner + an ACP reviewer; a third unrelated session
+  // shares the exact same title and workspace_label but has NO spawned_by edge.
+  const testWorker: SessionNodeRecord = {
+    ...makeNode("hc:t101", "hc", "working", 2000, "dev_mac_a"),
+    title: "cargo test --workspace",
+    agent_kind: "codex",
+    workspace_label: "mmmux",
+    created_at_ms: 1001,
+  };
+  const acpReviewer: SessionNodeRecord = {
+    ...makeNode("hc:t102", "hc", "blocked", 2100, "dev_mac_a"),
+    title: "ACP PR review",
+    agent_kind: "claude",
+    workspace_label: "mmmux",
+    created_at_ms: 1002,
+  };
+  const unrelatedSameTitle: SessionNodeRecord = {
+    ...makeNode("hc:t199", "hc", "working", 2200, "dev_mac_a"),
+    title: "cargo test --workspace",
+    agent_kind: "codex",
+    workspace_label: "mmmux",
+    created_at_ms: 1099,
+  };
+
+  // Parent chat ("chat:parent_1") is already closed (absent from live nodes),
+  // but spawned_by edges preserve exact parent grouping.
+  const edges: SessionEdgeRecord[] = [
+    {
+      edge_id: "e_spawn_1",
+      from_node_id: "chat:parent_1",
+      from_node_kind: "webchat",
+      to_node_id: "hc:t101",
+      to_node_kind: "session",
+      edge_kind: "spawned_by",
+      created_at_ms: 1001,
+      last_active_at_ms: 2000,
+    },
+    {
+      edge_id: "e_spawn_2",
+      from_node_id: "chat:parent_1",
+      from_node_kind: "webchat",
+      to_node_id: "hc:t102",
+      to_node_kind: "session",
+      edge_kind: "spawned_by",
+      created_at_ms: 1002,
+      last_active_at_ms: 2100,
+    },
+  ];
+
+  // Step 2: Strict spawned_by grouping; never infers ancestry from title/cwd; parent closed stays reachable.
+  const organized = groupDelegatedWorkersByParent([testWorker, acpReviewer, unrelatedSameTitle], edges);
+  expect(organized.groups).toHaveLength(1);
+  expect(organized.groups[0].parentId).toBe("chat:parent_1");
+  expect(organized.groups[0].parentClosed).toBe(true);
+  expect(organized.groups[0].workers.map((w) => w.node.session_id)).toEqual(["hc:t101", "hc:t102"]);
+  expect(organized.unlinked.map((n) => n.session_id)).toEqual(["hc:t199"]);
+
+  let attachCount = 0;
+  let lastReadOnly: boolean | null = null;
+  const basePort = createInMemoryWorkbenchPort({
+    nodes: [testWorker, acpReviewer, unrelatedSameTitle],
+    edges,
+  });
+  const port = {
+    ...basePort,
+    attachPty(
+      req: { session_id: string; device_id?: string; read_only: boolean; cols: number; rows: number; attach_id?: string },
+      onEvent: Parameters<typeof basePort.attachPty>[1],
+      onExit: Parameters<typeof basePort.attachPty>[2],
+    ) {
+      attachCount += 1;
+      lastReadOnly = req.read_only;
+      return basePort.attachPty(req, onEvent, onExit);
+    },
+  };
+
+  const wb = createWorkbenchStore(port);
+  await wb.refresh();
+
+  // Needs input -> locate back to tree node.
+  wb.locateInTree("hc:t102");
+  expect(wb.centerMode()).toBe("graph");
+  expect(wb.selectedSessionId()).toBe("hc:t102");
+  expect(wb.highlightedTreeSessionId()).toBe("hc:t102");
+
+  // Step 3: Default open is read-only; input rejected until explicit writer lease.
+  wb.openWorkerReadOnly("hc:t101");
+  expect(lastReadOnly).toBe(true);
+  expect(wb.writerLeaseHeld()).toBe(false);
+  expect(await wb.sendTerminalInput("ls\r")).toBe(false);
+
+  // Detach leaves worker running (no stop/kill action dispatched) & reopen hits same execution.
+  await wb.detachTerminal();
+  expect(basePort.actions).toHaveLength(0);
+  wb.openWorkerReadOnly("hc:t101");
+  expect(attachCount).toBe(2);
+  expect(wb.attachStatus()).toBe("open");
+
+  // Explicit Take Writer Lease upgrades to read-write.
+  wb.acquireWriterLease("hc:t101");
+  expect(lastReadOnly).toBe(false);
+  expect(wb.writerLeaseHeld()).toBe(true);
+  expect(await wb.sendTerminalInput("echo ok\r")).toBe(true);
+  expect(basePort.inputs).toEqual(["echo ok\r"]);
+
+  // Step 5: Identity fingerprint `(session_id, native_id, created_at_ms)` blocks reused pane ID.
+  expect(verifySessionIdentityFingerprint({ session_id: "hc:t101", native_id: "t101", created_at_ms: 1001 }, testWorker)).toBe(true);
+  const reusedPane: SessionNodeRecord = { ...testWorker, created_at_ms: 99999 };
+  wb.nodes.set([reusedPane, acpReviewer, unrelatedSameTitle]);
+  wb.openWorkerReadOnly("hc:t101");
+  expect(wb.attachStatus()).toBe("closed");
+  expect(wb.unreachableReason()).toBe("terminal_unavailable");
+  expect(wb.error()).toContain("pane_identity_mismatch");
+
+  // Step 5: Distinguish device_offline / terminal_unavailable / access_denied.
+  expect(classifyAttachErrorReason("device_offline", "peer disconnected")).toBe("device_offline");
+  expect(classifyAttachErrorReason("not_found", "terminal removed or history expired")).toBe("terminal_unavailable");
+  expect(classifyAttachErrorReason("access_denied", "kill_switch engaged")).toBe("access_denied");
 });

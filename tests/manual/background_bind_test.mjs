@@ -2308,6 +2308,9 @@ console.log("\n[plain ChatGPT conversation automation]");
       && storage.herdrConversationAutomation?.[CHATGPT_AUTO_CONV] === true,
     "plain ChatGPT conversation can save Auto on without joining a Project", JSON.stringify(auto));
 
+  // Let any background broadcast fetchState() triggered by h2w_set_project_automation
+  // settle so single-flight coalescing cannot reuse the prior online response.
+  await new Promise((r) => setTimeout(r, 25));
   mockLocalRuntimeAvailable = false;
   let resolveOfflineState;
   const offlineStateP = new Promise((r) => { resolveOfflineState = r; });
@@ -2999,6 +3002,9 @@ console.log("\n[project handoff]");
     "Project source can enable Auto before manual handoff", JSON.stringify(autoOn));
 
   const transferCountBeforeOfflineAuto = Object.keys(storage.herdrConversationTransfers || {}).length;
+  // Let any background broadcast fetchState() triggered by h2w_set_project_automation
+  // settle so single-flight coalescing cannot reuse the prior online response.
+  await new Promise((r) => setTimeout(r, 25));
   mockLocalRuntimeAvailable = false;
   let resolveOfflineAutoStart;
   const offlineAutoStartP = new Promise((r) => { resolveOfflineAutoStart = r; });

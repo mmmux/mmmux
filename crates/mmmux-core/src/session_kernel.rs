@@ -21,6 +21,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, broadcast};
 
@@ -1474,6 +1475,7 @@ impl SessionKernel for HerdrCoreKernel {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 const MM_NATIVE_MAX_RING_BYTES: usize = 256 * 1024;
 
 struct MmNativeSession {
@@ -1482,6 +1484,7 @@ struct MmNativeSession {
     generation: AtomicU64,
     alive: AtomicBool,
     output_eof: AtomicBool,
+    #[cfg_attr(not(unix), allow(dead_code))]
     child_pgid: AtomicI32,
     parent_session_id: Option<CanonicalSessionId>,
     agent_kind: Option<String>,
@@ -1505,6 +1508,7 @@ struct MmNativeSession {
 }
 
 impl MmNativeSession {
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn push_output(
         &self,
         bytes: &[u8],
@@ -1773,6 +1777,7 @@ impl Drop for MmNativeSession {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn push_bounded(buf: &mut VecDeque<u8>, bytes: &[u8], cap: usize) {
     if bytes.len() >= cap {
         buf.clear();
@@ -1889,6 +1894,7 @@ impl MmNativeKernel {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn current_socket_path(&self) -> PathBuf {
         self.socket_path
             .lock()
@@ -1896,6 +1902,7 @@ impl MmNativeKernel {
             .clone()
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn current_tmp_root(&self) -> PathBuf {
         self.tmp_root
             .lock()
@@ -1973,6 +1980,7 @@ impl MmNativeKernel {
             .ok_or_else(|| KernelError::NotFound(format!("mm_native session '{key}' not found")))
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn create_isolated_tmp_dir(&self, native_id: &str) -> Result<PathBuf, KernelError> {
         let dir = self.current_tmp_root().join(native_id);
         std::fs::create_dir_all(&dir)

@@ -9,6 +9,7 @@ const read = (rel) => readFileSync(new URL(rel, ROOT), "utf8");
 const EXPECTED_SKILL_FILES = [
   "SKILL.md",
   "references/bootstrap-and-self-optimization.md",
+  "references/delegation-policy-templates.md",
   "references/middleware-backends.md",
   "references/orchestration-protocol.md",
   "references/upper-clients-and-mcp.md",
@@ -35,7 +36,7 @@ test("user loads mmmux orchestration skill | Given assets/mmmux-skill | When siz
   assert.deepEqual(
     Object.keys(manifest.sha256 || {}).sort(),
     [...EXPECTED_SKILL_FILES].sort(),
-    "manifest.sha256 must cover SKILL.md and all 4 reference files",
+    "manifest.sha256 must cover SKILL.md and all reference files",
   );
 
   for (const relPath of EXPECTED_SKILL_FILES) {

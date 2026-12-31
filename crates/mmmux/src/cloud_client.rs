@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signer as _, SigningKey};
+#[cfg(target_os = "macos")]
+use ed25519_dalek::Signer as _;
+use ed25519_dalek::SigningKey;
 use mmmux_core::brand::BRAND_CONSOLE_ORIGIN;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -32,7 +34,6 @@ pub(crate) struct CloudCredentials {
 }
 
 impl CloudCredentials {
-    #[cfg(target_os = "macos")]
     pub(crate) fn hub_url(&self) -> &str {
         &self.hub_url
     }
