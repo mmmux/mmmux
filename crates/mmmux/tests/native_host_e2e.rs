@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use mmmux::host::HostV2Runtime;
 use mmmux::native_host::{
