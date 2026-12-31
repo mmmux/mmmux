@@ -21,9 +21,20 @@ export interface AccountInfo {
   hub_url: string;
 }
 
+export interface McpTakeoverCandidate {
+  id: string;
+  name: string;
+  config_path: string;
+  exists: boolean;
+  current_mode: "cloud_url" | "local_superset" | "unconfigured" | string;
+  upgrade_recommended: boolean;
+  has_backup: boolean;
+}
+
 export interface Discovery {
   clients: string[];
   detected_agents?: DetectedAgent[];
+  mcp_takeover_candidates?: McpTakeoverCandidate[];
   machine: string;
   paired: boolean;
   account?: AccountInfo | null;

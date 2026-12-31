@@ -890,22 +890,25 @@ async fn run_doctor(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
         fixed.push(format!("created config dir {}", config_dir.display()));
     }
 
-    // 1. Daemon health
-    let (daemon_running, daemon_status) = {
+    // 1. Daemon health + live resident mesh observability
+    let (daemon_running, daemon_status, daemon_mesh_obs) = {
         #[cfg(unix)]
         {
             match IpcClient::connect_unix(&socket).await {
                 Ok(mut client) => match client.daemon_status().await {
-                    Ok(v) => (true, Some(v)),
-                    Err(_) => (false, None),
+                    Ok(v) => {
+                        let mesh = client.call("mesh.observability", json!({})).await.ok();
+                        (true, Some(v), mesh)
+                    }
+                    Err(_) => (false, None, None),
                 },
-                Err(_) => (false, None),
+                Err(_) => (false, None, None),
             }
         }
         #[cfg(not(unix))]
         {
             let _ = &socket;
-            (false, None)
+            (false, None, None)
         }
     };
 
@@ -961,13 +964,17 @@ async fn run_doctor(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
         paired,
         local_p2p_capable,
     );
-    let local_mesh_probe = crate::direct_mesh_pool::ResidentDirectMeshPool::new(
-        cloud_device_id
-            .clone()
-            .unwrap_or_else(|| "dev_local".to_owned()),
-    );
-    let mesh_observability =
-        crate::direct_mesh_pool::format_mesh_observability_json(&local_mesh_probe);
+    let mesh_observability = match daemon_mesh_obs {
+        Some(live) if live.get("peers").is_some() => live,
+        _ => {
+            let local_mesh_probe = crate::direct_mesh_pool::ResidentDirectMeshPool::new(
+                cloud_device_id
+                    .clone()
+                    .unwrap_or_else(|| "dev_local".to_owned()),
+            );
+            crate::direct_mesh_pool::format_mesh_observability_json(&local_mesh_probe)
+        }
+    };
 
     let report = json!({
         "version": BRAND_VERSION,

@@ -973,7 +973,18 @@ pub async fn handle_jsonrpc_request_with_caller(
                             method: "tools/call".to_owned(),
                             payload: payload_val,
                         };
-                        let outcome = runtime.pool_adapter.dispatch_async(&disp_req).await;
+                        let pool_adapter = Arc::clone(&runtime.pool_adapter);
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            tokio::runtime::Handle::current()
+                                .block_on(pool_adapter.dispatch_async(&disp_req))
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            CrossDeviceOutcome::NotDelivered {
+                                route: mmmux_core::direct_pool_port::DirectRoute::ManagedCloudRelay,
+                                reason: format!("spawn_blocking join error: {e}"),
+                            }
+                        });
                         return Some(match outcome {
                             CrossDeviceOutcome::Delivered { result, .. } => json!({
                                 "jsonrpc": "2.0",
