@@ -4522,6 +4522,7 @@ impl HostV2Runtime {
                     "dispatch_agent" | "mmmux_prompt" | "mmmux_spawn" | "mmmux_stop" => {
                         "Dispatch an agent"
                     }
+                    "mmmux_consult" => "Consult cloud SOTA expert",
                     _ => "Use a workstation tool",
                 };
                 #[cfg(unix)]
@@ -9017,6 +9018,419 @@ async fn execute_mmmux_spawn_tool(
     })
 }
 
+fn build_redacted_consult_context(
+    args: &Value,
+    runtime: &HostV2Runtime,
+) -> Result<Vec<Value>, (String, String)> {
+    const MAX_FILE_BYTES: usize = 24 * 1024;
+    const MAX_TOTAL_BYTES: usize = 64 * 1024;
+    let full_access = runtime.guard.is_local_full_access();
+    let authorized_workspaces = runtime
+        .guard
+        .authorized_workspaces
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let mut total_bytes = 0usize;
+    let mut bundle: Vec<Value> = Vec::new();
+    if let Some(files) = args.get("context_files").and_then(Value::as_array) {
+        for raw_val in files.iter().take(12) {
+            let Some(raw_path) = raw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let canonical = SensitivePathGuard::check_path(Path::new(raw_path)).map_err(|e| {
+                (
+                    "sensitive_path_denied".to_owned(),
+                    format!("context_files rejected sensitive path '{raw_path}': {e}"),
+                )
+            })?;
+            if !full_access
+                && !authorized_workspaces.is_empty()
+                && !SensitivePathGuard::is_inside_authorized_roots(
+                    &canonical,
+                    &authorized_workspaces,
+                )
+            {
+                return Err((
+                    "path_outside_workspace".to_owned(),
+                    format!("context_files path '{raw_path}' is outside authorized workspaces"),
+                ));
+            }
+            let raw_content = std::fs::read_to_string(&canonical).map_err(|e| {
+                (
+                    "context_read_failed".to_owned(),
+                    format!("failed to read context file '{raw_path}': {e}"),
+                )
+            })?;
+            let remaining = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
+            if remaining == 0 {
+                break;
+            }
+            let cap = remaining.min(MAX_FILE_BYTES);
+            let redacted =
+                mmmux_core::secret_redactor::redact_terminal_tail(&raw_content, 800, cap);
+            total_bytes = total_bytes.saturating_add(redacted.len());
+            bundle.push(json!({
+                "path": shorten_workspace_display(&canonical),
+                "content": redacted,
+            }));
+        }
+    }
+
+    if args
+        .get("include_git_diff")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && let Some(root) = authorized_workspaces.first()
+        && let Ok(out) = std::process::Command::new("git")
+            .args(["diff", "--no-color", "--unified=3"])
+            .current_dir(root)
+            .output()
+        && out.status.success()
+    {
+        let diff_raw = String::from_utf8_lossy(&out.stdout);
+        if !diff_raw.trim().is_empty() {
+            let remaining = MAX_TOTAL_BYTES
+                .saturating_sub(total_bytes)
+                .min(MAX_FILE_BYTES);
+            if remaining > 0 {
+                let redacted_diff =
+                    mmmux_core::secret_redactor::redact_terminal_tail(&diff_raw, 600, remaining);
+                bundle.push(json!({
+                    "path": "git_diff",
+                    "content": redacted_diff,
+                }));
+            }
+        }
+    }
+    Ok(bundle)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_sota_consult_graph_node(
+    runtime: &HostV2Runtime,
+    session_id: &str,
+    role: &str,
+    tier: &str,
+    exec_status: &str,
+    summary: &str,
+    parent_session_id: Option<&str>,
+    caller_principal: Option<&str>,
+) {
+    use mmmux_core::event_ledger::SessionNodeRecord;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let dev_id = runtime
+        .local_device_id
+        .as_deref()
+        .unwrap_or("dev_local")
+        .to_owned();
+    let native_id = session_id
+        .strip_prefix("cloud:")
+        .unwrap_or(session_id)
+        .to_owned();
+    let (redacted_summary, _) = mmmux_core::secret_redactor::redact_and_truncate_summary(summary);
+    let node = SessionNodeRecord {
+        session_id: session_id.to_owned(),
+        device_id: dev_id,
+        kernel: mmmux_proto::orchestration::BackendAdapterKind::DirectModelFuture
+            .as_str()
+            .to_owned(),
+        native_id,
+        enrollment_mode: "direct_enrolled".to_owned(),
+        provenance: "managed".to_owned(),
+        workspace_path_hash: None,
+        workspace_label: Some(format!("cloud-sota/{tier}")),
+        agent_kind: Some(format!("sota-{role}")),
+        title: Some(format!("SOTA {role} ({tier})")),
+        lifecycle_state: if exec_status == "done" {
+            "completed".to_owned()
+        } else if exec_status == "blocked" {
+            "blocked".to_owned()
+        } else {
+            "active".to_owned()
+        },
+        exec_status: exec_status.to_owned(),
+        status_confidence: "native".to_owned(),
+        decision_gate_kind: None,
+        compact_summary: Some(redacted_summary),
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        ended_at_ms: if exec_status == "done" {
+            Some(now_ms)
+        } else {
+            None
+        },
+    };
+    let _ = runtime.ipc_state.upsert_graph_node(node);
+    if let Some(parent) = parent_session_id {
+        record_spawned_by_edge(runtime, parent, session_id, "mmmux_consult");
+    }
+    record_controlled_by_edge(runtime, caller_principal, session_id);
+}
+
+async fn execute_mmmux_consult_tool(
+    req_id: Value,
+    args: &Value,
+    runtime: &HostV2Runtime,
+    caller_principal: Option<&str>,
+) -> Value {
+    let role = args
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !matches!(role, "advisor" | "reviewer" | "researcher") {
+        return mcp_tool_error(
+            req_id,
+            "invalid_params",
+            "mmmux_consult requires role in {advisor, reviewer, researcher}",
+        );
+    }
+    let question = args
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if question.is_empty() {
+        return mcp_tool_error(
+            req_id,
+            "invalid_params",
+            "mmmux_consult requires non-empty question",
+        );
+    }
+    let tier = args
+        .get("tier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| matches!(*s, "sota_balanced" | "sota_deep" | "sota_fast_research"))
+        .unwrap_or("sota_balanced");
+    let model_family_hint = args
+        .get("model_family_hint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| matches!(*s, "auto" | "claude" | "gpt" | "gemini" | "grok"))
+        .unwrap_or("auto");
+    let wait_ms = args
+        .get("wait_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(25_000)
+        .clamp(1_000, 45_000);
+
+    let context_bundle = match build_redacted_consult_context(args, runtime) {
+        Ok(b) => b,
+        Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+    };
+
+    let session_id = args
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("cloud:sota_"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            format!(
+                "cloud:sota_{}",
+                mmmux_core::event_ledger::generate_uuid_v7(now_ms)
+                    .chars()
+                    .take(12)
+                    .collect::<String>()
+            )
+        });
+    let parent_session = resolve_parent_session_id(args).map(|s| s.as_str().to_owned());
+
+    upsert_sota_consult_graph_node(
+        runtime,
+        &session_id,
+        role,
+        tier,
+        "working",
+        question,
+        parent_session.as_deref(),
+        caller_principal,
+    );
+
+    #[cfg(unix)]
+    let hub_url_opt = crate::cloud_client::CloudCredentials::path()
+        .ok()
+        .and_then(|p| {
+            crate::cloud_client::CloudCredentials::load(&p)
+                .ok()
+                .flatten()
+        })
+        .map(|c| c.hub_url().to_owned());
+    #[cfg(not(unix))]
+    let hub_url_opt: Option<String> = None;
+
+    let Some(hub_url) = hub_url_opt else {
+        upsert_sota_consult_graph_node(
+            runtime,
+            &session_id,
+            role,
+            tier,
+            "blocked",
+            "cloud_hub_unconfigured: run `mm login` to pair with cloud Hub for SOTA consult",
+            parent_session.as_deref(),
+            caller_principal,
+        );
+        return mcp_tool_error(
+            req_id,
+            "cloud_hub_unconfigured",
+            "mmmux_consult requires a paired cloud Hub; run `mm login` first",
+        );
+    };
+
+    let endpoint = format!("{}/api/v2/sota/consult", hub_url.trim_end_matches('/'));
+    let mut body = json!({
+        "session_id": session_id,
+        "role": role,
+        "question": mmmux_core::secret_redactor::redact_terminal_tail(question, 400, 16 * 1024),
+        "tier": tier,
+        "model_family_hint": model_family_hint,
+        "wait_ms": wait_ms,
+        "context_bundle": context_bundle,
+    });
+    if let Some(sc) = args.get("settled_constraints").and_then(Value::as_str) {
+        body["settled_constraints"] = json!(mmmux_core::secret_redactor::redact_terminal_tail(
+            sc,
+            200,
+            8 * 1024
+        ));
+    }
+
+    let timeout_secs = (wait_ms.saturating_add(5_000) / 1000).max(5).to_string();
+    let payload_str = body.to_string();
+    let endpoint_owned = endpoint.clone();
+    let curl_bin = if cfg!(unix) { "/usr/bin/curl" } else { "curl" };
+    let out = tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new(curl_bin)
+            .args([
+                "-sS",
+                "-w",
+                "\n%{http_code}",
+                "--max-time",
+                &timeout_secs,
+                "-X",
+                "POST",
+                "-H",
+                "Content-Type: application/json",
+                "--data-binary",
+                "@-",
+                &endpoint_owned,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload_str.as_bytes());
+        }
+        child.wait_with_output()
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))
+    .and_then(|res| res);
+
+    match out {
+        Ok(output) if output.status.success() => {
+            let stdout_str = String::from_utf8_lossy(&output.stdout);
+            let (resp_body, code_str) = stdout_str
+                .rsplit_once('\n')
+                .unwrap_or((stdout_str.as_ref(), "502"));
+            let status_code: u16 = code_str.trim().parse().unwrap_or(502);
+            let parsed: Value = serde_json::from_str(resp_body)
+                .unwrap_or_else(|_| json!({ "error": "invalid_hub_response" }));
+            if !(200..300).contains(&status_code) {
+                let code = parsed
+                    .get("code")
+                    .or_else(|| parsed.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("sota_consult_failed");
+                let msg = parsed
+                    .get("message")
+                    .or_else(|| parsed.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("cloud SOTA consult failed");
+                upsert_sota_consult_graph_node(
+                    runtime,
+                    &session_id,
+                    role,
+                    tier,
+                    "blocked",
+                    msg,
+                    parent_session.as_deref(),
+                    caller_principal,
+                );
+                return mcp_tool_error(req_id, code, msg);
+            }
+            let st_str = parsed
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("done");
+            let conclusion = parsed
+                .get("conclusion")
+                .or_else(|| parsed.get("answer"))
+                .and_then(Value::as_str)
+                .unwrap_or("SOTA consult running in background");
+            upsert_sota_consult_graph_node(
+                runtime,
+                &session_id,
+                role,
+                tier,
+                if st_str == "working" {
+                    "working"
+                } else {
+                    "done"
+                },
+                conclusion,
+                parent_session.as_deref(),
+                caller_principal,
+            );
+            json!({
+                "content": [{ "type": "text", "text": conclusion }],
+                "structuredContent": parsed,
+            })
+        }
+        Ok(output) => {
+            let err_txt = String::from_utf8_lossy(&output.stderr);
+            let msg = format!("cloud SOTA consult request failed: {}", err_txt.trim());
+            upsert_sota_consult_graph_node(
+                runtime,
+                &session_id,
+                role,
+                tier,
+                "blocked",
+                &msg,
+                parent_session.as_deref(),
+                caller_principal,
+            );
+            mcp_tool_error(req_id, "sota_consult_unreachable", msg)
+        }
+        Err(e) => {
+            let msg = format!("cloud SOTA consult request failed: {e}");
+            upsert_sota_consult_graph_node(
+                runtime,
+                &session_id,
+                role,
+                tier,
+                "blocked",
+                &msg,
+                parent_session.as_deref(),
+                caller_principal,
+            );
+            mcp_tool_error(req_id, "sota_consult_unreachable", msg)
+        }
+    }
+}
+
 async fn execute_mmmux_stop_tool(
     req_id: Value,
     args: &Value,
@@ -10980,6 +11394,13 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 .or_else(|| args.get("caller_principal"))
                 .and_then(Value::as_str);
             execute_mmmux_stop_tool(req_id, &args, runtime, caller).await
+        }
+        "mmmux_consult" => {
+            let caller = compiled
+                .pointer("/params/caller_principal")
+                .or_else(|| args.get("caller_principal"))
+                .and_then(Value::as_str);
+            execute_mmmux_consult_tool(req_id, &args, runtime, caller).await
         }
         "mmmux_call" => {
             let caller = compiled

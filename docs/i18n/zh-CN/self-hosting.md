@@ -35,6 +35,6 @@ mm status
 | --- | --- | --- | --- | --- |
 | **自建 Cloudflare Worker** | 1（`device_rank = 1`） | 完整读/写/执行 | 你自己的 Cloudflare 账号 | 免费（Cloudflare Workers Free 额度，无需绑卡） |
 | **官方托管（免费起步档）** | 1 | 只读（`consumer` 门禁） | `https://app.mmmux.com/mcp` | 零明文路由，无需绑卡 |
-| **官方托管（扩展档）** | 多机 + P2P | 全量 23 工具（`19` + `task_events`/`task_wait`） | 多区域托管中继 + Wake Router | 官方托管服务 |
+| **官方托管（扩展档）** | 多机 + P2P | 全量 24 工具（`19` + `task_events`/`task_wait`） | 多区域托管中继 + Wake Router | 官方托管服务 |
 
 你可以随时在扩展设置中将端点在 `https://app.mmmux.com/mcp` 与 `diy_cloudflare` 模式之间自由切换。完整的三方安全与驻留对照表（本地留存 vs 托管 Relay 零明文 vs DIY 自托管）见 [安全与隐私](security-and-privacy.md)。

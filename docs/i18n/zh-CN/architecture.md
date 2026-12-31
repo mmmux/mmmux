@@ -25,7 +25,7 @@
 ## 3. 自适应工具档位
 
 - **Consumer 8-Tool 档位**：`list_computers`、`browse_files`、`read_files`、`task_events`、`task_wait`、`write_file`、`run_command`（前台最多等待 `12s` 后转入后台句柄）、`dispatch_agent`（原生桥接 `hc`；未安装任何本地执行后端时返回 `backend_unavailable`）。
-- **完整 23 工具集（默认 `/mcp`）**：面向编码客户端开放完整的确定性文件、Git、命令执行、一步复合快照 `mmmux_inspect`、任务事件（`task_events`、`task_wait`）与终端原语（`mmmux_*` / `herdr_*` 兼容别名），权限在会话内按套餐或 PAT 自动生效。
+- **完整 24 工具集（默认 `/mcp`）**：面向编码客户端开放完整的确定性文件、Git、命令执行、一步复合快照 `mmmux_inspect`、任务事件（`task_events`、`task_wait`）与终端原语（`mmmux_*` / `herdr_*` 兼容别名），权限在会话内按套餐或 PAT 自动生效。
 
 ## 4. 四档多内核优先级矩阵（`SessionKernel` 与 `SessionGraph`）
 
@@ -40,7 +40,7 @@
 
 - **统一 `SessionGraph` SQLite WAL Schema**：在 `SqliteEventLedger`（`0600`）中扩展 `session_nodes`、`session_edges`（`spawned_by` / `controlled_by` / `communicates_with`）与 `session_comms`。每次在任意内核拉起会话均在 `env_clear()` 之上仅注入 3 个非敏感变量：`MMMUX_SESSION_ID`、`MMMUX_PARENT_SESSION_ID`、`MMMUX_SOCKET`。
 - **跨机拓扑融合**：显式区分 `direct_enrolled`（独立运行 `mmmuxd`，通过 `computer="<device>"` 寻址）与 `bridged_via_hc`（经本机 `hc` 桥接代理可达，通过 `target="<machine>/<pane>"` 寻址），并提供 `mm runtime adopt <machine>` 引导升级为 `direct_enrolled`。
-- **内置编排 Skill（`assets/mmmux-skill/`）**：轻量化入口与服务端版本 `26.1228.33` 强绑定，固化 `worker_done` + 结构化 `ask`、`Settled / Ended / Destroyed` 终态语义、`final_excerpt` 优先与零空转轮询。
+- **内置编排 Skill（`assets/mmmux-skill/`）**：轻量化入口与服务端版本 `26.1228.34` 强绑定，固化 `worker_done` + 结构化 `ask`、`Settled / Ended / Destroyed` 终态语义、`final_excerpt` 优先与零空转轮询。
 - **Harness / Loop / Graph 工程不变量**：契约与 DAG 状态外置落盘，有界修复闭环严格收敛为 `accepted | blocked | exhausted`（`LoopTerminalOutcome`），支持局部失效传播，并将验收绑定至精确的 `HEAD SHA`（`ArtifactVerificationReceipt`）。
 - **三通道 Wake Router（`WakeEvent`）与 `mm wake-hook`**：通过三条通道主动推送 `[mmmux wake]` 回执消除轮询：(1) Engine 2 浏览器扩展 DOM 注入（默认 `SemiAutoDraft` + 严格空闲态 `AutoSendWhenIdle`），(2) 桌面 NSH 托盘 + `mmmuxd.sock`（`graph.subscribe` / `wake.publish` / `wake.ack`）+ 回环 SSE `/v2/events/stream` + `mm wake-hook` 本地主动回调（`blocked`/`done`，`<= 280B` 脱敏），(3) 云端 Hub 无头 HMAC-SHA256 Webhook（严格 SSRF、`event_id` 幂等与 Kill Switch Fail-Closed 拦截）。
 
@@ -49,8 +49,8 @@
 最推荐的生产架构为 **「云端主力 Agent（总控大脑） + `mmmux`（零信任控制、多内核窄腰与 Wake Router） + 本机 Coding Agent/算力（手脚）」**：
 
 1. **Tier 1 — 云端自治 Agent 与 Bot（最推荐主力）**：`Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent` 搭配 Engine 1 OAuth 2.1 MCP + 签名 Webhook Wake + NSH 监工台，实现手机/网页随时统筹多机并行与自动唤醒闭环。
-2. **Tier 2 — 普通回合制 Web Chat**：`ChatGPT`、`Grok`、`Gemini`、`Perplexity`、`Notion AI`、`DeepSeek`、`Doubao`（豆包）（另含 `Mistral Le Chat`、`Manus`、`Microsoft Copilot Studio`、`Slackbot` 核验中）留在原生标签页，通过 Engine 2 Chrome MV3 `26.1228.33` 扩展（默认 `SemiAutoDraft` 半自动草稿 / 严格空闲态 `AutoSendWhenIdle` DOM 回执注入）+ NSH 监工台协同 —— 明确不走套壳浏览器路线。
-3. **Tier 3 — 本地 IDE / ADE / CLI**：`Cursor`、`Codex`、`Antigravity`、`Trae`、`Qoder`、`T3 Code`、`BB`、`Cline` 接入统一 23 工具 `/mcp` 目录与跨机 P2P / 出站中继平面。
+2. **Tier 2 — 普通回合制 Web Chat**：`ChatGPT`、`Grok`、`Gemini`、`Perplexity`、`Notion AI`、`DeepSeek`、`Doubao`（豆包）（另含 `Mistral Le Chat`、`Manus`、`Microsoft Copilot Studio`、`Slackbot` 核验中）留在原生标签页，通过 Engine 2 Chrome MV3 `26.1228.34` 扩展（默认 `SemiAutoDraft` 半自动草稿 / 严格空闲态 `AutoSendWhenIdle` DOM 回执注入）+ NSH 监工台协同 —— 明确不走套壳浏览器路线。
+3. **Tier 3 — 本地 IDE / ADE / CLI**：`Cursor`、`Codex`、`Antigravity`、`Trae`、`Qoder`、`T3 Code`、`BB`、`Cline` 接入统一 24 工具 `/mcp` 目录与跨机 P2P / 出站中继平面。
 
 - **最大化 Token 价值**：游标 `task_events` 配合一步复合快照 `mmmux_inspect`、`[mmmux wake]` 主动唤醒以及 NSH 工作台原地点击解阻塞，省去一半以上主对话步数与 Token 消耗。
 

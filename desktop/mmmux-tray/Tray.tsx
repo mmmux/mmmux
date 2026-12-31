@@ -14,9 +14,9 @@ import {
   Button as StdButton,
   Card,
   SessionRow,
+  SessionStatusBadge,
   Switch as StdSwitch,
   kernelDisplayLabel,
-  statusBadgeTone,
 } from "./ui/components";
 import { neutralTokens } from "./ui/tokens";
 import {
@@ -295,7 +295,7 @@ async function removeAuthorizedFolder(path: string) {
   }
 }
 
-function ActionButton(props: { label: string; press(): void; primary?: boolean; danger?: boolean; compact?: boolean; inactive?: boolean }) {
+function ActionButton(props: { label: string; press(): void; primary?: boolean; danger?: boolean; compact?: boolean; inactive?: boolean; singleLine?: boolean }) {
   return (
     <StdButton
       label={props.label}
@@ -305,6 +305,7 @@ function ActionButton(props: { label: string; press(): void; primary?: boolean; 
       disabled={Boolean(props.inactive)}
       theme={prefs.theme()}
       minHeight={props.compact ? 34 : 42}
+      singleLine={props.singleLine}
     />
   );
 }
@@ -346,6 +347,7 @@ function WorkbenchView() {
             deviceLabel={node.device_id}
             agentKind={node.agent_kind}
             status={node.exec_status}
+            language={prefs.language()}
             summary={node.compact_summary}
             selected={workbench.selectedSession()?.session_id === node.session_id}
             attachLabel={t("wbAttach")}
@@ -436,16 +438,19 @@ function WorkbenchView() {
 
       <View class="flex-row gap-3 items-start">
         {/* Left Radar Rail (260px) */}
-        <View style={{ width: 260 }} class="gap-2">
+        <View style={{ width: 260, flexShrink: 0 }} class="gap-2">
           <Card surface="subtle" padding="sm" theme={mode()}>
             <Text class="text-xs font-semibold" style={{ color: nt().textSecondary }}>{t("wbKernelFilter")}</Text>
-            <View class="flex-row gap-1 flex-wrap">
+            <View class="flex-row gap-1">
               {kernels.map((k) => (
                 <StdButton
-                  label={k === "all" ? t("wbFilterAll") : k}
+                  label={k === "all" ? t("wbFilterAll") : k === "mm_native" ? "mm" : k}
+                  accessibilityLabel={k === "mm_native" ? k : undefined}
                   variant={workbench.kernelFilter() === k ? "primary" : "ghost"}
                   size="sm"
                   minHeight={26}
+                  horizontalPadding={8}
+                  singleLine
                   theme={mode()}
                   onPress={() => workbench.kernelFilter.set(k)}
                 />
@@ -512,6 +517,7 @@ function WorkbenchView() {
                       deviceLabel={entry.node.device_id}
                       agentKind={entry.node.agent_kind}
                       status={entry.node.exec_status}
+                      language={prefs.language()}
                       summary={entry.node.compact_summary}
                       depth={entry.depth}
                       edgeLabel={entry.incomingEdgeKind ? `${entry.incomingEdgeKind}` : null}
@@ -544,6 +550,7 @@ function WorkbenchView() {
                     expiresInSec={Math.max(0, Math.ceil(apr.expires_at_unix - nowSec()))}
                     paused={paused()}
                     theme={mode()}
+                    labels={{ allowOnce: t("approvalAllowOnce"), deny: t("approvalDeny") }}
                     onApprove={() => {
                       void workbench.actOnSession({
                         session_id: selected()?.session_id ?? apr.target,
@@ -630,6 +637,7 @@ function WorkbenchView() {
               writerLeaseHeld={workbench.writerLeaseHeld()}
               lastExternalCommand={workbench.lastExternalCommand()}
               theme={mode()}
+              language={prefs.language()}
               labels={{
                 title: t("wbTermTitle"),
                 leaseWriter: t("wbLeaseWriter"),
@@ -672,7 +680,7 @@ function WorkbenchView() {
                     mono
                     theme={mode()}
                   />
-                  <Badge label={selected()!.exec_status} tone={statusBadgeTone(selected()!.exec_status)} dot theme={mode()} />
+                  <SessionStatusBadge status={selected()!.exec_status} language={prefs.language()} theme={mode()} />
                 </View>
                 <View class="gap-1.5 pt-1">
                   <StdButton
@@ -1201,6 +1209,7 @@ function GuardView() {
       {notificationHelp() ? <Text class="text-xs" style={{ color: c.muted }}>{notificationHelp()}</Text> : null}
 
       <ApprovalPanel
+        language={prefs.language()}
         pending={store.approvalQueue()}
         settled={store.recentApprovals()}
         tasks={store.trayTasks()}
@@ -1311,6 +1320,7 @@ function AgentsView() {
   const desktopAgents = () => allAgents().filter((a) => a.kind !== "cli");
   const takeoverCandidates = () => flow.result()?.mcp_takeover_candidates ?? [];
   const oauthClients = () => cloudSnapshot()?.authorized_clients ?? [];
+  const clientNameKey = (name: string) => name.trim().toLowerCase().replace(/[\s_-]+/g, "-");
 
   return (
     <View class="gap-4">
@@ -1346,24 +1356,35 @@ function AgentsView() {
                 : cand.current_mode === "local_superset"
                   ? t("takeoverModeLocal")
                   : t("takeoverModeNone");
+              const agent = allAgents().find((agent) => agent.id === cand.id);
+              const names = [cand.id, cand.name, agent?.name ?? cand.name].map(clientNameKey);
+              const authorized = oauthClients().some((client) =>
+                client.client_id === cand.id || names.includes(clientNameKey(client.client_name ?? "")),
+              );
+              const status = [
+                agent?.available ? t("agentInstalled") : "",
+                authorized ? t("cloudClientAuthorized") : "",
+                modeLabel,
+              ].filter(Boolean).join(" · ");
               return (
                 <View
-                  class="flex-row justify-between items-center gap-3 px-3 py-2.5 rounded-lg"
+                  class="flex-row flex-wrap justify-between items-center gap-3 px-3 py-2.5 rounded-lg"
                   style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
                 >
-                  <View class="flex-1 gap-0.5">
+                  <View class="flex-1 gap-0.5" style={{ minWidth: 160, flexShrink: 1 }}>
                     <Text class="text-sm font-medium" style={{ color: c.onSurface }}>
                       {cand.name}
                     </Text>
                     <Text class="text-xs" style={{ color: cand.upgrade_recommended ? c.secondary : c.muted }}>
-                      {modeLabel}
+                      {status}
                     </Text>
                   </View>
-                  <View class="flex-row items-center gap-1.5">
+                  <View class="flex-row flex-wrap justify-end items-center gap-1.5" style={{ flexShrink: 0, minWidth: 112, maxWidth: "100%" }}>
                     {cand.has_backup ? (
                       <ActionButton
                         label={busy ? t("takeoverRestoringBtn") : t("takeoverRestoreBtn")}
                         compact
+                        singleLine
                         inactive={Boolean(takeoverBusyId())}
                         press={() => { void runClientTakeover(cand.id, true); }}
                       />
@@ -1372,6 +1393,7 @@ function AgentsView() {
                       <ActionButton
                         label={busy ? t("takeoverBusyBtn") : t("takeoverBtn")}
                         compact
+                        singleLine
                         primary={cand.upgrade_recommended}
                         inactive={Boolean(takeoverBusyId())}
                         press={() => { void runClientTakeover(cand.id, false); }}
@@ -1397,6 +1419,7 @@ function AgentsView() {
             {oauthClients().map((client) => {
               const revoking = revokingClientId() === client.client_id;
               const meta = [
+                t("cloudClientAuthorized"),
                 client.profile || "",
                 typeof client.calls_24h === "number" ? t("calls24h", { n: client.calls_24h }) : "",
                 client.last_tool || "",
@@ -1410,7 +1433,7 @@ function AgentsView() {
                     <Text class="text-sm font-medium" style={{ color: c.onSurface }}>
                       {client.client_name || client.client_id}
                     </Text>
-                    {meta ? <Text class="text-xs" style={{ color: c.muted }}>{meta}</Text> : null}
+                    <Text class="text-xs" style={{ color: c.muted }}>{meta}</Text>
                   </View>
                   <ActionButton
                     label={revoking ? t("revokingBtn") : t("revokeBtn")}
