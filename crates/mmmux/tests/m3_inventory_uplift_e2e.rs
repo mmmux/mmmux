@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! M3 E2E tests: `collect_device_inventory_uplift` four-kernel (`hc` / `rex` / `tmux` / `mm_native`)
 //! runtime reporting, active non-`hc` session inclusion, ended/destroyed exclusion,
 //! SecretRedactor <= 280B truncation, non-`full_access` workspace boundary filtering,
