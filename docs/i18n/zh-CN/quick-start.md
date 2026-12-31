@@ -1,6 +1,6 @@
 # 快速开始
 
-在 30 秒内完成 `mmmux`（`26.1228.37`，CalVer `YY.MDD.BUILD`）安装配对，并接入你的网页聊天或云端 Bot。
+在 30 秒内完成 `mmmux`（`26.1228.38`，CalVer `YY.MDD.BUILD`）安装配对，并接入你的网页聊天或云端 Bot。
 
 ## 1. 安装或构建
 
@@ -37,7 +37,7 @@ mmmuxd serve
 ## 3. 路径 1：WebChat / 云端 Bot 30 秒破冰漏斗
 
 1. **原生 OAuth MCP（Tier 1 与直连 Tier 2）**：在 `Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent` 或支持直连的 `ChatGPT`、`Grok`、`Perplexity`、`Notion AI`、`Gemini Enterprise`、`Cursor` 中填入 `https://app.mmmux.com/mcp`（或你的自建 Worker `/mcp`）并确认配对码。
-2. **原生浏览器标签页（零套壳浏览器）**：针对 `ChatGPT Web`、`Gemini Web`、`DeepSeek` 与 `Doubao`（豆包），安装 Chrome MV3 `26.1228.37` 扩展即可在原生标签页接收 `[mmmux wake]` 回执（默认 `SemiAutoDraft` / 空闲态 `AutoSendWhenIdle`）。
+2. **原生浏览器标签页（零套壳浏览器）**：针对 `ChatGPT Web`、`Gemini Web`、`DeepSeek` 与 `Doubao`（豆包），安装 Chrome MV3 `26.1228.38` 扩展即可在原生标签页接收 `[mmmux wake]` 回执（默认 `SemiAutoDraft` / 空闲态 `AutoSendWhenIdle`）。
 3. **第一次只读调用**：让 AI 调用 `list_computers` 或 `mmmux_inspect`。授权工作区内只读调用立即可用；写操作与命令执行自动挂起等待本地显式审批（`20s` 实时等待 → `300s` 单次续跑票据）。
 
 ## 4. 选择下一步路径

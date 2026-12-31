@@ -65,7 +65,9 @@ jobs:
         run: |
           set -euo pipefail
           jq -e '.schema_version == 1 and (.targets | length > 0) and ([.targets[].runner, .targets[].target] | all(type == "string" and length > 0))' .github/rust-release-targets.json >/dev/null
-          matrix="$(jq -c '{include: .targets}' .github/rust-release-targets.json)"
+          # Build x86_64-apple-darwin inside the single macos-15 aarch64-apple-darwin job
+          # to avoid double macOS runner queue starvation while preserving all 6 targets.
+          matrix="$(jq -c '{include: [.targets[] | select(.target != "x86_64-apple-darwin")]}' .github/rust-release-targets.json)"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
@@ -97,6 +99,9 @@ jobs:
             exit 1
           fi
           rustup toolchain install "$toolchain" --profile minimal --target "${{ matrix.target }}"
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            rustup target add --toolchain "$toolchain" x86_64-apple-darwin
+          fi
       - name: Configure Rust compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: Build release binary
@@ -116,6 +121,9 @@ jobs:
               ;;
           esac
           cargo build --locked --release -p mmmux --target "${{ matrix.target }}"
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            cargo build --locked --release -p mmmux --target x86_64-apple-darwin
+          fi
       - name: Stage raw release asset
         shell: bash
         run: |
@@ -127,6 +135,11 @@ jobs:
           else
             cp "target/${{ matrix.target }}/release/mmmux" "release-assets/mmmux-${VERSION}-${{ matrix.target }}"
             chmod 755 "release-assets/mmmux-${VERSION}-${{ matrix.target }}"
+          fi
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            mkdir -p release-assets-x64
+            cp "target/x86_64-apple-darwin/release/mmmux" "release-assets-x64/mmmux-${VERSION}-x86_64-apple-darwin"
+            chmod 755 "release-assets-x64/mmmux-${VERSION}-x86_64-apple-darwin"
           fi
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         if: matrix.target == 'aarch64-apple-darwin'
@@ -149,6 +162,12 @@ jobs:
         with:
           name: rust-${{ matrix.target }}
           path: release-assets/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'aarch64-apple-darwin'
+        with:
+          name: rust-x86_64-apple-darwin
+          path: release-assets-x64/*
           if-no-files-found: error
 
   edge:
