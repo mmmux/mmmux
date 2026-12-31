@@ -8,9 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::{SinkExt as _, StreamExt as _};
-#[cfg(unix)]
-use mmmux_core::brand::BRAND_IPC_SOCKET_NAME;
-use mmmux_core::brand::{BRAND_CLI_ALIAS, BRAND_CLI_PRIMARY, BRAND_DAEMON};
+use mmmux_core::brand::{BRAND_CLI_ALIAS, BRAND_CLI_PRIMARY, BRAND_DAEMON, BRAND_IPC_SOCKET_NAME};
 use mmmux_core::channel_adapter::{
     ChannelAdapter as _, HcCliAdapter, HcTerminalInfo, TransitionMonitor,
 };
@@ -23,7 +21,6 @@ use mmmux_core::direct_pool_port::{
     ResidentDirectPoolPort, SharedDedupeKey, SharedDedupeLookup, SharedMutationDedupeRegistry,
     canonical_tool_digest_b64, canonicalize_dispatch_safety, dispatch_request_digest_b64,
 };
-#[cfg(any(unix, test))]
 use mmmux_core::guard::ApprovalDecision;
 #[cfg(target_os = "macos")]
 use mmmux_core::guard::walk_dir_from_slash_nofollow;

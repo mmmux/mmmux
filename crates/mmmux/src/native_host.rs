@@ -8,6 +8,7 @@ use crate::native_host_install::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use mmmux_core::brand::BRAND_VERSION;
 use mmmux_core::channel_adapter::{ChannelAdapter as _, HcCliAdapter, HcLsSnapshot};
+#[cfg(unix)]
 use mmmux_core::ipc::IpcClient;
 use mmmux_core::sha256_digest;
 use serde_json::{Value, json};
@@ -134,6 +135,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
 async fn ipc_call(socket_path: &Path, method: &str, params: Value) -> Result<Value, String> {
     let fut = async {
         let mut client = IpcClient::connect_unix(socket_path).await?;
@@ -145,6 +147,13 @@ async fn ipc_call(socket_path: &Path, method: &str, params: Value) -> Result<Val
     tokio::time::timeout(IPC_CALL_TIMEOUT, fut)
         .await
         .map_err(|_| format!("ipc {method} timed out"))?
+}
+
+#[cfg(not(unix))]
+async fn ipc_call(_socket_path: &Path, method: &str, _params: Value) -> Result<Value, String> {
+    Err(format!(
+        "ipc {method}: unix socket unsupported on this platform"
+    ))
 }
 
 async fn hc_ls_bounded(hc: HcCliAdapter) -> Option<HcLsSnapshot> {
