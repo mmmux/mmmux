@@ -885,11 +885,22 @@ impl TransitionMonitor {
         }
 
         // Switching to a fresh turn/dispatch resets target state & tmux quiescence timer.
+        // Exception (PM-010 layer 2): when transitioning from a synthetic dispatch fence
+        // (`disp_*`) to the real observed turn fence (`turn_*`) while already `Working`,
+        // preserve `Working` so an immediate `Working -> Idle / Done` sample emits `Done`.
         if let Some(ref fence) = turn_fence
             && entry.active_turn.as_ref() != Some(fence)
         {
+            let disp_to_real_turn = entry
+                .active_turn
+                .as_deref()
+                .is_some_and(|prev| prev.starts_with("disp_"))
+                && fence.starts_with("turn_")
+                && entry.last_status == TaskExecutionStatus::Working;
             entry.active_turn = Some(fence.clone());
-            entry.last_status = TaskExecutionStatus::Idle;
+            if !disp_to_real_turn {
+                entry.last_status = TaskExecutionStatus::Idle;
+            }
             entry.quiescent_since_ms = None;
         }
 
@@ -1264,5 +1275,65 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn transition_monitor_disp_to_turn_preserves_working_and_emits_done_on_idle() {
+        let mut mon = TransitionMonitor::new(
+            "dev_pm010",
+            2000,
+            3000,
+            TaskEventPayloadMode::CompactSummaryRedacted,
+            1,
+        );
+        let disp_working = ChannelSample {
+            task_id: "hc:t2p5".to_owned(),
+            parent_session: None,
+            turn_id: None,
+            dispatch_id: Some("disp_100".to_owned()),
+            status: TaskExecutionStatus::Working,
+            confidence: StatusConfidence::Exact,
+            foreground_is_shell: false,
+            prompt_visible: false,
+            last_activity_ms: 100,
+            session_file_mtime_ms: None,
+            raw_summary: Some("dispatched".to_owned()),
+        };
+        let ev1 = mon
+            .observe(
+                TaskChannelKind::Hc,
+                "t2p5",
+                &disp_working,
+                100,
+                "01944200-0000-7000-8000-000000000101".to_owned(),
+            )
+            .expect("initial working event");
+        assert_eq!(ev1.status, TaskExecutionStatus::Working);
+        assert_eq!(ev1.task_id, "hc:t2p5");
+
+        let turn_idle = ChannelSample {
+            task_id: "hc:t2p5".to_owned(),
+            parent_session: None,
+            turn_id: Some("turn_1".to_owned()),
+            dispatch_id: None,
+            status: TaskExecutionStatus::Idle,
+            confidence: StatusConfidence::Exact,
+            foreground_is_shell: false,
+            prompt_visible: true,
+            last_activity_ms: 200,
+            session_file_mtime_ms: None,
+            raw_summary: Some("M7B_WAKEUP_OK".to_owned()),
+        };
+        let ev2 = mon
+            .observe(
+                TaskChannelKind::Hc,
+                "t2p5",
+                &turn_idle,
+                200,
+                "01944200-0000-7000-8000-000000000102".to_owned(),
+            )
+            .expect("disp_* -> turn_* idle must emit Done terminal event");
+        assert_eq!(ev2.status, TaskExecutionStatus::Done);
+        assert_eq!(ev2.task_id, "hc:t2p5");
     }
 }
