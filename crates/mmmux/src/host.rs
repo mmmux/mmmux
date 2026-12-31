@@ -7068,7 +7068,12 @@ fn terminal_matches_targets(t: &HcTerminalInfo, targets: &[String]) -> bool {
         return true;
     }
     let short_addr = t.address.split_once('/').map(|(_, rest)| rest);
-    targets.iter().any(|q| {
+    targets.iter().any(|raw_q| {
+        let q = raw_q
+            .trim()
+            .strip_prefix("hc:")
+            .or_else(|| raw_q.trim().strip_prefix("task_"))
+            .unwrap_or(raw_q.trim());
         t.address.eq_ignore_ascii_case(q)
             || short_addr.is_some_and(|s| s.eq_ignore_ascii_case(q))
             || t.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(q))
@@ -7799,7 +7804,7 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
     if let Ok(mut mon) = runtime.hc_monitor.lock() {
         for (t, status, confidence, summary) in &prepared {
             let sample = mmmux_core::channel_adapter::ChannelSample {
-                task_id: format!("task_{}", t.address),
+                task_id: format!("hc:{}", t.address),
                 parent_session: t.parent.clone(),
                 turn_id: t.turn.map(|n| format!("turn_{n}")),
                 dispatch_id: None,
@@ -8556,7 +8561,7 @@ fn dispatch_hc_prompt(
     if let Ok(mut mon) = runtime.hc_monitor.lock() {
         let (summary, sha) = mmmux_core::secret_redactor::redact_and_truncate_summary(prompt);
         let sample = mmmux_core::channel_adapter::ChannelSample {
-            task_id: format!("task_{terminal}"),
+            task_id: format!("hc:{terminal}"),
             parent_session: None,
             turn_id: None,
             dispatch_id: Some(format!("disp_{now_ms}")),
@@ -8968,9 +8973,19 @@ async fn execute_mmmux_spawn_tool(
         Ok(s) => s,
         Err(e) => return mcp_tool_error(req_id, "dispatch_failed", e.to_string()),
     };
+    let effective_task = if matches!(
+        agent_kind.as_deref(),
+        Some("codex" | "claude" | "agy" | "pi" | "opencode")
+    ) {
+        format!(
+            "{task}\n\n[mmmux worker discipline: run builds/tests locally in this workspace; do not leave blocking persistent dev servers running in background; do not offload cold builds over cross-machine SSH unless explicitly requested.]"
+        )
+    } else {
+        task.to_owned()
+    };
     let send_res = runtime
         .kernel_registry
-        .send_text(&snap.session_id, task, true)
+        .send_text(&snap.session_id, &effective_task, true)
         .await;
     runtime.invalidate_terminal_list_caches();
     sync_snapshot_to_ipc_graph(runtime, &snap);
@@ -11081,7 +11096,7 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
             let (guard_mode, kill_switch) =
                 derive_guard_mode(runtime, now_unix, &authorized_workspaces);
             #[cfg(unix)]
-            let running_tasks = match runtime.active_exec_commands.lock() {
+            let running_exec_commands = match runtime.active_exec_commands.lock() {
                 Ok(active) => active.len(),
                 Err(_) => {
                     return mcp_tool_error(
@@ -11092,7 +11107,8 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 }
             };
             #[cfg(not(unix))]
-            let running_tasks = 0;
+            let running_exec_commands = 0usize;
+            let mut working_sessions = 0usize;
 
             let targets = parse_string_list_arg(&args, "targets");
             let status_filter = parse_string_list_arg(&args, "status_filter");
@@ -11116,7 +11132,9 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 "os_arch": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
                 "version": mmmux_core::brand::BRAND_VERSION,
                 "authorized_workspaces": authorized_workspaces,
-                "running_tasks": running_tasks,
+                "running_tasks": running_exec_commands,
+                "running_exec_commands": running_exec_commands,
+                "working_sessions": working_sessions,
                 "full_access_enabled": full_access_enabled,
                 "guard_mode": guard_mode,
                 "kill_switch": kill_switch,
@@ -11164,26 +11182,38 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                     })
                     .collect();
                 let filtered_terminals = selected.len();
-                let allow_enrichment = selected.len() <= MAX_AUTO_ENRICH
+                let allow_all_enrichment = selected.len() <= MAX_AUTO_ENRICH
                     || (!targets.is_empty() && selected.len() <= MAX_EXPLICIT_ENRICH);
-                if !allow_enrichment && (include_tail_lines > 0 || include_git) {
-                    obj.insert(
-                        "enrichment_skipped_reason".to_owned(),
-                        json!("too_many_terminals"),
-                    );
-                }
+                // Even when > MAX_AUTO_ENRICH terminals exist (e.g. 20 idle zsh panes),
+                // always prioritize enriching active working/blocked terminals (up to MAX_AUTO_ENRICH).
+                let mut active_enriched_count = 0usize;
                 let terminals: Vec<Value> = selected
                     .into_iter()
                     .map(|(raw_t, topology, host_machine)| {
+                        let is_active_session = matches!(
+                            raw_t.status.as_deref(),
+                            Some("working" | "blocked" | "needs_input")
+                        );
+                        if is_active_session {
+                            working_sessions += 1;
+                        }
+                        let should_enrich = if allow_all_enrichment {
+                            true
+                        } else if is_active_session && active_enriched_count < MAX_AUTO_ENRICH {
+                            active_enriched_count += 1;
+                            true
+                        } else {
+                            false
+                        };
                         let mut enriched = raw_t.clone();
-                        if allow_enrichment && let Ok(detail) = hc.get_json(&enriched.address) {
+                        if should_enrich && let Ok(detail) = hc.get_json(&enriched.address) {
                             enriched.merge_detail(detail);
                         }
                         let mut entry = hc_terminal_public_json(&enriched);
                         if let Some(map) = entry.as_object_mut() {
                             map.insert("topology".to_owned(), json!(topology));
                             map.insert("host_machine".to_owned(), json!(host_machine));
-                            if allow_enrichment && include_tail_lines > 0 {
+                            if should_enrich && include_tail_lines > 0 {
                                 let tail_skip_reason = if full_access_enabled {
                                     None
                                 } else if topology != "local" {
@@ -11220,7 +11250,7 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                                     map.insert("tail".to_owned(), json!(tail));
                                 }
                             }
-                            if allow_enrichment && include_git {
+                            if should_enrich && include_git {
                                 let git_val = if topology != "local" {
                                     json!({ "ok": false, "reason": "remote_terminal_not_local_fs" })
                                 } else if let Some(cwd) = enriched.cwd.as_deref() {
@@ -11238,8 +11268,19 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                         entry
                     })
                     .collect();
+                if !allow_all_enrichment && (include_tail_lines > 0 || include_git) {
+                    obj.insert(
+                        "enrichment_skipped_reason".to_owned(),
+                        json!("too_many_terminals"),
+                    );
+                }
                 obj.insert("total_terminals".to_owned(), json!(total_terminals));
                 obj.insert("filtered_terminals".to_owned(), json!(filtered_terminals));
+                obj.insert("working_sessions".to_owned(), json!(working_sessions));
+                obj.insert(
+                    "running_tasks".to_owned(),
+                    json!(running_exec_commands + working_sessions),
+                );
                 obj.insert("hc_machines".to_owned(), Value::Array(machines));
                 obj.insert("hc_terminals".to_owned(), Value::Array(terminals));
             }
@@ -20375,8 +20416,12 @@ esac
         assert_eq!(ro["filtered_terminals"], 7);
         assert_eq!(ro["enrichment_skipped_reason"], "too_many_terminals");
         let calls_after_capped = std::fs::read_to_string(&log_file).unwrap_or_default();
-        assert!(!calls_after_capped.contains("get "));
+        // M7b: active working/blocked terminals are prioritized for `get` metadata enrichment
+        // even when > MAX_AUTO_ENRICH total terminals exist, while read_only still blocks tail reads.
+        assert!(calls_after_capped.contains("get "));
         assert!(!calls_after_capped.contains("read "));
+        assert!(ro["working_sessions"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(ro["running_tasks"], ro["working_sessions"]);
 
         // Authorize workspace -> sandbox mode; target t101 gets status_msg + tail + git.
         rt.guard.authorize_workspace(&auth_repo).unwrap();

@@ -206,7 +206,7 @@ pub fn pro_tool_catalog() -> Vec<Value> {
         ),
         (
             "mmmux_inspect",
-            "Single-call composite runtime snapshot replacing multi-step inspect/read/git polling. Use `targets`/`status_filter`/`local_only`/`include_tail_lines` (0-80)/`include_git`; distinguish `direct_enrolled` (set `computer`) vs `hc_remote` (`target=\"<machine>/<pane>\"`).",
+            "Single-call composite runtime snapshot (device, guard mode, local backends, working/blocked sessions, terminals, optional git & redacted tails). Pass `targets=[\"hc:t2ny\"]` with `include_tail_lines=40` to read a specific worker's clean tail directly without calling `mmmux_call(\"mmmux.terminals.read\")`; distinguish `direct_enrolled` (set `computer`) vs `hc_remote` (`target=\"<machine>/<pane>\"`).",
             json!({
                 "type": "object",
                 "properties": {

@@ -920,6 +920,21 @@ impl TransitionMonitor {
             entry.quiescent_since_ms = None;
         }
 
+        // When an interactive coding agent transitions from Working back to Idle (prompt visible),
+        // treat the turn as converged (Done) so blocked `task_wait` callers wake up immediately.
+        if entry.last_status == TaskExecutionStatus::Working
+            && effective_status == TaskExecutionStatus::Idle
+            && matches!(
+                channel,
+                TaskChannelKind::Hc
+                    | TaskChannelKind::Rex
+                    | TaskChannelKind::Tmux
+                    | TaskChannelKind::MmNative
+            )
+        {
+            effective_status = TaskExecutionStatus::Done;
+        }
+
         if effective_status == entry.last_status {
             return None;
         }
