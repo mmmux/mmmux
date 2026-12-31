@@ -1,6 +1,6 @@
 # CLI 参考
 
-所有命令入口均按 [`brand.toml`](../../../brand.toml) 定义通过 `argv[0]` 解析自同一份二进制，采用 CalVer `YY.MDD.BUILD` 版本规范（`26.1228.22`）。
+所有命令入口均按 [`brand.toml`](../../../brand.toml) 定义通过 `argv[0]` 解析自同一份二进制，采用 CalVer `YY.MDD.BUILD` 版本规范（`26.1228.33`）。
 
 ## 1. 日常命令（`mm` / `mmmux`）
 
@@ -27,7 +27,7 @@ mm doctor
 mm service status
 ```
 
-三个入口（`mm`、`mmmux`、`mmmuxd`）统一路由至 `26.1228.22` 运行时。
+三个入口（`mm`、`mmmux`、`mmmuxd`）统一路由至 `26.1228.33` 运行时。
 
 ## 3. 多内核与零复用器兜底命令树（M1 / M2 规范目标）
 

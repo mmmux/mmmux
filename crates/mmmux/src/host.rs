@@ -7286,19 +7286,37 @@ fn is_shell_agent(agent: Option<&str>) -> bool {
 
 fn shorten_workspace_display(path: &std::path::Path) -> String {
     let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_owned();
+    }
     if let Ok(home) = std::env::var("HOME") {
         let home = home.trim_end_matches('/');
-        if !home.is_empty() && raw == home {
+        if !home.is_empty() && trimmed == home {
             return "~".to_owned();
         }
         if !home.is_empty()
-            && let Some(rest) = raw.strip_prefix(home)
+            && let Some(rest) = trimmed.strip_prefix(home)
             && rest.starts_with('/')
         {
-            return format!("~{rest}");
+            let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.len() <= 3 {
+                return format!("~{rest}");
+            }
+            return format!("~/.../{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]);
         }
     }
-    raw.into_owned()
+    if trimmed == "/private/tmp" {
+        return "/tmp".to_owned();
+    }
+    if let Some(rest) = trimmed.strip_prefix("/private/tmp/") {
+        return format!("/tmp/{rest}");
+    }
+    let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() <= 3 {
+        return trimmed.to_owned();
+    }
+    format!(".../{}/{}", segs[segs.len() - 2], segs[segs.len() - 1])
 }
 
 fn find_bin_in_path(name: &str) -> Option<String> {

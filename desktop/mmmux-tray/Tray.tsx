@@ -73,7 +73,7 @@ const workbench = createWorkbenchStore();
 const prefs = createPreferencesStore();
 const open = signal(true);
 const focused = signal<string | null>(null);
-const activeTab = signal<MainTab>("guard");
+const activeTab = signal<MainTab>("workbench");
 const showWelcomeStep = signal(true);
 const badge = signal(0);
 const connected = signal(false);
@@ -817,7 +817,7 @@ function SetupView() {
   function finishOnboarding() {
     prefs.setOnboardingCompleted(true);
     showWelcomeStep.set(false);
-    activeTab.set("guard");
+    activeTab.set(badge() > 0 ? "guard" : "workbench");
   }
 
   if (showWelcomeStep()) {
@@ -1567,7 +1567,7 @@ export function TrayApp() {
           activeTab.set("setup");
         } else {
           showWelcomeStep.set(false);
-          activeTab.set("guard");
+          activeTab.set(badge() > 0 ? "guard" : "workbench");
         }
       }
     });
