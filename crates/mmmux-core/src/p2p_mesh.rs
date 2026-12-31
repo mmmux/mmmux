@@ -177,6 +177,10 @@ impl PeerKeyring {
         self.peers.is_empty()
     }
 
+    pub fn key_for(&self, device_id: &str) -> Option<&VerifyingKey> {
+        self.peers.get(device_id)
+    }
+
     pub fn pin_peer(
         &mut self,
         device_id: impl Into<String>,

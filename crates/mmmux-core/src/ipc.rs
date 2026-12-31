@@ -242,6 +242,9 @@ pub type LocalMcpDispatchHandler = Arc<
         + Sync,
 >;
 
+/// Synchronous provider returning live mesh observability JSON from the resident daemon.
+pub type MeshObservabilityProvider = Arc<dyn Fn() -> Value + Send + Sync>;
+
 /// Live event frame broadcast to `graph.subscribe` and `/v2/events/stream` subscribers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphPushEvent {
@@ -279,6 +282,7 @@ pub struct DaemonIpcState {
     pub workspace_revocation_handler: RwLock<Option<WorkspaceRevocationHandler>>,
     pub session_action_handler: RwLock<Option<SessionActionHandler>>,
     pub local_mcp_handler: RwLock<Option<LocalMcpDispatchHandler>>,
+    pub mesh_observability_provider: RwLock<Option<MeshObservabilityProvider>>,
     pub session_registry: RwLock<Option<Arc<SessionKernelRegistry>>>,
     graph_nodes_fallback: RwLock<std::collections::BTreeMap<String, SessionNodeRecord>>,
     graph_edges_fallback: RwLock<Vec<SessionEdgeRecord>>,
@@ -406,6 +410,7 @@ impl DaemonIpcState {
             workspace_revocation_handler: RwLock::new(None),
             session_action_handler: RwLock::new(None),
             local_mcp_handler: RwLock::new(None),
+            mesh_observability_provider: RwLock::new(None),
             session_registry: RwLock::new(None),
             graph_nodes_fallback: RwLock::new(std::collections::BTreeMap::new()),
             graph_edges_fallback: RwLock::new(Vec::new()),
@@ -445,6 +450,12 @@ impl DaemonIpcState {
     pub fn set_local_mcp_handler(&self, handler: Option<LocalMcpDispatchHandler>) {
         if let Ok(mut g) = self.local_mcp_handler.write() {
             *g = handler;
+        }
+    }
+
+    pub fn set_mesh_observability_provider(&self, provider: Option<MeshObservabilityProvider>) {
+        if let Ok(mut g) = self.mesh_observability_provider.write() {
+            *g = provider;
         }
     }
 
@@ -1668,6 +1679,7 @@ impl DaemonIpcState {
 
         match req.method.as_str() {
             "daemon.status" => self.handle_daemon_status(id),
+            "mesh.observability" => self.handle_mesh_observability(id),
             "mcp.activity" => self.handle_mcp_activity(id),
             "computers.list" => self.handle_computers_list(id),
             "workspaces.add" => self.handle_workspaces_add(id, req.params),
@@ -1769,6 +1781,21 @@ impl DaemonIpcState {
         };
         let response = handler(req).await;
         JsonRpcResponse::ok(id, json!({ "response": response }))
+    }
+
+    fn handle_mesh_observability(&self, id: Value) -> JsonRpcResponse {
+        let payload = self
+            .mesh_observability_provider
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|f| f()))
+            .unwrap_or_else(|| {
+                json!({
+                    "cloud_ingress_path": "wss_relay",
+                    "peers": [],
+                })
+            });
+        JsonRpcResponse::ok(id, payload)
     }
 
     fn handle_daemon_status(&self, id: Value) -> JsonRpcResponse {

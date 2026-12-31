@@ -14219,22 +14219,29 @@ fn prepare_managed_cloud(
             })
             .map(|c| c.hub_url().to_owned())
     {
-        let (peer_keyring, peer_entries) =
-            fetch_tenant_peer_keyring_best_effort(&hub_url, &device_id, &device_signing_key);
+        let (peer_keyring, peer_entries) = fetch_tenant_peer_directory_with_endpoints(
+            &hub_url,
+            &device_id,
+            &device_signing_key,
+            &[],
+            None,
+        );
         cfg.p2p_peers = peer_keyring;
         cfg.peer_directory = peer_entries;
     }
     Ok(Some(cfg))
 }
 
-/// Best-effort startup fetch of same-tenant peer Ed25519 public keys from
-/// `GET {hub_url}/api/v2/devices/peers` so production `PeerKeyring` and
-/// `ResidentDirectMeshPool` are populated without static key config.
+/// Best-effort fetch of same-tenant peer Ed25519 public keys, online status, and
+/// advertised LAN/Tailnet endpoints from `GET {hub_url}/api/v2/devices/peers`.
+/// Also advertises the caller's own LAN/Tailnet direct listener endpoints in headers.
 #[cfg(unix)]
-fn fetch_tenant_peer_keyring_best_effort(
+fn fetch_tenant_peer_directory_with_endpoints(
     hub_url: &str,
     device_id: &str,
     signing_key: &SigningKey,
+    local_lan_addrs: &[SocketAddr],
+    local_tailnet_addr: Option<SocketAddr>,
 ) -> (
     PeerKeyring,
     Vec<crate::direct_mesh_pool::PeerDirectoryEntry>,
@@ -14245,21 +14252,31 @@ fn fetch_tenant_peer_keyring_best_effort(
     let ts = unix_now();
     let msg = format!("{ts}:{device_id}");
     let sig_b64 = URL_SAFE_NO_PAD.encode(signing_key.sign(msg.as_bytes()).to_bytes());
-    let Ok(out) = std::process::Command::new("/usr/bin/curl")
-        .args([
-            "-fsS",
-            "--max-time",
-            "2",
-            "-H",
-            &format!("X-MMMUX-Device-Id: {device_id}"),
-            "-H",
-            &format!("X-MMMUX-Timestamp: {ts}"),
-            "-H",
-            &format!("X-MMMUX-Signature: {sig_b64}"),
-            &url,
-        ])
-        .output()
-    else {
+    let mut cmd = std::process::Command::new("/usr/bin/curl");
+    cmd.args([
+        "-fsS",
+        "--max-time",
+        "3",
+        "-H",
+        &format!("X-MMMUX-Device-Id: {device_id}"),
+        "-H",
+        &format!("X-MMMUX-Timestamp: {ts}"),
+        "-H",
+        &format!("X-MMMUX-Signature: {sig_b64}"),
+    ]);
+    if !local_lan_addrs.is_empty() {
+        let csv = local_lan_addrs
+            .iter()
+            .map(SocketAddr::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        cmd.args(["-H", &format!("X-MMMUX-Lan-Addrs: {csv}")]);
+    }
+    if let Some(ts_addr) = local_tailnet_addr {
+        cmd.args(["-H", &format!("X-MMMUX-Tailnet-Addr: {ts_addr}")]);
+    }
+    cmd.arg(&url);
+    let Ok(out) = cmd.output() else {
         return (keyring, entries);
     };
     if !out.status.success() {
@@ -14285,6 +14302,26 @@ fn fetch_tenant_peer_keyring_best_effort(
         {
             let _ = keyring.pin_peer(pid.to_owned(), vk);
         }
+        let lan_addrs: Vec<SocketAddr> = item
+            .get("lan_addrs")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|s| s.parse::<SocketAddr>().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tailnet_parsed: Option<SocketAddr> = item
+            .get("tailnet_addr")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<SocketAddr>().ok());
+        let (tailnet_ipv4, tailnet_port) = match tailnet_parsed {
+            Some(SocketAddr::V4(v4)) if crate::direct_mesh_pool::is_tailnet_ipv4(*v4.ip()) => {
+                (Some(*v4.ip()), Some(v4.port()))
+            }
+            _ => (None, None),
+        };
         entries.push(crate::direct_mesh_pool::PeerDirectoryEntry {
             device_id: pid.to_owned(),
             device_name: item
@@ -14304,13 +14341,141 @@ fn fetch_tenant_peer_keyring_best_effort(
                 .and_then(Value::as_str)
                 .unwrap_or("direct_enrolled")
                 .to_owned(),
-            lan_addrs: Vec::new(),
-            tailnet_ipv4: None,
-            tailnet_port: None,
+            lan_addrs,
+            tailnet_ipv4,
+            tailnet_port,
             udp_p2p_addr: None,
         });
     }
     (keyring, entries)
+}
+
+/// Spawn the Ed25519 mutually-authenticated LAN/Tailnet direct TCP RPC server.
+/// Rejects any unsigned, replayed, mismatched-target, or out-of-tenant request.
+#[cfg(unix)]
+async fn spawn_direct_mesh_tcp_server(
+    runtime: Arc<HostV2Runtime>,
+    local_device_id: String,
+    peer_keyring: Arc<RwLock<PeerKeyring>>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> Option<(u16, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    let Ok((stream, _peer_addr)) = accept_res else {
+                        continue;
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let rt = Arc::clone(&runtime);
+                    let dev_id = local_device_id.clone();
+                    let kr = Arc::clone(&peer_keyring);
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+                        let (rh, mut wh) = tokio::io::split(stream);
+                        let mut reader = BufReader::new(
+                            rh.take(crate::direct_mesh_pool::DIRECT_MESH_MAX_FRAME_BYTES as u64),
+                        );
+                        let mut line = String::new();
+                        let Ok(Ok(n)) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            reader.read_line(&mut line),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req: crate::direct_mesh_pool::SignedDirectMeshRequest =
+                            match serde_json::from_str(line.trim()) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    let _ = wh
+                                        .write_all(b"{\"ok\":false,\"delivery_state\":\"not_delivered\",\"code\":\"invalid_frame\"}\n")
+                                        .await;
+                                    return;
+                                }
+                            };
+                        let verified = kr.read().ok().map(|guard| {
+                            crate::direct_mesh_pool::verify_direct_mesh_request(
+                                &req, &dev_id, &guard,
+                            )
+                        });
+                        if !matches!(verified, Some(Ok(()))) {
+                            let reason = match verified {
+                                Some(Err(e)) => e,
+                                _ => "peer keyring unavailable".to_owned(),
+                            };
+                            let err_json = json!({
+                                "ok": false,
+                                "delivery_state": "not_delivered",
+                                "code": "direct_auth_failed",
+                                "message": reason,
+                            });
+                            let _ = wh
+                                .write_all(format!("{err_json}\n").as_bytes())
+                                .await;
+                            return;
+                        }
+
+                        if req.rpc.get("method").and_then(Value::as_str) == Some("mesh.ping") {
+                            let pong = json!({
+                                "ok": true,
+                                "responder_device_id": dev_id,
+                                "result": { "pong": true, "device_id": dev_id },
+                            });
+                            let _ = wh.write_all(format!("{pong}\n").as_bytes()).await;
+                            let _ = wh.flush().await;
+                            return;
+                        }
+
+                        let mut clean_rpc = req.rpc;
+                        if let Some(args_obj) = clean_rpc
+                            .pointer_mut("/params/arguments")
+                            .and_then(Value::as_object_mut)
+                        {
+                            args_obj.remove("computer");
+                        }
+                        let caller = format!("peer_direct:{}", req.caller_device_id);
+                        let inner = crate::mcp_stdio::handle_jsonrpc_request_with_caller(
+                            &rt,
+                            &dev_id,
+                            Some(ToolProfile::Pro18),
+                            &caller,
+                            clean_rpc,
+                        )
+                        .await;
+                        let result_payload = inner
+                            .as_ref()
+                            .and_then(|v| v.get("result").cloned())
+                            .unwrap_or_else(|| {
+                                json!({
+                                    "isError": true,
+                                    "content": [{ "type": "text", "text": "empty peer response" }]
+                                })
+                            });
+                        let resp = json!({
+                            "ok": true,
+                            "responder_device_id": dev_id,
+                            "result": result_payload,
+                        });
+                        let _ = wh.write_all(format!("{resp}\n").as_bytes()).await;
+                        let _ = wh.flush().await;
+                    });
+                }
+            }
+        }
+    });
+    Some((port, handle))
 }
 
 /// Run `mmmuxd serve`: starts `HostV2Runtime`, binds `mmmuxd.sock`, and optionally
@@ -14385,27 +14550,218 @@ async fn run_prepared_serve(
     runtime.install_default_udp_data_handler();
     runtime.install_workspace_revocation_handler();
     runtime.install_local_mcp_handler();
-    if let Some(ref cfg) = prepared_ws_cfg
-        && !cfg.peer_directory.is_empty()
     {
+        let pool_obs = Arc::clone(&runtime.direct_mesh_pool);
         runtime
-            .direct_mesh_pool
-            .update_peer_directory(cfg.peer_directory.clone());
-        let computers: Vec<ComputerStatus> = cfg
-            .peer_directory
-            .iter()
-            .map(|p| ComputerStatus {
-                device_id: p.device_id.clone(),
-                name: p.device_name.clone(),
-                os: p.os_platform.clone(),
-                online: p.online,
-                route: mmmux_core::direct_pool_port::DirectRoute::ManagedCloudRelay,
-                rtt_ms: None,
-                authorized_folders: Vec::new(),
-            })
-            .collect();
-        runtime.ipc_state.set_computers(computers);
+            .ipc_state
+            .set_mesh_observability_provider(Some(Arc::new(move || {
+                crate::direct_mesh_pool::format_mesh_observability_json(&pool_obs)
+            })));
     }
+    let live_peer_keyring = Arc::new(RwLock::new(
+        prepared_ws_cfg
+            .as_ref()
+            .map(|c| c.p2p_peers.clone())
+            .unwrap_or_default(),
+    ));
+    let mut direct_mesh_server_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut peer_sync_task: Option<tokio::task::JoinHandle<()>> = None;
+    if let Some(ref cfg) = prepared_ws_cfg {
+        if !cfg.peer_directory.is_empty() {
+            runtime
+                .direct_mesh_pool
+                .update_peer_directory(cfg.peer_directory.clone());
+            let computers: Vec<ComputerStatus> = cfg
+                .peer_directory
+                .iter()
+                .map(|p| ComputerStatus {
+                    device_id: p.device_id.clone(),
+                    name: p.device_name.clone(),
+                    os: p.os_platform.clone(),
+                    online: p.online,
+                    route: mmmux_core::direct_pool_port::DirectRoute::ManagedCloudRelay,
+                    rtt_ms: None,
+                    authorized_folders: Vec::new(),
+                })
+                .collect();
+            runtime.ipc_state.set_computers(computers);
+        }
+        let hub_url_opt = crate::cloud_client::CloudCredentials::path()
+            .ok()
+            .and_then(|p| {
+                crate::cloud_client::CloudCredentials::load(&p)
+                    .ok()
+                    .flatten()
+            })
+            .map(|c| c.hub_url().to_owned());
+        runtime.direct_mesh_pool.set_dispatcher(Some(
+            crate::direct_mesh_pool::build_live_mesh_dispatcher(
+                cfg.device_id.clone(),
+                cfg.device_signing_key.clone(),
+                hub_url_opt.clone(),
+            ),
+        ));
+        if cfg.paired {
+            let mut advertised_lan: Vec<SocketAddr> = Vec::new();
+            let mut advertised_tailnet: Option<SocketAddr> = None;
+            if let Some((mesh_port, srv_handle)) = spawn_direct_mesh_tcp_server(
+                Arc::clone(&runtime),
+                cfg.device_id.clone(),
+                Arc::clone(&live_peer_keyring),
+                stop_rx.clone(),
+            )
+            .await
+            {
+                direct_mesh_server_task = Some(srv_handle);
+                for ip in crate::direct_mesh_pool::discover_local_lan_ipv4s() {
+                    advertised_lan.push(SocketAddr::new(std::net::IpAddr::V4(ip), mesh_port));
+                }
+                let ts_status = runtime.direct_mesh_pool.tailscale_status_cached();
+                if ts_status.running
+                    && let Some(ts_ip) = ts_status.self_tailnet_ipv4s.first().copied()
+                {
+                    advertised_tailnet =
+                        Some(SocketAddr::new(std::net::IpAddr::V4(ts_ip), mesh_port));
+                }
+                log_daemon_line(
+                    Some(&args.socket_dir),
+                    &format!(
+                        "direct mesh TCP listener bound on port {mesh_port} (lan={:?}, tailnet={:?})",
+                        advertised_lan, advertised_tailnet
+                    ),
+                );
+            }
+            if let Some(hub_url) = hub_url_opt {
+                let rt_sync = Arc::clone(&runtime);
+                let kr_sync = Arc::clone(&live_peer_keyring);
+                let dev_sync = cfg.device_id.clone();
+                let key_sync = cfg.device_signing_key.clone();
+                let mut stop_peer = stop_rx.clone();
+                peer_sync_task = Some(tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(Duration::from_secs(20));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tokio::select! {
+                            _ = stop_peer.changed() => {
+                                if *stop_peer.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = ticker.tick() => {
+                                let url_c = hub_url.clone();
+                                let dev_c = dev_sync.clone();
+                                let key_c = key_sync.clone();
+                                let lan_c = advertised_lan.clone();
+                                let ts_c = advertised_tailnet;
+                                let fetched = tokio::task::spawn_blocking(move || {
+                                    fetch_tenant_peer_directory_with_endpoints(
+                                        &url_c, &dev_c, &key_c, &lan_c, ts_c,
+                                    )
+                                })
+                                .await;
+                                let Ok((fresh_kr, fresh_peers)) = fetched else {
+                                    continue;
+                                };
+                                if fresh_peers.is_empty() {
+                                    continue;
+                                }
+                                if let Ok(mut g) = kr_sync.write() {
+                                    *g = fresh_kr;
+                                }
+                                rt_sync
+                                    .direct_mesh_pool
+                                    .update_peer_directory(fresh_peers.clone());
+
+                                let mut min_direct_rtt: Option<u32> = None;
+                                for peer in &fresh_peers {
+                                    if peer.device_id == dev_sync || !peer.online {
+                                        continue;
+                                    }
+                                    if peer.lan_addrs.is_empty() && peer.tailnet_ipv4.is_none() {
+                                        continue;
+                                    }
+                                    let p_clone = peer.clone();
+                                    let dev_p = dev_sync.clone();
+                                    let key_p = key_sync.clone();
+                                    if let Ok(Some((tier, rtt_ms))) =
+                                        tokio::task::spawn_blocking(move || {
+                                            crate::direct_mesh_pool::probe_peer_direct_rtt_signed(
+                                                &p_clone, &dev_p, &key_p,
+                                            )
+                                        })
+                                        .await
+                                    {
+                                        rt_sync.direct_mesh_pool.record_rtt_sample(
+                                            &peer.device_id,
+                                            tier,
+                                            rtt_ms,
+                                            true,
+                                        );
+                                        min_direct_rtt = Some(match min_direct_rtt {
+                                            Some(cur) => cur.min(rtt_ms),
+                                            None => rtt_ms,
+                                        });
+                                    }
+                                }
+                                if let Some(rtt) = min_direct_rtt {
+                                    rt_sync.ipc_state.set_p2p_status(
+                                        mmmux_core::p2p_mesh::P2pMeshState::DirectP2PPromoted,
+                                        Some(rtt as f64),
+                                    );
+                                }
+
+                                let diags = rt_sync.direct_mesh_pool.peer_route_diagnostics();
+                                let diag_map: BTreeMap<
+                                    String,
+                                    crate::direct_mesh_pool::PeerRouteDiagnostic,
+                                > = diags
+                                    .into_iter()
+                                    .map(|d| (d.device_id.clone(), d))
+                                    .collect();
+                                let computers: Vec<ComputerStatus> = fresh_peers
+                                    .iter()
+                                    .map(|p| {
+                                        let d_opt = diag_map.get(&p.device_id);
+                                        let (route, rtt_ms) = match d_opt {
+                                            Some(d) => {
+                                                let r = match d.active_tier {
+                                                    crate::direct_mesh_pool::TransportPriorityTier::P1EstablishedHealthyDirect
+                                                    | crate::direct_mesh_pool::TransportPriorityTier::P2LanDirect
+                                                    | crate::direct_mesh_pool::TransportPriorityTier::P4NativeUdpP2p => {
+                                                        mmmux_core::direct_pool_port::DirectRoute::UserSpaceEasyTier
+                                                    }
+                                                    crate::direct_mesh_pool::TransportPriorityTier::P3TailscaleDirect => {
+                                                        mmmux_core::direct_pool_port::DirectRoute::TailnetDirect
+                                                    }
+                                                    _ => mmmux_core::direct_pool_port::DirectRoute::ManagedCloudRelay,
+                                                };
+                                                (r, d.rtt_ms)
+                                            }
+                                            None => (
+                                                mmmux_core::direct_pool_port::DirectRoute::ManagedCloudRelay,
+                                                None,
+                                            ),
+                                        };
+                                        ComputerStatus {
+                                            device_id: p.device_id.clone(),
+                                            name: p.device_name.clone(),
+                                            os: p.os_platform.clone(),
+                                            online: p.online,
+                                            route,
+                                            rtt_ms,
+                                            authorized_folders: Vec::new(),
+                                        }
+                                    })
+                                    .collect();
+                                rt_sync.ipc_state.set_computers(computers);
+                            }
+                        }
+                    }
+                }));
+            }
+        }
+    }
+    let _ = (&direct_mesh_server_task, &peer_sync_task);
     runtime
         .ipc_state
         .set_event_ledger_path(&args.socket_dir.join("events.db"))?;

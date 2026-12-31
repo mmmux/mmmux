@@ -1675,9 +1675,39 @@ pub async fn run(args: &[String]) -> ExitCode {
         [command] if command == "discover" => discover().await,
         [command] if command == "mcp-takeover-status" => home_dir()
             .and_then(|home| emit(&json!({ "candidates": mcp_takeover_candidates(&home) }))),
+        [command] if command == "mcp-takeover" => match input() {
+            Ok(raw) => serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("client_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .ok_or_else(|| "missing client_id".to_owned())
+                .and_then(|cid| {
+                    home_dir()
+                        .and_then(|home| takeover_client_mcp(&home, &cid).and_then(|v| emit(&v)))
+                }),
+            Err(error) => Err(error),
+        },
         [command, client_id] if command == "mcp-takeover" => {
             home_dir().and_then(|home| takeover_client_mcp(&home, client_id).and_then(|v| emit(&v)))
         }
+        [command] if command == "mcp-restore" => match input() {
+            Ok(raw) => serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("client_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .ok_or_else(|| "missing client_id".to_owned())
+                .and_then(|cid| {
+                    home_dir()
+                        .and_then(|home| restore_client_mcp(&home, &cid).and_then(|v| emit(&v)))
+                }),
+            Err(error) => Err(error),
+        },
         [command, client_id] if command == "mcp-restore" => {
             home_dir().and_then(|home| restore_client_mcp(&home, client_id).and_then(|v| emit(&v)))
         }

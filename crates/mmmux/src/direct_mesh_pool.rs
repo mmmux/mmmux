@@ -18,12 +18,17 @@
 use crate::pool_slot::{
     PoolRpcError, PoolRpcOutcome, PoolRpcPort, PoolRpcRoute, RemoteTransportRoute,
 };
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
+use mmmux_core::p2p_mesh::PeerKeyring;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PEER_DIRECTORY_CACHE_TTL: Duration = Duration::from_secs(20);
 pub const TAILSCALE_STATUS_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -367,6 +372,7 @@ impl ResidentDirectMeshPool {
 
         peers
             .into_iter()
+            .filter(|peer| peer.device_id != self.local_device_id)
             .map(|peer| {
                 let ordered = self.select_ordered_tiers(&peer);
                 let active_tier = ordered
@@ -375,7 +381,26 @@ impl ResidentDirectMeshPool {
                     .unwrap_or(TransportPriorityTier::P5AuthorizedWssRelay);
                 let rtt_ms = health
                     .get(&(peer.device_id.clone(), active_tier))
-                    .and_then(|s| s.measured_rtt_ms);
+                    .and_then(|s| s.measured_rtt_ms)
+                    .or_else(|| {
+                        if active_tier == TransportPriorityTier::P1EstablishedHealthyDirect {
+                            [
+                                TransportPriorityTier::P2LanDirect,
+                                TransportPriorityTier::P3TailscaleDirect,
+                                TransportPriorityTier::P4NativeUdpP2p,
+                            ]
+                            .iter()
+                            .filter_map(|t| {
+                                health
+                                    .get(&(peer.device_id.clone(), *t))
+                                    .filter(|s| s.established_healthy)
+                                    .and_then(|s| s.measured_rtt_ms)
+                            })
+                            .min()
+                        } else {
+                            None
+                        }
+                    });
                 let ts_rtt = health
                     .get(&(
                         peer.device_id.clone(),
@@ -618,6 +643,488 @@ pub fn format_mesh_observability_json(pool: &ResidentDirectMeshPool) -> Value {
             "P5 Authorized WSS Relay"
         ],
         "peers": peers,
+    })
+}
+
+// ============================================================================
+// M5c Live Ed25519-Signed LAN/Tailnet Direct RPC + Cloud Relay Fallback Engine
+// ============================================================================
+
+/// Maximum signed direct-mesh RPC frame size (4 MiB).
+pub const DIRECT_MESH_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Replay protection window for signed direct-mesh frames.
+pub const DIRECT_MESH_MAX_CLOCK_SKEW_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedDirectMeshRequest {
+    pub v: u8,
+    pub caller_device_id: String,
+    pub target_device_id: String,
+    pub timestamp_unix: u64,
+    pub nonce: String,
+    pub rpc: Value,
+    pub signature_b64: String,
+}
+
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn sha256_hex_of_value(val: &Value) -> String {
+    let bytes = serde_json::to_vec(val).unwrap_or_default();
+    let digest = mmmux_core::sha256_digest(&bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn direct_mesh_signing_input(
+    v: u8,
+    caller_device_id: &str,
+    target_device_id: &str,
+    timestamp_unix: u64,
+    nonce: &str,
+    rpc: &Value,
+) -> String {
+    let rpc_hash = sha256_hex_of_value(rpc);
+    format!(
+        "m5c-direct-req:{v}:{caller_device_id}:{target_device_id}:{timestamp_unix}:{nonce}:{rpc_hash}"
+    )
+}
+
+/// Build an Ed25519-signed direct-mesh RPC request envelope.
+pub fn sign_direct_mesh_request(
+    caller_device_id: &str,
+    signing_key: &SigningKey,
+    target_device_id: &str,
+    rpc: Value,
+) -> SignedDirectMeshRequest {
+    let ts = unix_secs_now();
+    let mut nonce_bytes = [0u8; 12];
+    let _ = getrandom::fill(&mut nonce_bytes);
+    let nonce = URL_SAFE_NO_PAD.encode(nonce_bytes);
+    let msg = direct_mesh_signing_input(1, caller_device_id, target_device_id, ts, &nonce, &rpc);
+    let sig_b64 = URL_SAFE_NO_PAD.encode(signing_key.sign(msg.as_bytes()).to_bytes());
+    SignedDirectMeshRequest {
+        v: 1,
+        caller_device_id: caller_device_id.to_owned(),
+        target_device_id: target_device_id.to_owned(),
+        timestamp_unix: ts,
+        nonce,
+        rpc,
+        signature_b64: sig_b64,
+    }
+}
+
+/// Verify an incoming direct-mesh RPC request against the dynamic same-tenant `PeerKeyring`.
+/// Fails closed if target mismatches, timestamp is stale, caller is unknown, or signature is invalid.
+pub fn verify_direct_mesh_request(
+    req: &SignedDirectMeshRequest,
+    expected_local_device_id: &str,
+    peer_keyring: &PeerKeyring,
+) -> Result<(), String> {
+    if req.v != 1 {
+        return Err("unsupported direct mesh protocol version".to_owned());
+    }
+    if req.target_device_id != expected_local_device_id {
+        return Err("target_device_id mismatch".to_owned());
+    }
+    let now = unix_secs_now();
+    if now.abs_diff(req.timestamp_unix) > DIRECT_MESH_MAX_CLOCK_SKEW_SECS {
+        return Err("direct mesh timestamp skew exceeded".to_owned());
+    }
+    if req.nonce.trim().is_empty() {
+        return Err("missing nonce".to_owned());
+    }
+    let Some(vk) = peer_keyring.key_for(&req.caller_device_id) else {
+        return Err(format!("unknown peer device '{}'", req.caller_device_id));
+    };
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(req.signature_b64.as_bytes())
+        .map_err(|_| "invalid signature encoding".to_owned())?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "invalid signature length".to_owned())?;
+    let sig = Signature::from_bytes(&sig_arr);
+    let msg = direct_mesh_signing_input(
+        req.v,
+        &req.caller_device_id,
+        &req.target_device_id,
+        req.timestamp_unix,
+        &req.nonce,
+        &req.rpc,
+    );
+    vk.verify(msg.as_bytes(), &sig)
+        .map_err(|_| "invalid ed25519 signature".to_owned())
+}
+
+/// Discover non-loopback private RFC1918 LAN IPv4 addresses on this host (zero external crates).
+pub fn discover_local_lan_ipv4s() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for probe in ["1.1.1.1:80", "10.255.255.254:80", "192.168.1.1:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(probe).is_ok()
+            && let Ok(SocketAddr::V4(v4)) = sock.local_addr()
+        {
+            let ip = *v4.ip();
+            if is_private_lan_ipv4(ip) && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+/// Send an Ed25519-signed direct TCP RPC frame to `addr`.
+/// Strictly distinguishes pre-send failure (`not_delivered`, safe to failover) from
+/// post-send failure (`unknown` / `uncertain_in_flight`, fail closed).
+pub fn send_signed_direct_tcp_rpc(
+    addr: SocketAddr,
+    caller_device_id: &str,
+    signing_key: &SigningKey,
+    target_device_id: &str,
+    rpc: Value,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<(Value, u32), PoolRpcError> {
+    let started = Instant::now();
+    let mut stream =
+        TcpStream::connect_timeout(&addr, connect_timeout).map_err(|e| PoolRpcError {
+            delivery_state: "not_delivered".to_owned(),
+            code: "direct_connect_failed".to_owned(),
+            message: format!("connect {addr}: {e}"),
+        })?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let signed = sign_direct_mesh_request(caller_device_id, signing_key, target_device_id, rpc);
+    let mut wire = serde_json::to_vec(&signed).map_err(|e| PoolRpcError {
+        delivery_state: "not_delivered".to_owned(),
+        code: "encode_failed".to_owned(),
+        message: e.to_string(),
+    })?;
+    wire.push(b'\n');
+
+    // Once write_all begins, treat subsequent transport drop as post-send uncertain.
+    stream.write_all(&wire).map_err(|e| PoolRpcError {
+        delivery_state: "not_delivered".to_owned(),
+        code: "direct_write_failed".to_owned(),
+        message: format!("write {addr}: {e}"),
+    })?;
+    stream.flush().map_err(|e| PoolRpcError {
+        delivery_state: "unknown".to_owned(),
+        code: "uncertain_in_flight".to_owned(),
+        message: format!("flush {addr}: {e}"),
+    })?;
+
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line).map_err(|e| PoolRpcError {
+        delivery_state: "unknown".to_owned(),
+        code: "uncertain_in_flight".to_owned(),
+        message: format!("read response from {addr}: {e}"),
+    })?;
+    if n == 0 {
+        return Err(PoolRpcError {
+            delivery_state: "unknown".to_owned(),
+            code: "uncertain_in_flight".to_owned(),
+            message: format!("peer {addr} closed connection before response"),
+        });
+    }
+    let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    let parsed: Value = serde_json::from_str(resp_line.trim()).map_err(|e| PoolRpcError {
+        delivery_state: "unknown".to_owned(),
+        code: "malformed_peer_response".to_owned(),
+        message: format!("parse response from {addr}: {e}"),
+    })?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = parsed
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("direct_peer_rejected")
+            .to_owned();
+        let message = parsed
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("peer rejected direct RPC")
+            .to_owned();
+        let delivery_state = parsed
+            .get("delivery_state")
+            .and_then(Value::as_str)
+            .unwrap_or("not_delivered")
+            .to_owned();
+        return Err(PoolRpcError {
+            delivery_state,
+            code,
+            message,
+        });
+    }
+    let result = parsed.get("result").cloned().unwrap_or(Value::Null);
+    Ok((result, rtt_ms.max(1)))
+}
+
+/// Probe a peer's LAN / Tailnet direct TCP endpoints using an Ed25519-signed `mesh.ping`.
+pub fn probe_peer_direct_rtt_signed(
+    peer: &PeerDirectoryEntry,
+    caller_device_id: &str,
+    signing_key: &SigningKey,
+) -> Option<(TransportPriorityTier, u32)> {
+    let ping_rpc = json!({ "jsonrpc": "2.0", "id": 0, "method": "mesh.ping", "params": {} });
+    let mut best: Option<(TransportPriorityTier, u32)> = None;
+
+    for addr in &peer.lan_addrs {
+        if let Ok((_, rtt)) = send_signed_direct_tcp_rpc(
+            *addr,
+            caller_device_id,
+            signing_key,
+            &peer.device_id,
+            ping_rpc.clone(),
+            Duration::from_millis(450),
+            Duration::from_millis(800),
+        ) {
+            best = Some(match best {
+                Some((_, cur)) if cur <= rtt => best.unwrap(),
+                _ => (TransportPriorityTier::P2LanDirect, rtt),
+            });
+            break;
+        }
+    }
+    if let (Some(ip), Some(port)) = (peer.tailnet_ipv4, peer.tailnet_port) {
+        let addr = SocketAddr::new(IpAddr::V4(ip), port);
+        if let Ok((_, rtt)) = send_signed_direct_tcp_rpc(
+            addr,
+            caller_device_id,
+            signing_key,
+            &peer.device_id,
+            ping_rpc,
+            Duration::from_millis(450),
+            Duration::from_millis(800),
+        ) {
+            let take = match best {
+                None => true,
+                Some((_, cur)) => rtt < cur && rtt <= TAILSCALE_DERP_SUSPECT_RTT_MS,
+            };
+            if take {
+                best = Some((TransportPriorityTier::P3TailscaleDirect, rtt));
+            }
+        }
+    }
+    best
+}
+
+/// P5 Authorized Cloud WSS Relay fallback via Ed25519-signed `POST /api/v2/devices/forward`.
+#[cfg(unix)]
+pub fn forward_via_cloud_hub_signed(
+    hub_url: &str,
+    caller_device_id: &str,
+    signing_key: &SigningKey,
+    target_device_id: &str,
+    rpc: &Value,
+) -> Result<(Value, u32), PoolRpcError> {
+    let started = Instant::now();
+    let tool_name = rpc
+        .pointer("/params/name")
+        .or_else(|| rpc.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let arguments = rpc
+        .pointer("/params/arguments")
+        .or_else(|| rpc.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if tool_name.is_empty() {
+        return Err(PoolRpcError {
+            delivery_state: "not_delivered".to_owned(),
+            code: "invalid_rpc".to_owned(),
+            message: "missing tool name for cloud relay forward".to_owned(),
+        });
+    }
+    let url = format!("{}/api/v2/devices/forward", hub_url.trim_end_matches('/'));
+    let ts = unix_secs_now();
+    let msg = format!("{ts}:{caller_device_id}");
+    let sig_b64 = URL_SAFE_NO_PAD.encode(signing_key.sign(msg.as_bytes()).to_bytes());
+    let body = json!({
+        "target_device_id": target_device_id,
+        "tool_name": tool_name,
+        "arguments": arguments,
+    })
+    .to_string();
+
+    let out = std::process::Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "20",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            &format!("X-MMMUX-Device-Id: {caller_device_id}"),
+            "-H",
+            &format!("X-MMMUX-Timestamp: {ts}"),
+            "-H",
+            &format!("X-MMMUX-Signature: {sig_b64}"),
+            "-d",
+            &body,
+            &url,
+        ])
+        .output()
+        .map_err(|e| PoolRpcError {
+            delivery_state: "not_delivered".to_owned(),
+            code: "cloud_forward_exec_failed".to_owned(),
+            message: e.to_string(),
+        })?;
+
+    let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    if !out.status.success() {
+        return Err(PoolRpcError {
+            delivery_state: "unknown".to_owned(),
+            code: "cloud_forward_transport_error".to_owned(),
+            message: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        });
+    }
+    let parsed: Value = serde_json::from_slice(&out.stdout).map_err(|e| PoolRpcError {
+        delivery_state: "unknown".to_owned(),
+        code: "cloud_forward_parse_error".to_owned(),
+        message: format!("parse hub forward response: {e}"),
+    })?;
+    if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok((
+            parsed.get("result").cloned().unwrap_or(Value::Null),
+            rtt_ms.max(1),
+        ));
+    }
+    Err(PoolRpcError {
+        delivery_state: parsed
+            .get("delivery_state")
+            .and_then(Value::as_str)
+            .unwrap_or("not_delivered")
+            .to_owned(),
+        code: parsed
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("cloud_forward_failed")
+            .to_owned(),
+        message: parsed
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("cloud relay forward failed")
+            .to_owned(),
+    })
+}
+
+/// Build the production dual-mode `TierDispatchFn` wired into `ResidentDirectMeshPool`:
+/// - `P1 / P2 (LanDirect)` & `P3 (TailscaleDirect)`: Ed25519-signed direct TCP RPC
+/// - `P5 (AuthorizedWssRelay)`: Ed25519-signed Cloud Hub `/api/v2/devices/forward`
+#[cfg(unix)]
+pub fn build_live_mesh_dispatcher(
+    local_device_id: String,
+    signing_key: SigningKey,
+    hub_url: Option<String>,
+) -> TierDispatchFn {
+    Arc::new(move |peer, tier, rpc, req_id| {
+        let mut rpc_frame = rpc.clone();
+        if rpc_frame.get("jsonrpc").is_none() {
+            rpc_frame = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": rpc,
+            });
+        }
+        match tier {
+            TransportPriorityTier::P1EstablishedHealthyDirect
+            | TransportPriorityTier::P2LanDirect => {
+                let mut last_err = PoolRpcError {
+                    delivery_state: "not_delivered".to_owned(),
+                    code: "no_lan_addrs".to_owned(),
+                    message: format!(
+                        "peer '{}' has no advertised LAN addresses",
+                        peer.device_name
+                    ),
+                };
+                for addr in &peer.lan_addrs {
+                    match send_signed_direct_tcp_rpc(
+                        *addr,
+                        &local_device_id,
+                        &signing_key,
+                        &peer.device_id,
+                        rpc_frame.clone(),
+                        Duration::from_millis(800),
+                        Duration::from_secs(15),
+                    ) {
+                        Ok(res) => return Ok(res),
+                        Err(e) => {
+                            if e.delivery_state == "unknown" {
+                                return Err(e);
+                            }
+                            last_err = e;
+                        }
+                    }
+                }
+                Err(last_err)
+            }
+            TransportPriorityTier::P3TailscaleDirect => {
+                let Some(ip) = peer.tailnet_ipv4 else {
+                    return Err(PoolRpcError {
+                        delivery_state: "not_delivered".to_owned(),
+                        code: "no_tailnet_addr".to_owned(),
+                        message: "peer has no tailnet IPv4".to_owned(),
+                    });
+                };
+                let port = peer.tailnet_port.unwrap_or(0);
+                if port == 0 {
+                    return Err(PoolRpcError {
+                        delivery_state: "not_delivered".to_owned(),
+                        code: "no_tailnet_port".to_owned(),
+                        message: "peer has no tailnet direct port".to_owned(),
+                    });
+                }
+                send_signed_direct_tcp_rpc(
+                    SocketAddr::new(IpAddr::V4(ip), port),
+                    &local_device_id,
+                    &signing_key,
+                    &peer.device_id,
+                    rpc_frame,
+                    Duration::from_millis(900),
+                    Duration::from_secs(15),
+                )
+            }
+            TransportPriorityTier::P4NativeUdpP2p => Err(PoolRpcError {
+                delivery_state: "not_delivered".to_owned(),
+                code: "udp_p2p_not_promoted".to_owned(),
+                message: "UDP P2P session not active; falling back to next tier".to_owned(),
+            }),
+            TransportPriorityTier::P5AuthorizedWssRelay => {
+                let Some(ref url) = hub_url else {
+                    return Err(PoolRpcError {
+                        delivery_state: "not_delivered".to_owned(),
+                        code: "cloud_hub_unconfigured".to_owned(),
+                        message: "device is not paired with a cloud hub".to_owned(),
+                    });
+                };
+                forward_via_cloud_hub_signed(
+                    url,
+                    &local_device_id,
+                    &signing_key,
+                    &peer.device_id,
+                    &rpc_frame,
+                )
+            }
+            TransportPriorityTier::P0LocalUnixSocket => Err(PoolRpcError {
+                delivery_state: "not_delivered".to_owned(),
+                code: "local_route_misrouted".to_owned(),
+                message: "local device must execute on local Unix IPC".to_owned(),
+            }),
+        }
     })
 }
 

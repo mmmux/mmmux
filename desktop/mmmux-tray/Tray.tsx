@@ -120,6 +120,24 @@ async function revokeCloudClient(clientId: string): Promise<void> {
   }
 }
 
+const takeoverBusyId = signal<string | null>(null);
+
+async function runClientTakeover(clientId: string, restore: boolean): Promise<void> {
+  if (takeoverBusyId()) return;
+  takeoverBusyId.set(clientId);
+  try {
+    await callBridge(
+      restore ? "mcp-restore" : "mcp-takeover",
+      JSON.stringify({ client_id: clientId }),
+    );
+    await flow.discover();
+  } catch {
+    // Keep existing state on failure.
+  } finally {
+    takeoverBusyId.set(null);
+  }
+}
+
 function shortId(id?: string | null): string {
   const s = String(id ?? "").trim();
   if (!s) return "—";
@@ -1291,6 +1309,7 @@ function AgentsView() {
   const allAgents = () => flow.result()?.detected_agents ?? [];
   const cliAgents = () => allAgents().filter((a) => a.kind === "cli");
   const desktopAgents = () => allAgents().filter((a) => a.kind !== "cli");
+  const takeoverCandidates = () => flow.result()?.mcp_takeover_candidates ?? [];
   const oauthClients = () => cloudSnapshot()?.authorized_clients ?? [];
 
   return (
@@ -1309,6 +1328,61 @@ function AgentsView() {
             void refreshCloudSnapshot();
           }}
         />
+      </View>
+
+      <View class="gap-2">
+        <View class="gap-0.5">
+          <Text class="text-xs font-semibold" style={{ color: c.secondary }}>
+            {t("takeoverHeading")} ({takeoverCandidates().length})
+          </Text>
+          <Text class="text-xs" style={{ color: c.muted }}>{t("takeoverSub")}</Text>
+        </View>
+        {takeoverCandidates().length ? (
+          <View class="gap-1.5">
+            {takeoverCandidates().map((cand) => {
+              const busy = takeoverBusyId() === cand.id;
+              const modeLabel = cand.current_mode === "cloud_url"
+                ? t("takeoverModeCloud")
+                : cand.current_mode === "local_superset"
+                  ? t("takeoverModeLocal")
+                  : t("takeoverModeNone");
+              return (
+                <View
+                  class="flex-row justify-between items-center gap-3 px-3 py-2.5 rounded-lg"
+                  style={{ backgroundColor: c.panel, borderColor: c.border, borderWidth: 1 }}
+                >
+                  <View class="flex-1 gap-0.5">
+                    <Text class="text-sm font-medium" style={{ color: c.onSurface }}>
+                      {cand.name}
+                    </Text>
+                    <Text class="text-xs" style={{ color: cand.upgrade_recommended ? c.secondary : c.muted }}>
+                      {modeLabel}
+                    </Text>
+                  </View>
+                  <View class="flex-row items-center gap-1.5">
+                    {cand.has_backup ? (
+                      <ActionButton
+                        label={busy ? t("takeoverRestoringBtn") : t("takeoverRestoreBtn")}
+                        compact
+                        inactive={Boolean(takeoverBusyId())}
+                        press={() => { void runClientTakeover(cand.id, true); }}
+                      />
+                    ) : null}
+                    {cand.current_mode !== "local_superset" ? (
+                      <ActionButton
+                        label={busy ? t("takeoverBusyBtn") : t("takeoverBtn")}
+                        compact
+                        primary={cand.upgrade_recommended}
+                        inactive={Boolean(takeoverBusyId())}
+                        press={() => { void runClientTakeover(cand.id, false); }}
+                      />
+                    ) : null}
+                  </View>
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
       </View>
 
       <View class="gap-2">
