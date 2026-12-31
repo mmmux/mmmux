@@ -891,7 +891,7 @@ async fn run_doctor(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
     }
 
     // 1. Daemon health + live resident mesh observability
-    let (daemon_running, daemon_status, daemon_mesh_obs) = {
+    let (daemon_running, daemon_status, daemon_mesh_obs): (bool, Option<Value>, Option<Value>) = {
         #[cfg(unix)]
         {
             match IpcClient::connect_unix(&socket).await {
@@ -3006,6 +3006,10 @@ async fn run_session_send(args: &[String], ctx: &CliContext) -> Result<String, F
                 .map_err(|e| FallbackCliError::runtime(format!("open stdin.fifo: {e}")))?;
             f.write_all(payload.as_bytes())
                 .map_err(|e| FallbackCliError::runtime(format!("write stdin.fifo: {e}")))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (&fifo_path, &payload);
         }
         let (excerpt, sha) = redact_and_truncate_summary(&text);
         let excerpt_capped: String = excerpt.chars().take(MAX_SEND_EXCERPT_BYTES).collect();

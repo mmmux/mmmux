@@ -875,7 +875,7 @@ pub async fn handle_jsonrpc_request_with_caller(
                     .unwrap_or_default();
                 let (guard_mode, kill_switch) =
                     crate::host::derive_guard_mode(runtime, unix_now_sec(), &authorized_workspaces);
-                let local_name = crate::cloud_client::hostname();
+                let local_name = local_hostname();
                 let mut devices = vec![json!({
                     "device_id": device_id,
                     "device_name": local_name,
@@ -944,7 +944,7 @@ pub async fn handle_jsonrpc_request_with_caller(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let local_name = crate::cloud_client::hostname();
+                let local_name = local_hostname();
                 let targets_self = target_computer == device_id
                     || target_computer.eq_ignore_ascii_case(&local_name);
                 if !targets_self {
@@ -1066,6 +1066,22 @@ async fn flush_local_audit_to_daemon(runtime: &HostV2Runtime, config_dir: &Path)
     #[cfg(not(unix))]
     {
         let _ = config_dir;
+    }
+}
+
+fn local_hostname() -> String {
+    #[cfg(unix)]
+    {
+        crate::cloud_client::hostname()
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "localhost".to_owned())
     }
 }
 
