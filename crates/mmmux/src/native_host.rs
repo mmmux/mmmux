@@ -22,6 +22,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
 pub const MAX_NATIVE_FRAME_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(unix)]
 const IPC_CALL_TIMEOUT: Duration = Duration::from_millis(1200);
 const HC_CALL_TIMEOUT: Duration = Duration::from_millis(1500);
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);

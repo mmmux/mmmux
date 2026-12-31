@@ -2221,6 +2221,7 @@ impl PtyTerminalHandle for ExternalKernelPtyHandle {
 pub struct CompositePtyBackend {
     legacy: Arc<LocalPtySessionRegistry>,
     kernel_registry: Arc<mmmux_core::session_kernel::SessionKernelRegistry>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     tmp_root: PathBuf,
 }
 
