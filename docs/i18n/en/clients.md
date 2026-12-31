@@ -45,25 +45,18 @@ For remote MCP Web AI connectors (verified: `ChatGPT`, `Grok`, `Perplexity`, `No
 - **Maximize Token Value**: Combine cursor-based `task_events` with composite `mmmux_inspect` snapshots, offload multi-choice and permission blockers to the NSH Supervisor, and keep primary chat context ultra-compact via `final_excerpt`-first inbox summaries — cutting primary-chat turns and token spend by over half.
 - **No Wrapper Browser**: Standard Web Chats (`ChatGPT Web`, `Gemini Web`, `DeepSeek`, `Doubao`) stay in your real browser tabs via the Engine 2 MV3 `26.1228.22` extension (`SemiAutoDraft` default or idle-guarded `AutoSendWhenIdle`), while local IDEs (`Cursor`, `Mira`, `Antigravity`, `Trae`, `Qoder`, `Orca`, `T3 Code`, `BB`, `Cline`) share the same `mmmuxd` 3-tier safety guard and zero-replay dedupe plane.
 
-## 4. Composition Patterns with Local Heavy Clients (Mira / Orca / Cursor)
+## 4. Open a delegated worker from a chat
 
-If you live inside a single workstation with `hc` (`herdr-core`) and a heavy local client like `Mira`, `Orca`, or `Cursor`, **you do not always need `mmmux`**. Here is an honest comparison of when single-machine `Mira + hc` suffices and what `Mira + mmmux + hc` adds:
+In clients such as Mira or Orca, route configurable worker launches through mmmux to hc. Private in-process agents require a delegation hook from the client.
 
-| Dimension | Single-Machine `Mira + hc` | `Mira + mmmux + hc` |
-| --- | --- | --- |
-| **Single-box terminal speed** | Direct local IPC, lowest possible friction — sufficient if you never leave one machine or one client | Adds a thin zero-trust control layer; keeps direct local speed and lossless `hc` takeover |
-| **Cross-AI product handoff** | Tied to `Mira`'s own thread & local view | Shared `SessionGraph`: morning mobile Bot → noon Web Gemini → evening `Mira` / `Cursor` / NSH Workbench |
-| **Multi-machine permission isolation** | Broad host trust or manual SSH setup per box | Read-only default, fine-grained PAT path/tool/device scopes, `20s → 300s` approval cards & one-click Kill Switch |
-| **Heterogeneous `hc`-less machines** | Requires `hc` on every target node | Unified priority plane (`hc → rex → tmux → mm-native`): onboards `tmux` VPSes and bare boxes with zero external multiplexers |
-| **Proactive local Bot callback** | Polling or custom scripting required | Built-in `mm wake-hook` triggers local commands or loopback webhooks on `blocked` / `done` transitions (`<= 280B` redacted) |
-| **Cross-machine topology & global supervision** | Separate per-host or bridged terminal lists | Classifies `direct_enrolled` vs. `bridged_via_hc` (`mm runtime adopt <machine>`), pinned `Needs input` radar across all devices in NSH `<Window id="main">` |
+Design example: delegate tests and review in parallel. Expand the parent task, open the test terminal to inspect a failing command, then open the review session to see pending questions. Detach to leave the worker running. Finished sessions expose only retained history.
 
 ### Six Incremental Capabilities Added by `mmmux`
 
-1. **Cross-AI Product Handoff**: Swap brains without losing hands. Every spawn injects `MMMUX_SESSION_ID`, `MMMUX_PARENT_SESSION_ID`, and `MMMUX_SOCKET` so `SessionGraph` edges preserve lineage regardless of whether a Bot, Web Chat, `Mira`, `Orca`, or `Cursor` initiated the task.
+1. **Group by parent task**: SessionGraph records known parent-child relationships so authorized clients can locate the same worker.
 2. **Multi-Machine Fine-Grained Permission Isolation**: Scoped PATs restrict which devices, directories, and MCP tools each caller can touch, backed by `openat(O_DIRECTORY | O_NOFOLLOW)`, `env_clear()`, and monotonic `(daemon_instance_id, kill_switch_epoch)` Kill Switch enforcement.
 3. **Heterogeneous `hc`-less Machine Onboarding**: Nodes with `rex`, `tmux`, or zero multiplexers (`mm-native`) appear alongside `hc` nodes inside the same radar and accept the same `mmmux_inspect`, `mm ls`, `mm send`, and `mm wait` workflows.
-4. **Proactive Local Callback via `mm wake-hook`**: Layered atop `mmmuxd.sock` `graph.subscribe` and loopback SSE (`/v2/events/stream`, `Last-Event-ID` lossless resume), `mm wake-hook` invokes a local command or loopback webhook whenever a session enters `blocked` or `done` — deduplicated by `(event_id, hook_id)` with redacted `<= 280B` payloads so `Mira` or `OrcaBot` resumes without spin-polling.
+4. **Local callbacks**: Use `mm wake-hook` to deliver blocked or completed events to a local command or loopback webhook. The client maps events to its own threads.
 5. **Cross-Machine Topology Fusion (`direct_enrolled` vs. `bridged_via_hc`)**: `mmmux_inspect`, `SessionGraph`, and NSH explicitly distinguish:
    - `direct_enrolled`: runs its own enrolled `mmmuxd` (`computer="<device>"`) with full local sandbox, PAT, and Kill Switch enforcement.
    - `bridged_via_hc`: remote host reached via a local host's `hc` bridge (`target="<machine>/<pane>"`). Run `mm runtime adopt <machine>` to promote it into a `direct_enrolled` node and eliminate dual-network fragmentation.

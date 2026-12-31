@@ -24,7 +24,7 @@
 
 ## 四大核心卖点
 
-1. **任意 AI 共享同一现场** — 早手机 Bot 派单、午网页 Gemini 审代码、晚 Mira / Cursor / NSH 工作台接管：换大脑不丢手脚，任务上下文与 `SessionGraph` 始终同源。
+1. **随时打开子任务现场** — 从主任务找到在 hc 中运行的子任务，打开对应终端，查看正在执行的命令、测试输出和等待确认的问题。
 2. **主动唤醒与一步复合快照** — 单调游标 `task_events` + 复合快照 `mmmux_inspect` + `[mmmux wake]` 与 `mm wake-hook`，省一半以上主对话步数与 Token，彻底告别空转轮询。
 3. **私人算力零信任护栏** — 零公网入站端口、默认只读、写前审批（`20s → 300s`）、细粒度 PAT 目录/工具隔离、`<= 280B` `SecretRedactor` 凭据脱敏与云端零明文、一键 Kill Switch。
 4. **多内核选装与 `mm` 全兜底** — 按 `hc → rex → tmux → mm-native` 自动协同；装任意一个外部复用器就能跑，零外部复用器也开箱即用。
@@ -37,7 +37,7 @@
 | --- | --- | --- | --- |
 | **Tier 1 · 个人 Bot**<br>*(长期陪跑，整段托管)* | `Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent` | 独立开发者、管理者、多机玩家——希望托管整段目标并随时验收 | 跨机派发研发或巡检任务，完工/遇阻通过签名 HMAC `[mmmux wake]` 主动回执；配合原生审批卡与全局 Kill Switch 放心放权 |
 | **Tier 2 · 对话 Chat**<br>*(零新 App，原生标签页)* | `ChatGPT`、`Grok`、`Gemini`、`Perplexity`、`Notion AI`、`DeepSeek`、`豆包` | 写作者、运营、研究者、日常订阅用户——**明确不走套壳浏览器路线** | 原生 OAuth 2.1 MCP 直连或 Chrome MV3 `26.1228.22` 扩展桥接（默认 `SemiAutoDraft` / 空闲 `AutoSendWhenIdle`）；先免费只读，需写入时会话内热解锁 |
-| **Tier 3 · 开发 ADE**<br>*(编码主场，跨机指挥)* | `Cursor`、`Mira`、`Antigravity`、`Codex`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB`、`Cline` | 多机并行与多分支协作的工程师 | 接入统一 `/mcp` 端点（21 工具集），无损透传自有 Skill 与外部 MCP；跨机协同 `hc`、`rex`、`tmux` 或 `mm-native` |
+| **Tier 3 · 开发 ADE**<br>*(编码主场，跨机指挥)* | `Cursor`、`Antigravity`、`Codex`、`Trae`、`Qoder`、`T3 Code`、`BB`、`Cline` | 多机并行与多分支协作的工程师 | 接入统一 `/mcp` 端点（21 工具集），无损透传自有 Skill 与外部 MCP；跨机协同 `hc`、`rex`、`tmux` 或 `mm-native` |
 
 > **历史消息接力与状态分组**：`mmmux` 支持已接入入口间的任务历史消息接力，所有设备与窗格统一按 **`Needs input`（待处理置顶） / `Working` / `Done`** 分组呈现。接力范围严格以实际已接入并通过实测的入口为准，不夸大为全平台聊天记录自动无损同步。
 
@@ -58,7 +58,7 @@
   |   Perplexity / DeepSeek / 豆包|<--+------| mm wake-hook · Kill Switch        |<------|   mm runtime adopt      |
   +-------------------------------+   |      +-----------------+-----------------+       +-------------------------+
   | Tier 3 · 开发 ADE             |---┘                        |                         | NSH 工作台              |
-  |   Cursor / Mira / Orca /      |                            v                         |   <Tray> + <Window>     |
+  |   Cursor / Qoder / Trae       |                            v                         |   <Tray> + <Window>     |
   |   Antigravity / Codex / Cline |          +-----------------------------------+       +-------------------------+
   +-------------------------------+          |  hc -> rex -> tmux -> mm-native   |
                                              | 多内核选装协同 + 内置全兜底       |
@@ -69,7 +69,7 @@
 ## 三条清晰接入与选型路径
 
 - **路径 1 · WebChat / 云端 Bot 30 秒破冰漏斗**：安装单二进制运行时，用 `mm login` 完成首机配对，30 秒内从原生网页标签页或云端 Bot 跑通第一次只读调用 → [快速开始](docs/i18n/zh-CN/quick-start.md)
-- **路径 2 · 与 `Mira` / `Orca` / `Cursor` 等本地重客户端组合范式**：诚实对比单机 `Mira + hc` 与 `Mira + mmmux + hc`——跨 AI 产品接力、多机细粒度 PAT 隔离、无 `hc` 异构机器纳管、`mm wake-hook` 主动回传、`direct_enrolled` vs `bridged_via_hc` 拓扑融合与 NSH `Needs input` 全局监工 → [AI 客户端与 ADE 接入](docs/i18n/zh-CN/clients.md)
+- [路径 2 · 从对话找到子任务](docs/i18n/zh-CN/clients.md)
 - **路径 3 · 安全白皮书、自托管与 M1/M2 路线图**：查阅三方数据留存对照（本地 vs 托管 Relay 零明文 vs DIY Cloudflare），零成本自托管，并追踪 M1 → M2 演进 → [安全与隐私](docs/i18n/zh-CN/security-and-privacy.md) · [自托管部署](docs/i18n/zh-CN/self-hosting.md) · [架构与路线图](docs/i18n/zh-CN/architecture.md)
 
 ## 客户端支持名单与核验状态
@@ -77,7 +77,7 @@
 - **原生直连（OAuth 2.1 / 远程 MCP — `已验证`）**：`ChatGPT`（Pro/Business/Enterprise/Desktop，自定义 MCP 与写操作受计划及工作区策略限制）、`Grok`（受套餐与地区限制）、`Perplexity`（受套餐与端侧入口限制）、`Notion AI`（受工作区计划与管理员策略限制）、`Gemini Enterprise`（受组织计划与地区限制）、`Cursor`。
 - **浏览器扩展桥接（Chrome MV3 `26.1228.22` — `已验证`）**：`ChatGPT 网页版`（含 Free/Plus）、`Gemini 网页版`、`DeepSeek`、`豆包` —— 留在原生浏览器标签页，零套壳浏览器。
 - **MCP Connector 接入（`逐项实测核验中`）**：`Mistral Le Chat`、`Manus`、`Microsoft Copilot Studio`、`Slackbot`。
-- **个人 Bot 与更多 ADE（`逐项实测核验中`）**：`Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent`、`Mira`、`Antigravity`、`Codex`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB`、`Cline`（详见 [AI 客户端与 ADE 接入](docs/i18n/zh-CN/clients.md)）。
+- **个人 Bot 与更多 ADE（`逐项实测核验中`）**：`Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent`、`Antigravity`、`Codex`、`Trae`、`Qoder`、`T3 Code`、`BB`、`Cline`（详见 [AI 客户端与 ADE 接入](docs/i18n/zh-CN/clients.md)）。
 
 ## 30 秒快速开始
 

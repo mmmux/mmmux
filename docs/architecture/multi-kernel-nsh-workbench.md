@@ -142,7 +142,7 @@ CREATE TABLE IF NOT EXISTS session_nodes (
 -- Directed topology edges: spawned_by | controlled_by | communicates_with
 CREATE TABLE IF NOT EXISTS session_edges (
     edge_id            TEXT PRIMARY KEY,       -- UUIDv7
-    from_node_id       TEXT NOT NULL,          -- session_id or external actor ("webchat:gemini:...", "bot:mira")
+    from_node_id       TEXT NOT NULL,          -- session_id or external actor ("webchat:gemini:...", "bot:local-1")
     from_node_kind     TEXT NOT NULL,          -- session | webchat | online_bot | local_bot | human
     to_node_id         TEXT NOT NULL,          -- target session_id
     to_node_kind       TEXT NOT NULL,          -- session | webchat | online_bot | local_bot | human
@@ -186,7 +186,7 @@ Whenever `mmmuxd` spawns a session or command through **any** kernel (`hc`, `rex
 
 ### 2.3 Zero-Polling Local Bot & Local Agent Event Stream Protocol
 
-Supports all 4 caller classes (`WebChat`, `Online Bot`, `Local Bot` such as Mira/OrcaBot, and `Local Agent` such as Codex/Agy/Claude/Opencode/Pi):
+Supports all 4 caller classes (`WebChat`, `Online Bot`, `Local Bot`, and `Local Agent` such as Codex/Agy/Claude/Opencode/Pi):
 
 1. **Local Unix Socket (`mmmuxd.sock`, NDJSON JSON-RPC 2.0)**:
    - `graph.snapshot` → `{ cursor, nodes[], edges[], pending_approvals[] }`
@@ -198,9 +198,9 @@ Supports all 4 caller classes (`WebChat`, `Online Bot`, `Local Bot` such as Mira
    - `session.act` (`{ session_id, idempotency_key, action: "steer"|"approve"|"deny"|"select_option"|"interrupt"|"stop", payload }`) → immediate structured execution receipt.
 2. **Local Loopback SSE (`http://127.0.0.1:<port>/v2/events/stream`, bearer-authenticated with local daemon token)**:
    - Standard `text/event-stream` with monotonic `id: <local_seq>` and `Last-Event-ID` lossless resume from SQLite WAL (`local_task_events` + `session_comms`), plus `retry: 2000` and `: heartbeat` every `15s`.
-   - Local Bots (Mira / OrcaBot) subscribe once and react with zero polling; interventions call `POST /v2/sessions/{session_id}/action` or `mm` MCP tools.
+   - Local Bots subscribe once and react with zero polling; interventions call `POST /v2/sessions/{session_id}/action` or `mm` MCP tools.
 3. **Local Bot Proactive Wake Hook (`mm wake-hook`)**:
-   - Layered directly atop `graph.subscribe` / SSE `/v2/events/stream`, `mm wake-hook` provides declarative local callbacks triggered whenever a tracked session transitions to `blocked` or `done` (e.g., invoking a local command or loopback webhook to resume the originating Mira/OrcaBot thread automatically).
+   - Layered directly atop `graph.subscribe` / SSE `/v2/events/stream`, `mm wake-hook` provides declarative local callbacks triggered whenever a tracked session transitions to `blocked` or `done` (e.g., invoking a local command or loopback webhook for a client to route back to its own thread).
    - Configured in `~/.config/mmmux/config.toml` (`[[wake_hooks]]` with `on = ["blocked", "done"]`, `kind = "command" | "loopback_webhook"`, bounded timeout, deduplicated by `(event_id, hook_id)`, and redacted `<= 280B` payload).
 4. **Cross-Machine Topology Fusion (`direct_enrolled` vs. `bridged_via_hc`)**:
    - `mmmux_inspect`, `SessionGraph`, and NSH `<Window id="main">` explicitly classify every remote node's enrollment mode:
@@ -387,6 +387,18 @@ mmmux.app (NSH Native Process)
     └── Right Drawer (320px)# Selected Session Inspector: metadata, env ancestry, comms log,
                             # "Take Writer Lease" / "Open in External Terminal" / Kill Switch
 ```
+
+#### Open a delegated worker from its parent task (design target)
+
+A user can expand a task, identify each worker, and open its actual execution even after closing the originating chat. The parent’s summary is optional. The workbench must work before the parent replies.
+
+1. **Launch.** When a client delegates through mmmux and selects hc, start each independently addressable worker in its own retained hc terminal. Record the actual device and native terminal identity on the session node and link it to the originating session with the existing `spawned_by` edge. Preserve nested delegation. A client must expose its delegation hook or supply a verifiable session binding. Private in-process workers without such a binding have no terminal to open.
+2. **Organize.** Group by parent task, then show each worker’s purpose, agent, device, state and last activity. Surface blocked children under Needs input with a link back to the same tree node. Keep unlinked sessions separately discoverable. Never infer ancestry from similar prompts, titles or working directories.
+3. **Open.** Open the selected worker read-only at its current output, with retained scrollback and an option to follow live output. Detaching leaves the worker running. Input requires a separate authorized writer lease. Reopening resolves the same execution and never spawns another worker.
+4. **ACP.** For an Agent Client Protocol worker, run the protocol client in the hc terminal. It owns the agent’s protocol streams and renders session updates, tool activity, results and permission requests for the user. Bind each view to the correct ACP session. Keep the wire stream private. If only a shared transport exists, expose the supported session view and clearly label any unavailable terminal action.
+5. **Return later.** Closing the chat or finishing the parent must leave active children reachable. After completion, show retained output while available. Distinguish offline, expired history and denied access. Verify identity on reconnect to avoid opening a reused pane. Keep raw scrollback out of the cloud event ledger.
+
+**Acceptance scenario.** Delegate a test run and an ACP review from one chat. Close the chat while tests stream and the reviewer waits for input. From the workbench, locate both under their parent, open the exact failing command and the reviewer’s pending request, detach and reopen without a second launch. After completion, verify that retained output opens and that a removed terminal is reported as unavailable.
 
 #### Built-In Terminal Escape Hatch (Zero-Engine-Rewrite Design)
 

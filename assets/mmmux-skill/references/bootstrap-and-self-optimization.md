@@ -20,7 +20,7 @@ This reference is the end-to-end operational playbook for an AI orchestrator usi
    - **Claude Code** (`claude mcp add mmmux -- mm mcp --workspace /path/to/repo`)
    - **Codex** (`[mcp_servers.mmmux]` TOML entry)
    - **Cursor** (`mcpServers.mmmux` JSON entry)
-   - **Mira** (`mm mcp --profile pro --workspace /path/to/repo`)
+   - **Local MCP client** (`mm mcp --profile pro --workspace /path/to/repo`)
    - **Remote OAuth 2.1** (`https://app.mmmux.com/mcp`, negotiates Pro 21 tools or Consumer 8 tools automatically)
 2. Local `mm mcp` defaults to the full **21 Pro tools** (`--profile consumer` exposes 8 Consumer tools).
 3. For unattended or scoped remote automation, prefer a least-privilege **PAT** constrained with:
