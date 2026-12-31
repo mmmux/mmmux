@@ -1543,7 +1543,12 @@ impl DaemonIpcState {
         if let Some(ids) = task_ids
             && !ids.is_empty()
         {
-            events.retain(|ev| ids.iter().any(|id| id == &ev.task_id));
+            events.retain(|ev| {
+                ids.iter().any(|id| {
+                    Self::task_ids_equivalent(id, &ev.task_id)
+                        || Self::task_ids_equivalent(id, &ev.target)
+                })
+            });
         }
         let has_more = events.len() > clamped_limit;
         if has_more {
@@ -1551,6 +1556,43 @@ impl DaemonIpcState {
         }
         let latest_seq = events.last().map(|e| e.local_seq).unwrap_or(since_seq);
         (latest_seq, has_more, events)
+    }
+
+    /// Canonical equivalence for `task_wait` / `task_events` task IDs.
+    /// Matches `"hc:t2ny"`, `"task_t2ny"`, and `"t2ny"` identically while keeping
+    /// distinct kernel namespaces (e.g. `tmux:%0` vs `hc:%0`) separate.
+    pub fn task_ids_equivalent(a: &str, b: &str) -> bool {
+        let a = a.trim();
+        let b = b.trim();
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        if a.eq_ignore_ascii_case(b) {
+            return true;
+        }
+        fn strip_hc_or_task_prefix(s: &str) -> &str {
+            if let Some(rest) = s.strip_prefix("hc:") {
+                rest
+            } else if let Some(rest) = s.strip_prefix("task_hc:") {
+                rest
+            } else if let Some(rest) = s.strip_prefix("task_") {
+                rest
+            } else {
+                s
+            }
+        }
+        let a_has_other_kernel = a.starts_with("tmux:")
+            || a.starts_with("rex:")
+            || a.starts_with("mm_native:")
+            || a.starts_with("cloud:");
+        let b_has_other_kernel = b.starts_with("tmux:")
+            || b.starts_with("rex:")
+            || b.starts_with("mm_native:")
+            || b.starts_with("cloud:");
+        if a_has_other_kernel || b_has_other_kernel {
+            return false;
+        }
+        strip_hc_or_task_prefix(a).eq_ignore_ascii_case(strip_hc_or_task_prefix(b))
     }
 
     pub fn max_local_task_seq(&self) -> u64 {

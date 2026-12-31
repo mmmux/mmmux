@@ -1,6 +1,6 @@
 # Quick Start
 
-Get `mmmux` (`26.1228.34`, CalVer `YY.MDD.BUILD`) running locally or connected to your Web Chat or Cloud Bot in 30 seconds.
+Get `mmmux` (`26.1228.35`, CalVer `YY.MDD.BUILD`) running locally or connected to your Web Chat or Cloud Bot in 30 seconds.
 
 ## 1. Install or Build
 
@@ -37,7 +37,7 @@ The daemon binds its local IPC socket at `~/.config/mmmux/mmmuxd.sock` (`0600`) 
 ## 3. Path 1: 30-Second WebChat & Cloud Bot Funnel
 
 1. **Native OAuth MCP (Tier 1 & Direct Tier 2)**: Point `Muse`, `GrokBot`, `ChatGPT Dot`, `Gemini Agent`, or direct Web/Desktop MCP clients (`ChatGPT`, `Grok`, `Perplexity`, `Notion AI`, `Gemini Enterprise`, `Cursor`) at `https://app.mmmux.com/mcp` (or your DIY Worker `/mcp`) and approve the pairing code.
-2. **Real Browser Tabs (Zero Wrapper Browser)**: For `ChatGPT Web`, `Gemini Web`, `DeepSeek`, and `Doubao`, install the Chrome MV3 `26.1228.34` extension so `[mmmux wake]` receipts flow directly into native tabs (`SemiAutoDraft` default / idle-guarded `AutoSendWhenIdle`).
+2. **Real Browser Tabs (Zero Wrapper Browser)**: For `ChatGPT Web`, `Gemini Web`, `DeepSeek`, and `Doubao`, install the Chrome MV3 `26.1228.35` extension so `[mmmux wake]` receipts flow directly into native tabs (`SemiAutoDraft` default / idle-guarded `AutoSendWhenIdle`).
 3. **First Read-Only Call**: Ask your AI to call `list_computers` or `mmmux_inspect`. Read-only calls run immediately inside authorized workspaces; writes and commands hold for explicit local approval (`20s` live hold → `300s` single-use ticket).
 
 ## 4. Choose Your Next Path
