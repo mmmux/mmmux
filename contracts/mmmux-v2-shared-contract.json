@@ -1,5 +1,5 @@
 {
-  "contract_version": "26.1228.33",
+  "contract_version": "26.1228.34",
   "non_goals": [
     "agent_harness",
     "model_aggregator",
@@ -177,6 +177,15 @@
           "target"
         ],
         "supports_approval_id": true
+      },
+      {
+        "name": "mmmux_consult",
+        "read_only": false,
+        "required_args": [
+          "role",
+          "question"
+        ],
+        "supports_approval_id": false
       },
       {
         "name": "mmmux_git",

@@ -510,6 +510,28 @@ pub fn pro_tool_catalog() -> Vec<Value> {
             exec_open_world_annotations,
         ),
         (
+            "mmmux_consult",
+            "Consult a cloud frontier SOTA expert sidecar (advisor, reviewer, or researcher) without leaving your current session. Proactively call this during complex architecture planning, after 2 consecutive debugging dead-ends, or for pre-signoff security/concurrency review. Local context files and git diffs are automatically redacted before leaving the workstation.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "role": { "type": "string", "enum": ["advisor", "reviewer", "researcher"], "description": "Consult persona: advisor (architecture/design), reviewer (code/security/concurrency review), researcher (technical investigation)." },
+                    "question": { "type": "string", "description": "Focused question or review brief for the SOTA expert." },
+                    "tier": { "type": "string", "enum": ["sota_balanced", "sota_deep", "sota_fast_research"], "description": "Reasoning/cost tier (default: sota_balanced)." },
+                    "model_family_hint": { "type": "string", "enum": ["auto", "claude", "gpt", "gemini", "grok"], "description": "Optional preferred frontier model family (default: auto)." },
+                    "settled_constraints": { "type": "string", "description": "Optional non-negotiable constraints already decided." },
+                    "context_files": { "type": "array", "items": { "type": "string" }, "description": "Optional local file paths to read and redact locally before consulting." },
+                    "include_git_diff": { "type": "boolean", "description": "When true, attach a bounded redacted git diff from the workspace." },
+                    "session_id": { "type": "string", "description": "Optional existing cloud:sota_<id> session ID for multi-turn follow-up within the 30-minute in-memory TTL." },
+                    "wait_ms": { "type": "integer", "minimum": 1000, "maximum": 45000, "description": "Max synchronous wait in ms (default 25000, max 45000); longer reasoning returns working + session_id for task_wait." },
+                    "parent_session_id": { "type": "string", "description": "Optional parent session ID to attach a spawned_by edge in SessionGraph." },
+                    "computer": { "type": "string", "description": "Target direct_enrolled device when >1 computer is online." }
+                },
+                "required": ["role", "question"]
+            }),
+            exec_open_world_annotations,
+        ),
+        (
             "mmmux_git",
             "Run a bounded read-only git inspection (`status`, `diff`, or `log`) inside an authorized workspace; prefer `mmmux_inspect(include_git=true)` when also reading pane state.",
             json!({

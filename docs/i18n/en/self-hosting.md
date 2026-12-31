@@ -35,6 +35,6 @@ All workstation connections dial outbound WSS to your Worker; no inbound firewal
 | --- | --- | --- | --- | --- |
 | **DIY Cloudflare Worker** | 1 (`device_rank = 1`) | Full read/write/exec | Your own Cloudflare account | Free (Cloudflare Workers Free tier, no payment method) |
 | **Hosted Relay (Free Starter)** | 1 | Read-only (`consumer` gate) | `https://app.mmmux.com/mcp` | Zero-plaintext routing, no card required |
-| **Hosted Relay (Expanded)** | Multi-device + P2P | All 23 tools (`19` + `task_events`/`task_wait`) | Managed regional relays + Wake Router | Managed cloud tier |
+| **Hosted Relay (Expanded)** | Multi-device + P2P | All 24 tools (`19` + `task_events`/`task_wait`) | Managed regional relays + Wake Router | Managed cloud tier |
 
 You can switch between `https://app.mmmux.com/mcp` and `diy_cloudflare` mode in extension options at any time. For the full 3-column security and data-residency matrix (Local vs. Managed Relay vs. DIY Cloudflare), see [Security & Privacy](security-and-privacy.md).

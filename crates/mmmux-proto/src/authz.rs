@@ -143,7 +143,9 @@ pub fn required_capability_for_tool(tool_name: &str, args: &Value) -> Option<Cap
         "dispatch_agent" => Some(Capability::DispatchAgent),
 
         // Pro 18-Tool Read-Only
-        "mmmux_devices" | "mmmux_methods" | "mmmux_since" => Some(Capability::InspectDevices),
+        "mmmux_devices" | "mmmux_methods" | "mmmux_since" | "mmmux_consult" => {
+            Some(Capability::InspectDevices)
+        }
         "mmmux_inspect" => classify_inspect_capabilities(args).into_iter().next(),
         "mmmux_fs_list" | "mmmux_fs_read" | "mmmux_fs_grep" | "mmmux_fs_image" => {
             Some(Capability::ReadFs)
