@@ -19,7 +19,7 @@ Web pages and browser extensions never hold long-lived workstation bearer creden
 
 ## 4. Chrome Extension Permissions
 
-The optional Chrome MV3 `26.1228.36` extension declares only the permissions needed for Side Panel Control Center, local Native IPC fallback, and owned WebChat tab routing:
+The optional Chrome MV3 `26.1228.37` extension declares only the permissions needed for Side Panel Control Center, local Native IPC fallback, and owned WebChat tab routing:
 
 - `storage`: persist extension options, endpoint mode, and local session state.
 - `scripting`: inject and coordinate content scripts on supported WebChat origins.
