@@ -1,5 +1,5 @@
 {
-  "contract_version": "26.1228.28",
+  "contract_version": "26.1228.29",
   "non_goals": [
     "agent_harness",
     "model_aggregator",
@@ -158,6 +158,23 @@
         "read_only": false,
         "required_args": [
           "prompt"
+        ],
+        "supports_approval_id": true
+      },
+      {
+        "name": "mmmux_spawn",
+        "read_only": false,
+        "required_args": [
+          "agent",
+          "task"
+        ],
+        "supports_approval_id": true
+      },
+      {
+        "name": "mmmux_stop",
+        "read_only": false,
+        "required_args": [
+          "target"
         ],
         "supports_approval_id": true
       },

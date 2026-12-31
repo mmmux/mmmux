@@ -1973,6 +1973,8 @@ impl LocalGuardPipeline {
                     | "mmmux_fs_patch"
                     | "dispatch_agent"
                     | "mmmux_prompt"
+                    | "mmmux_spawn"
+                    | "mmmux_stop"
             );
 
         // Gate 3: Tier 1 Workspace Fast-Pass

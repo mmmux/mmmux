@@ -16,7 +16,7 @@ test(
 
     const contract = JSON.parse(read("contracts/mmmux-v2-shared-contract.json"));
     assert.equal(contract.contract_version, brandVersion);
-    assert.equal(contract.mcp_core_tools.pro18.length, 21);
+    assert.equal(contract.mcp_core_tools.pro18.length, 23);
     assert.equal(contract.mcp_core_tools.consumer6.length, 8);
 
     for (const rel of ["README.md", "README.zh-CN.md", "site/index.html", "site/zh-CN/index.html"]) {

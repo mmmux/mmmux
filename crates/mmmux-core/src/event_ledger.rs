@@ -80,6 +80,8 @@ pub struct SessionNodeRecord {
     pub native_id: String,
     #[serde(default = "default_enrollment_mode")]
     pub enrollment_mode: String,
+    #[serde(default = "default_provenance")]
+    pub provenance: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,6 +105,10 @@ pub struct SessionNodeRecord {
 
 fn default_enrollment_mode() -> String {
     "direct_enrolled".to_owned()
+}
+
+fn default_provenance() -> String {
+    "managed".to_owned()
 }
 
 /// Persistent row in `session_edges`.
@@ -382,6 +388,7 @@ mod sqlite_ffi {
                      kernel              TEXT NOT NULL,
                      native_id           TEXT NOT NULL,
                      enrollment_mode     TEXT NOT NULL DEFAULT 'direct_enrolled',
+                     provenance          TEXT NOT NULL DEFAULT 'managed',
                      workspace_path_hash TEXT,
                      workspace_label     TEXT,
                      agent_kind          TEXT,
@@ -429,6 +436,9 @@ mod sqlite_ffi {
                      ON session_comms (to_session_id, local_seq DESC);",
             )?;
             ledger.ensure_session_graph_enrollment_column()?;
+            let _ = ledger.exec_batch(
+                "ALTER TABLE session_nodes ADD COLUMN provenance TEXT NOT NULL DEFAULT 'managed';",
+            );
             ledger.write_meta_u64(
                 META_SESSION_GRAPH_SCHEMA_VERSION,
                 SESSION_GRAPH_SCHEMA_VERSION,
@@ -898,28 +908,34 @@ mod sqlite_ffi {
         }
 
         fn decode_session_node(stmt: &Stmt) -> SessionNodeRecord {
-            let ended_at_ms = if unsafe { sqlite3_column_type(stmt.0, 16) } == SQLITE_NULL {
+            let ended_at_ms = if unsafe { sqlite3_column_type(stmt.0, 17) } == SQLITE_NULL {
                 None
             } else {
-                Some(unsafe { sqlite3_column_int64(stmt.0, 16) } as u64)
+                Some(unsafe { sqlite3_column_int64(stmt.0, 17) } as u64)
             };
+            let provenance = Self::col_str(stmt, 5);
             SessionNodeRecord {
                 session_id: Self::col_str(stmt, 0),
                 device_id: Self::col_str(stmt, 1),
                 kernel: Self::col_str(stmt, 2),
                 native_id: Self::col_str(stmt, 3),
                 enrollment_mode: Self::col_str(stmt, 4),
-                workspace_path_hash: Self::col_opt_str(stmt, 5),
-                workspace_label: Self::col_opt_str(stmt, 6),
-                agent_kind: Self::col_opt_str(stmt, 7),
-                title: Self::col_opt_str(stmt, 8),
-                lifecycle_state: Self::col_str(stmt, 9),
-                exec_status: Self::col_str(stmt, 10),
-                status_confidence: Self::col_str(stmt, 11),
-                decision_gate_kind: Self::col_opt_str(stmt, 12),
-                compact_summary: Self::col_opt_str(stmt, 13),
-                created_at_ms: unsafe { sqlite3_column_int64(stmt.0, 14) } as u64,
-                updated_at_ms: unsafe { sqlite3_column_int64(stmt.0, 15) } as u64,
+                provenance: if provenance.is_empty() {
+                    "managed".to_owned()
+                } else {
+                    provenance
+                },
+                workspace_path_hash: Self::col_opt_str(stmt, 6),
+                workspace_label: Self::col_opt_str(stmt, 7),
+                agent_kind: Self::col_opt_str(stmt, 8),
+                title: Self::col_opt_str(stmt, 9),
+                lifecycle_state: Self::col_str(stmt, 10),
+                exec_status: Self::col_str(stmt, 11),
+                status_confidence: Self::col_str(stmt, 12),
+                decision_gate_kind: Self::col_opt_str(stmt, 13),
+                compact_summary: Self::col_opt_str(stmt, 14),
+                created_at_ms: unsafe { sqlite3_column_int64(stmt.0, 15) } as u64,
+                updated_at_ms: unsafe { sqlite3_column_int64(stmt.0, 16) } as u64,
                 ended_at_ms,
             }
         }
@@ -960,23 +976,31 @@ mod sqlite_ffi {
             } else {
                 node.enrollment_mode.trim()
             };
+            let provenance = match node.provenance.trim() {
+                "discovered" => "discovered",
+                _ => "managed",
+            };
             let stmt = self.prepare(
                 "INSERT INTO session_nodes (
-                    session_id, device_id, kernel, native_id, enrollment_mode,
+                    session_id, device_id, kernel, native_id, enrollment_mode, provenance,
                     workspace_path_hash, workspace_label, agent_kind, title,
                     lifecycle_state, exec_status, status_confidence,
                     decision_gate_kind, compact_summary,
                     created_at_ms, updated_at_ms, ended_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                  ON CONFLICT(session_id) DO UPDATE SET
                     device_id = excluded.device_id,
                     kernel = excluded.kernel,
                     native_id = excluded.native_id,
                     enrollment_mode = excluded.enrollment_mode,
+                    provenance = CASE
+                        WHEN session_nodes.provenance = 'managed' THEN 'managed'
+                        ELSE excluded.provenance
+                    END,
                     workspace_path_hash = excluded.workspace_path_hash,
                     workspace_label = excluded.workspace_label,
-                    agent_kind = excluded.agent_kind,
-                    title = excluded.title,
+                    agent_kind = COALESCE(excluded.agent_kind, session_nodes.agent_kind),
+                    title = COALESCE(excluded.title, session_nodes.title),
                     lifecycle_state = excluded.lifecycle_state,
                     exec_status = excluded.exec_status,
                     status_confidence = excluded.status_confidence,
@@ -990,21 +1014,22 @@ mod sqlite_ffi {
             Self::bind_text(&stmt, 3, &node.kernel)?;
             Self::bind_text(&stmt, 4, &node.native_id)?;
             Self::bind_text(&stmt, 5, enrollment_mode)?;
-            Self::bind_opt_text(&stmt, 6, node.workspace_path_hash.as_deref())?;
-            Self::bind_opt_text(&stmt, 7, node.workspace_label.as_deref())?;
-            Self::bind_opt_text(&stmt, 8, node.agent_kind.as_deref())?;
-            Self::bind_opt_text(&stmt, 9, node.title.as_deref())?;
-            Self::bind_text(&stmt, 10, &node.lifecycle_state)?;
-            Self::bind_text(&stmt, 11, &node.exec_status)?;
-            Self::bind_text(&stmt, 12, &node.status_confidence)?;
-            Self::bind_opt_text(&stmt, 13, node.decision_gate_kind.as_deref())?;
-            Self::bind_opt_text(&stmt, 14, safe_summary.as_deref())?;
+            Self::bind_text(&stmt, 6, provenance)?;
+            Self::bind_opt_text(&stmt, 7, node.workspace_path_hash.as_deref())?;
+            Self::bind_opt_text(&stmt, 8, node.workspace_label.as_deref())?;
+            Self::bind_opt_text(&stmt, 9, node.agent_kind.as_deref())?;
+            Self::bind_opt_text(&stmt, 10, node.title.as_deref())?;
+            Self::bind_text(&stmt, 11, &node.lifecycle_state)?;
+            Self::bind_text(&stmt, 12, &node.exec_status)?;
+            Self::bind_text(&stmt, 13, &node.status_confidence)?;
+            Self::bind_opt_text(&stmt, 14, node.decision_gate_kind.as_deref())?;
+            Self::bind_opt_text(&stmt, 15, safe_summary.as_deref())?;
             unsafe {
-                sqlite3_bind_int64(stmt.0, 15, node.created_at_ms as i64);
-                sqlite3_bind_int64(stmt.0, 16, node.updated_at_ms as i64);
+                sqlite3_bind_int64(stmt.0, 16, node.created_at_ms as i64);
+                sqlite3_bind_int64(stmt.0, 17, node.updated_at_ms as i64);
                 match node.ended_at_ms {
-                    Some(ms) => sqlite3_bind_int64(stmt.0, 17, ms as i64),
-                    None => sqlite3_bind_null(stmt.0, 17),
+                    Some(ms) => sqlite3_bind_int64(stmt.0, 18, ms as i64),
+                    None => sqlite3_bind_null(stmt.0, 18),
                 };
             }
             if unsafe { sqlite3_step(stmt.0) } != SQLITE_DONE {
@@ -1018,7 +1043,7 @@ mod sqlite_ffi {
             session_id: &str,
         ) -> Result<Option<SessionNodeRecord>, String> {
             let stmt = self.prepare(
-                "SELECT session_id, device_id, kernel, native_id, enrollment_mode,
+                "SELECT session_id, device_id, kernel, native_id, enrollment_mode, provenance,
                         workspace_path_hash, workspace_label, agent_kind, title,
                         lifecycle_state, exec_status, status_confidence,
                         decision_gate_kind, compact_summary,
@@ -1039,7 +1064,7 @@ mod sqlite_ffi {
             state_filter: Option<&str>,
         ) -> Result<Vec<SessionNodeRecord>, String> {
             let stmt = self.prepare(
-                "SELECT session_id, device_id, kernel, native_id, enrollment_mode,
+                "SELECT session_id, device_id, kernel, native_id, enrollment_mode, provenance,
                         workspace_path_hash, workspace_label, agent_kind, title,
                         lifecycle_state, exec_status, status_confidence,
                         decision_gate_kind, compact_summary,
@@ -1275,6 +1300,14 @@ mod sqlite_ffi {
             sanitized.compact_summary = sanitize_opt_summary(node.compact_summary.as_deref());
             if sanitized.enrollment_mode.trim().is_empty() {
                 sanitized.enrollment_mode = "direct_enrolled".to_owned();
+            }
+            if sanitized.provenance.trim() != "discovered" {
+                sanitized.provenance = "managed".to_owned();
+            }
+            if let Some(existing) = self.nodes.get(&sanitized.session_id)
+                && existing.provenance == "managed"
+            {
+                sanitized.provenance = "managed".to_owned();
             }
             self.nodes.insert(sanitized.session_id.clone(), sanitized);
             Ok(())

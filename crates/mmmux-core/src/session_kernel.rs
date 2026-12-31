@@ -247,6 +247,8 @@ pub struct KernelSessionSnapshot {
     pub kernel: KernelKind,
     pub native_id: String,
     pub enrollment_mode: EnrollmentMode,
+    #[serde(default = "default_snapshot_provenance")]
+    pub provenance: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_machine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,6 +295,10 @@ pub struct SpawnSessionRequest {
 
 const fn default_cols() -> u16 {
     80
+}
+
+fn default_snapshot_provenance() -> String {
+    "managed".to_owned()
 }
 
 const fn default_rows() -> u16 {
@@ -645,6 +651,11 @@ pub fn snapshot_to_node_record(device_id: &str, snap: &KernelSessionSnapshot) ->
         kernel: snap.kernel.as_str().to_owned(),
         native_id: snap.native_id.clone(),
         enrollment_mode: snap.enrollment_mode.as_str().to_owned(),
+        provenance: if snap.provenance == "discovered" {
+            "discovered".to_owned()
+        } else {
+            "managed".to_owned()
+        },
         workspace_path_hash: None,
         workspace_label: snap
             .cwd
@@ -729,6 +740,7 @@ fn map_hc_terminal_snapshot(info: &HcTerminalInfo, updated_at_ms: u64) -> Kernel
         kernel: KernelKind::HerdrCore,
         native_id: info.address.clone(),
         enrollment_mode,
+        provenance: "discovered".to_owned(),
         remote_machine,
         parent_session_id,
         agent_kind: info.agent.clone(),
@@ -776,12 +788,15 @@ pub fn discover_herdr_core_socket() -> Option<PathBuf> {
 /// Herdr Core (`hc`) kernel adapter: prefers direct Unix socket RPC (verified
 /// OpenRPC singular `terminal.*` schema with legacy `terminals.*` fallback) and
 /// smoothly falls back to the `hc` CLI binary when the socket is unreachable.
+const HERDR_LIST_CACHE_TTL: Duration = Duration::from_secs(2);
+
 pub struct HerdrCoreKernel {
     device_id: String,
     socket_path: Option<PathBuf>,
     cli_binary: Option<String>,
     ledger: Option<Arc<Mutex<SqliteEventLedger>>>,
     events_tx: broadcast::Sender<KernelEvent>,
+    list_cache: Mutex<Option<(std::time::Instant, Vec<KernelSessionSnapshot>)>>,
 }
 
 impl HerdrCoreKernel {
@@ -800,7 +815,80 @@ impl HerdrCoreKernel {
             cli_binary: resolved_cli,
             ledger,
             events_tx,
+            list_cache: Mutex::new(None),
         }
+    }
+
+    pub fn invalidate_list_cache(&self) {
+        if let Ok(mut g) = self.list_cache.lock() {
+            *g = None;
+        }
+    }
+
+    /// Direct single-target query via `default.sock` OpenRPC `terminal.get`
+    /// (falling back to `hc get <id> --json` only when the socket is unreachable).
+    /// Never invokes a full `hc ls` enumeration.
+    pub async fn get_terminal_info(&self, native_id: &str) -> Result<HcTerminalInfo, KernelError> {
+        let target = native_id.trim();
+        if target.is_empty() {
+            return Err(KernelError::InvalidId("empty hc terminal id".to_owned()));
+        }
+        match self
+            .socket_rpc_try_methods(
+                ("terminal.get", json!({ "terminal": target })),
+                Some(("terminals.get", json!({ "terminal": target }))),
+            )
+            .await
+        {
+            Ok(val) => {
+                let term_val = val.get("terminal").unwrap_or(&val);
+                serde_json::from_value::<HcTerminalInfo>(term_val.clone())
+                    .map_err(|e| KernelError::Internal(format!("parse hc terminal.get: {e}")))
+            }
+            Err(KernelError::Internal(msg))
+                if msg.to_ascii_lowercase().contains("not found")
+                    || msg.to_ascii_lowercase().contains("unknown")
+                    || msg.to_ascii_lowercase().contains("no such") =>
+            {
+                Err(KernelError::NotFound(format!(
+                    "hc terminal '{target}' not found: {msg}"
+                )))
+            }
+            Err(_) => {
+                let cli = self.cli_adapter()?;
+                let owned = target.to_owned();
+                tokio::task::spawn_blocking(move || cli.get_json(&owned))
+                    .await
+                    .map_err(|e| KernelError::Internal(e.to_string()))?
+                    .map_err(|e| {
+                        let lower = e.to_ascii_lowercase();
+                        if lower.contains("not found") || lower.contains("unknown") {
+                            KernelError::NotFound(e)
+                        } else {
+                            KernelError::Unavailable(e)
+                        }
+                    })
+            }
+        }
+    }
+
+    /// Direct single-target snapshot query with passive `spawned_by` topology sync.
+    pub async fn get_session_snapshot(
+        &self,
+        native_id: &str,
+    ) -> Result<KernelSessionSnapshot, KernelError> {
+        let info = self.get_terminal_info(native_id).await?;
+        let snap = map_hc_terminal_snapshot(&info, now_ms());
+        record_snapshot_in_ledger(&self.ledger, &self.device_id, &snap);
+        if let Some(ref parent) = snap.parent_session_id {
+            let _ = self.events_tx.send(KernelEvent::EdgeUpserted {
+                from_node_id: parent.to_string(),
+                to_node_id: snap.session_id.to_string(),
+                edge_kind: "spawned_by".to_owned(),
+                at_ms: snap.updated_at_ms,
+            });
+        }
+        Ok(snap)
     }
 
     pub fn socket_path(&self) -> Option<&Path> {
@@ -986,6 +1074,12 @@ impl SessionKernel for HerdrCoreKernel {
 
     fn list_sessions(&self) -> KernelFuture<'_, Result<Vec<KernelSessionSnapshot>, KernelError>> {
         Box::pin(async move {
+            if let Ok(g) = self.list_cache.lock()
+                && let Some((ts_instant, cached)) = g.as_ref()
+                && ts_instant.elapsed() < HERDR_LIST_CACHE_TTL
+            {
+                return Ok(cached.clone());
+            }
             let list = match self
                 .socket_rpc_try_methods(
                     ("terminal.list", json!({})),
@@ -1009,9 +1103,20 @@ impl SessionKernel for HerdrCoreKernel {
             };
             for snap in &list {
                 record_snapshot_in_ledger(&self.ledger, &self.device_id, snap);
+                if let Some(ref parent) = snap.parent_session_id {
+                    let _ = self.events_tx.send(KernelEvent::EdgeUpserted {
+                        from_node_id: parent.to_string(),
+                        to_node_id: snap.session_id.to_string(),
+                        edge_kind: "spawned_by".to_owned(),
+                        at_ms: snap.updated_at_ms,
+                    });
+                }
                 let _ = self.events_tx.send(KernelEvent::SessionUpserted {
                     session: snap.clone(),
                 });
+            }
+            if let Ok(mut g) = self.list_cache.lock() {
+                *g = Some((std::time::Instant::now(), list.clone()));
             }
             Ok(list)
         })
@@ -1076,9 +1181,14 @@ impl SessionKernel for HerdrCoreKernel {
                 }
             };
             let mut snap = map_hc_terminal_snapshot(&info, now_ms());
+            snap.provenance = "managed".to_owned();
             if snap.parent_session_id.is_none() {
                 snap.parent_session_id = req.parent_session_id.clone();
             }
+            if snap.agent_kind.is_none() {
+                snap.agent_kind = req.agent_kind.clone();
+            }
+            self.invalidate_list_cache();
             record_snapshot_in_ledger(&self.ledger, &self.device_id, &snap);
             if let Some(ref parent) = snap.parent_session_id {
                 let _ = self.events_tx.send(KernelEvent::EdgeUpserted {
@@ -1148,7 +1258,9 @@ impl SessionKernel for HerdrCoreKernel {
                 }
             };
             let mut snap = map_hc_terminal_snapshot(&info, now_ms());
+            snap.provenance = "managed".to_owned();
             snap.parent_session_id = Some(parent_clone.clone());
+            self.invalidate_list_cache();
             record_snapshot_in_ledger(&self.ledger, &self.device_id, &snap);
             let _ = self.events_tx.send(KernelEvent::EdgeUpserted {
                 from_node_id: parent_clone.to_string(),
@@ -1188,6 +1300,7 @@ impl SessionKernel for HerdrCoreKernel {
                     .map_err(|e| KernelError::Internal(e.to_string()))?
                     .map_err(KernelError::Io)?;
             }
+            self.invalidate_list_cache();
             let _ = self.events_tx.send(KernelEvent::SessionEnded {
                 session_id: id_clone,
                 at_ms: now_ms(),
@@ -1217,18 +1330,23 @@ impl SessionKernel for HerdrCoreKernel {
                 .await
                 .is_ok()
             {
+                self.invalidate_list_cache();
                 return Ok(());
             }
             let cli = self.cli_adapter()?;
             let target = id.native_id().to_owned();
             let body = text.to_owned();
-            tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 use crate::channel_adapter::ChannelAdapter as _;
                 cli.dispatch(&target, &body)
             })
             .await
             .map_err(|e| KernelError::Internal(e.to_string()))?
-            .map_err(KernelError::Io)
+            .map_err(KernelError::Io);
+            if res.is_ok() {
+                self.invalidate_list_cache();
+            }
+            res
         })
     }
 
@@ -1267,13 +1385,18 @@ impl SessionKernel for HerdrCoreKernel {
                 .await
                 .is_ok()
             {
+                self.invalidate_list_cache();
                 return Ok(());
             }
             let cli = self.cli_adapter()?;
-            tokio::task::spawn_blocking(move || cli.interrupt(&target))
+            let res = tokio::task::spawn_blocking(move || cli.interrupt(&target))
                 .await
                 .map_err(|e| KernelError::Internal(e.to_string()))?
-                .map_err(KernelError::Io)
+                .map_err(KernelError::Io);
+            if res.is_ok() {
+                self.invalidate_list_cache();
+            }
+            res
         })
     }
 
@@ -1529,6 +1652,7 @@ impl MmNativeSession {
             kernel: KernelKind::MmNative,
             native_id: self.native_id.clone(),
             enrollment_mode: EnrollmentMode::DirectEnrolled,
+            provenance: "managed".to_owned(),
             remote_machine: None,
             parent_session_id: self.parent_session_id.clone(),
             agent_kind: self.agent_kind.clone(),
@@ -2463,12 +2587,9 @@ impl SessionKernelRegistry {
     pub async fn get_session(&self, id: &CanonicalSessionId) -> Option<KernelSessionSnapshot> {
         match id.kernel() {
             Some(KernelKind::MmNative) => self.mm_native.get_snapshot(id),
-            Some(KernelKind::HerdrCore) => self
-                .herdr()
-                .list_sessions()
-                .await
-                .ok()
-                .and_then(|list| list.into_iter().find(|s| &s.session_id == id)),
+            Some(KernelKind::HerdrCore) => {
+                self.herdr().get_session_snapshot(id.native_id()).await.ok()
+            }
             Some(KernelKind::Rex) => self
                 .rex()
                 .list_sessions()
@@ -2483,6 +2604,10 @@ impl SessionKernelRegistry {
                 .and_then(|list| list.into_iter().find(|s| &s.session_id == id)),
             None => None,
         }
+    }
+
+    pub fn invalidate_list_caches(&self) {
+        self.herdr().invalidate_list_cache();
     }
 
     pub async fn send_text(
@@ -3138,6 +3263,7 @@ impl RexKernel {
             kernel: KernelKind::Rex,
             native_id,
             enrollment_mode: EnrollmentMode::DirectEnrolled,
+            provenance: "discovered".to_owned(),
             remote_machine: None,
             parent_session_id,
             agent_kind,
@@ -4175,6 +4301,7 @@ fn ingest_tmux_control_line_shared(
                 kernel: KernelKind::Tmux,
                 native_id: pane_id.clone(),
                 enrollment_mode: EnrollmentMode::DirectEnrolled,
+                provenance: "discovered".to_owned(),
                 remote_machine: None,
                 parent_session_id: None,
                 agent_kind: None,
@@ -4375,6 +4502,7 @@ impl SessionKernel for TmuxControlKernel {
                     kernel: KernelKind::Tmux,
                     native_id: pane_id.to_owned(),
                     enrollment_mode: EnrollmentMode::DirectEnrolled,
+                    provenance: "discovered".to_owned(),
                     remote_machine: None,
                     parent_session_id: None,
                     agent_kind,
@@ -4469,6 +4597,7 @@ impl SessionKernel for TmuxControlKernel {
                 kernel: KernelKind::Tmux,
                 native_id: pane_id,
                 enrollment_mode: EnrollmentMode::DirectEnrolled,
+                provenance: "managed".to_owned(),
                 remote_machine: None,
                 parent_session_id: req.parent_session_id.clone(),
                 agent_kind: req.agent_kind.clone().or_else(|| {
@@ -4567,6 +4696,7 @@ impl SessionKernel for TmuxControlKernel {
                 kernel: KernelKind::Tmux,
                 native_id: pane_id,
                 enrollment_mode: EnrollmentMode::DirectEnrolled,
+                provenance: "managed".to_owned(),
                 remote_machine: None,
                 parent_session_id: Some(parent_clone.clone()),
                 agent_kind: req.agent_kind.clone().or_else(|| {

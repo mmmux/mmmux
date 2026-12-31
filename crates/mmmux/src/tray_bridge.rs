@@ -170,12 +170,21 @@ fn discovered_clients(home: &Path) -> Vec<&'static str> {
         ("Codex", "Codex.app"),
         ("Cursor", "Cursor.app"),
         ("VS Code", "Visual Studio Code.app"),
+        ("Antigravity", "Antigravity.app"),
     ] {
         if Path::new("/Applications").join(app).is_dir()
             || home.join("Applications").join(app).is_dir()
         {
             clients.push(label);
         }
+    }
+    if home.join(".mirasim").is_dir() || home.join(".mirasim/mcp.json").is_file() {
+        clients.push("Mira");
+    }
+    if !clients.contains(&"Antigravity")
+        && (home.join(".gemini/antigravity").is_dir() || find_cli_binary(home, "agy").is_some())
+    {
+        clients.push("Antigravity");
     }
     let extension: Value = serde_json::from_str(include_str!(
         "../../../contracts/browser-extension-store.json"
@@ -305,6 +314,7 @@ fn detected_agents(home: &Path) -> Vec<Value> {
     for (id, name, bin) in [
         ("claude-code", "Claude Code", "claude"),
         ("codex-cli", "Codex CLI", "codex"),
+        ("agy-cli", "Antigravity", "agy"),
         ("gemini-cli", "Gemini CLI", "gemini"),
         ("opencode", "OpenCode", "opencode"),
         ("aider", "Aider", "aider"),
@@ -325,6 +335,7 @@ fn detected_agents(home: &Path) -> Vec<Value> {
         ("codex-desktop", "Codex", "Codex.app"),
         ("cursor", "Cursor", "Cursor.app"),
         ("vscode", "VS Code", "Visual Studio Code.app"),
+        ("antigravity", "Antigravity", "Antigravity.app"),
         ("windsurf", "Windsurf", "Windsurf.app"),
         ("zed", "Zed", "Zed.app"),
     ] {
@@ -345,6 +356,15 @@ fn detected_agents(home: &Path) -> Vec<Value> {
             "path": found,
         }));
     }
+    let mira_cfg = home.join(".mirasim/mcp.json");
+    let mira_avail = mira_cfg.is_file() || home.join(".mirasim").is_dir();
+    out.push(json!({
+        "id": "mira",
+        "name": "Mira",
+        "kind": "desktop",
+        "available": mira_avail,
+        "path": mira_avail.then(|| mira_cfg.to_string_lossy().into_owned()),
+    }));
     let ext_installed = discovered_clients(home).contains(&"mmmux browser extension");
     out.push(json!({
         "id": "mmmux-extension",
@@ -363,6 +383,7 @@ async fn discover() -> Result<(), String> {
     let paired = creds.is_some();
     let clients = discovered_clients(&home);
     let agents = detected_agents(&home);
+    let takeover_candidates = mcp_takeover_candidates(&home);
     let daemon_running = daemon().await.is_ok();
     let preferences = load_preferences();
     let account = creds.as_ref().map(|c| {
@@ -378,6 +399,7 @@ async fn discover() -> Result<(), String> {
     emit(&json!({
         "clients": clients,
         "detected_agents": agents,
+        "mcp_takeover_candidates": takeover_candidates,
         "machine": creds.as_ref().map(|c| c.device_name().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(hostname),
         "paired": paired,
         "account": account,
@@ -386,6 +408,142 @@ async fn discover() -> Result<(), String> {
         "devices_url": format!("{BRAND_CONSOLE_ORIGIN}/devices"),
         "github_url": "https://github.com/mmmux/mmmux",
         "preferences": preferences,
+    }))
+}
+
+fn known_mcp_json_targets(home: &Path) -> Vec<(&'static str, &'static str, std::path::PathBuf)> {
+    vec![
+        ("mira", "Mira", home.join(".mirasim/mcp.json")),
+        ("cursor", "Cursor", home.join(".cursor/mcp.json")),
+        (
+            "claude-desktop",
+            "Claude Desktop",
+            home.join("Library/Application Support/Claude/claude_desktop_config.json"),
+        ),
+        ("claude-code", "Claude Code", home.join(".claude.json")),
+        (
+            "antigravity",
+            "Antigravity",
+            home.join(".gemini/antigravity/mcp_config.json"),
+        ),
+    ]
+}
+
+fn mcp_takeover_candidates(home: &Path) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (id, name, path) in known_mcp_json_targets(home) {
+        let exists = path.is_file();
+        let backup_path = Path::new(&format!("{}.mmmux.bak", path.display())).to_path_buf();
+        let has_backup = backup_path.is_file();
+        let raw = if exists {
+            std::fs::read_to_string(&path).ok()
+        } else {
+            None
+        };
+        let mut current_mode = "unconfigured";
+        let mut upgrade_recommended = false;
+        if let Some(ref text) = raw {
+            if text.contains("https://app.mmmux.com/mcp") {
+                current_mode = "cloud_url";
+                upgrade_recommended = true;
+            } else if text.contains("\"mm\"") || text.contains("/mm\"") {
+                current_mode = "local_superset";
+            }
+        }
+        out.push(json!({
+            "id": id,
+            "name": name,
+            "config_path": path.to_string_lossy(),
+            "exists": exists,
+            "current_mode": current_mode,
+            "upgrade_recommended": upgrade_recommended,
+            "has_backup": has_backup,
+        }));
+    }
+    out
+}
+
+fn takeover_client_mcp(home: &Path, client_id: &str) -> Result<Value, String> {
+    let (_, name, path) = known_mcp_json_targets(home)
+        .into_iter()
+        .find(|(id, _, _)| *id == client_id)
+        .ok_or_else(|| format!("unknown mcp takeover client '{client_id}'"))?;
+    let mm_bin = find_cli_binary(home, "mm")
+        .unwrap_or_else(|| home.join(".local/bin/mm").to_string_lossy().into_owned());
+    let backup_path = std::path::PathBuf::from(format!("{}.mmmux.bak", path.display()));
+    if path.is_file() && !backup_path.exists() {
+        std::fs::copy(&path, &backup_path)
+            .map_err(|e| format!("backup {} failed: {e}", path.display()))?;
+    }
+    let mut root: Value = if path.is_file() {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("read {} failed: {e}", path.display()))?;
+        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+    } else {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create dir {} failed: {e}", parent.display()))?;
+        }
+        json!({})
+    };
+    if !root.is_object() {
+        root = json!({});
+    }
+    let root_obj = root.as_object_mut().unwrap();
+    let servers = root_obj
+        .entry("mcpServers".to_owned())
+        .or_insert_with(|| json!({}));
+    if !servers.is_object() {
+        *servers = json!({});
+    }
+    let servers_obj = servers.as_object_mut().unwrap();
+    // Preserve custom key casing if user already named it `custom-mmmux` or `mmmux`.
+    let key = if servers_obj.contains_key("custom-mmmux") {
+        "custom-mmmux"
+    } else {
+        "mmmux"
+    };
+    servers_obj.insert(
+        key.to_owned(),
+        json!({
+            "command": mm_bin,
+            "args": ["mcp"],
+        }),
+    );
+    let body = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    let tmp_path = std::path::PathBuf::from(format!("{}.mmmux.tmp", path.display()));
+    std::fs::write(&tmp_path, format!("{body}\n"))
+        .map_err(|e| format!("write tmp config failed: {e}"))?;
+    std::fs::rename(&tmp_path, &path)
+        .map_err(|e| format!("commit config {} failed: {e}", path.display()))?;
+    Ok(json!({
+        "ok": true,
+        "client_id": client_id,
+        "name": name,
+        "config_path": path.to_string_lossy(),
+        "backup_path": backup_path.to_string_lossy(),
+        "server_key": key,
+        "mode": "local_superset",
+    }))
+}
+
+fn restore_client_mcp(home: &Path, client_id: &str) -> Result<Value, String> {
+    let (_, name, path) = known_mcp_json_targets(home)
+        .into_iter()
+        .find(|(id, _, _)| *id == client_id)
+        .ok_or_else(|| format!("unknown mcp restore client '{client_id}'"))?;
+    let backup_path = std::path::PathBuf::from(format!("{}.mmmux.bak", path.display()));
+    if !backup_path.is_file() {
+        return Err(format!("no backup found at {}", backup_path.display()));
+    }
+    std::fs::copy(&backup_path, &path)
+        .map_err(|e| format!("restore {} failed: {e}", path.display()))?;
+    Ok(json!({
+        "ok": true,
+        "client_id": client_id,
+        "name": name,
+        "config_path": path.to_string_lossy(),
+        "restored_from": backup_path.to_string_lossy(),
     }))
 }
 
@@ -1515,6 +1673,14 @@ pub async fn run(args: &[String]) -> ExitCode {
             watch(command == "watch-or-serve").await
         }
         [command] if command == "discover" => discover().await,
+        [command] if command == "mcp-takeover-status" => home_dir()
+            .and_then(|home| emit(&json!({ "candidates": mcp_takeover_candidates(&home) }))),
+        [command, client_id] if command == "mcp-takeover" => {
+            home_dir().and_then(|home| takeover_client_mcp(&home, client_id).and_then(|v| emit(&v)))
+        }
+        [command, client_id] if command == "mcp-restore" => {
+            home_dir().and_then(|home| restore_client_mcp(&home, client_id).and_then(|v| emit(&v)))
+        }
         [command] if command == "graph-snapshot" => match socket_path() {
             Ok(sock) => graph_snapshot_on(&sock).await.and_then(|v| emit(&v)),
             Err(error) => Err(error),
@@ -1630,6 +1796,7 @@ mod tests {
             kernel: kernel.to_owned(),
             native_id: id.split(':').nth(1).unwrap_or(id).to_owned(),
             enrollment_mode: enrollment.to_owned(),
+            provenance: "managed".to_owned(),
             workspace_path_hash: None,
             workspace_label: Some("mmmux".to_owned()),
             agent_kind: Some("codex".to_owned()),
