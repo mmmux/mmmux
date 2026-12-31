@@ -1,10 +1,10 @@
 ---
 name: mmmux
-version: 26.1228.28
+version: 26.1228.29
 description: Unified mmmux middleware orchestration skill for Run / Task / Dispatch / Decision Gate / SessionStream across hc, rex, and tmux backends, with self-check, multi-client onboarding, cross-machine routing, and 10-14 step budget rules.
 ---
 
-# mmmux Orchestration Skill (`26.1228.28`)
+# mmmux Orchestration Skill (`26.1228.29`)
 
 `mmmux` is the **middleware control plane** between any upper orchestrator (Web Chat, IDE/ADE, Bot, or Webhook) and local or remote execution backends (`hc`, `rex`, `tmux`). Keep this entrypoint compact; load `references/*.md` on demand via `mmmux_skill(action="load", name="references/<file>.md")`.
 
@@ -53,11 +53,12 @@ description: Unified mmmux middleware orchestration skill for Run / Task / Dispa
   - Replace multi-step inspect/read/git calls with one scoped `mmmux_inspect(targets, status_filter, local_only, include_tail_lines, include_git)`.
   - Batch file reads into one `mmmux_fs_read(reads=[...])` call (up to 32 slices; Consumer `read_files` up to 10 paths).
   - Issue independent read-only probes in parallel; strip ANSI; resolve interactive blocks in `/supervisor` or tray.
-  - Offload long tasks to `mmmux_prompt` / `mmmux_exec_start` -> `task_wait(task_ids, timeout_ms<=45000)` -> `mmmux_exec_read(run_id, offset, max_bytes)` or `task_events(since_cursor)`. Never run shell `sleep` polling loops; yield to `[mmmux wake]`.
+  - Offload long tasks to `mmmux_spawn` / `mmmux_prompt` / `mmmux_exec_start` -> `task_wait(task_ids, timeout_ms<=45000)` -> `mmmux_exec_read(run_id, offset, max_bytes)` or `task_events(since_cursor)`; stop workers via `mmmux_stop`. Never run shell `sleep` polling loops; yield to `[mmmux wake]`.
 
-## On-Demand References (Server `26.1228.28`)
+## On-Demand References (Server `26.1228.29`)
 
 - `references/bootstrap-and-self-optimization.md` — Self-install/health check, multi-client & PAT setup, cross-machine routing, 10–14 step budget playbook
 - `references/middleware-backends.md` — `hc` / `rex` / `tmux` normalization matrix, `direct_enrolled` vs `hc_remote`, and `SessionStream`
 - `references/orchestration-protocol.md` — `Run / Task / Dispatch / Decision Gate`, `exec` task lifecycle, `approval_id` resume, `Settled/Ended/Destroyed`
 - `references/upper-clients-and-mcp.md` — Web Chat, ADE, Bot/Webhook ingress, client config snippets & user Skill/MCP passthrough
+- `references/delegation-policy-templates.md` — Optional `Client default` vs `Prefer mmmux` project delegation rule snippets

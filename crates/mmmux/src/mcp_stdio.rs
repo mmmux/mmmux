@@ -463,10 +463,49 @@ pub fn pro_tool_catalog() -> Vec<Value> {
                     "target": { "type": "string", "description": "Agent pane address or name; accepts `<kernel>:<native_id>` (hc/rex/tmux/mm_native) or `<machine>/<pane>` for hc_remote." },
                     "kernel": { "type": "string", "description": "Optional kernel to spawn on when no target is supplied (hc|rex|tmux|mm_native)." },
                     "command": { "type": "array", "items": { "type": "string" }, "description": "Optional command argv when spawning a new kernel session." },
+                    "agent": { "type": "string", "description": "Optional agent kind hint (codex|claude|agy|pi|opencode|shell)." },
+                    "parent_session_id": { "type": "string", "description": "Optional parent session ID to attach a spawned_by edge in SessionGraph." },
+                    "workspace": { "type": "string", "description": "Optional working directory path when spawning a new session." },
+                    "name": { "type": "string", "description": "Optional display name/title for a newly spawned session." },
                     "prompt": { "type": "string", "description": "Scoped task instruction with acceptance criteria." },
                     "approval_id": { "type": "string", "description": "Single-use ticket from approval_pending to resume in-place after human approval." }
                 },
                 "required": ["prompt"]
+            }),
+            exec_open_world_annotations,
+        ),
+        (
+            "mmmux_spawn",
+            "Launch a visible, persistent coding worker or subagent (e.g. codex, claude, agy, pi, opencode, shell) and deliver its initial task. Automatically associates the worker with the current session in the parent-child task tree and returns a workbench deep-link.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "agent": { "type": "string", "description": "Coding agent or runtime to launch (codex|claude|agy|pi|opencode|shell)." },
+                    "task": { "type": "string", "description": "Initial scoped task instruction to deliver to the spawned worker." },
+                    "workspace": { "type": "string", "description": "Optional working directory path for the worker." },
+                    "parent_session_id": { "type": "string", "description": "Optional parent session ID; defaults to the caller's current session context." },
+                    "name": { "type": "string", "description": "Optional human-readable title/name for the worker session." },
+                    "kernel": { "type": "string", "description": "Optional session kernel (hc|rex|tmux|mm_native)." },
+                    "command": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit command argv override." },
+                    "computer": { "type": "string", "description": "Target direct_enrolled device when >1 computer is online." },
+                    "approval_id": { "type": "string", "description": "Single-use ticket from approval_pending to resume in-place after human approval." }
+                },
+                "required": ["agent", "task"]
+            }),
+            exec_open_world_annotations,
+        ),
+        (
+            "mmmux_stop",
+            "Stop or interrupt a running coding worker or task session by target (`<kernel>:<native_id>` or terminal address). Pass `force=true` to terminate immediately; resume `approval_pending` with `approval_id`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Target worker session ID (`<kernel>:<native_id>`) or terminal address." },
+                    "force": { "type": "boolean", "description": "When true, forcefully kill the session instead of sending interrupt." },
+                    "computer": { "type": "string", "description": "Target direct_enrolled device when >1 computer is online." },
+                    "approval_id": { "type": "string", "description": "Single-use ticket from approval_pending to resume in-place after human approval." }
+                },
+                "required": ["target"]
             }),
             exec_open_world_annotations,
         ),
@@ -836,14 +875,52 @@ pub async fn handle_jsonrpc_request_with_caller(
                     .unwrap_or_default();
                 let (guard_mode, kill_switch) =
                     crate::host::derive_guard_mode(runtime, unix_now_sec(), &authorized_workspaces);
+                let local_name = crate::cloud_client::hostname();
+                let mut devices = vec![json!({
+                    "device_id": device_id,
+                    "device_name": local_name,
+                    "this_machine": true,
+                    "is_caller_host": true,
+                    "route": "local_ipc",
+                    "transport": "local_ipc",
+                    "online": true,
+                    "guard_mode": guard_mode,
+                    "kill_switch": kill_switch
+                })];
+                if let Ok(peers) = runtime.ipc_state.computers.read() {
+                    for peer in peers.iter() {
+                        if peer.device_id == device_id {
+                            continue;
+                        }
+                        let route_label = match peer.route {
+                            mmmux_core::direct_pool_port::DirectRoute::UserSpaceEasyTier => {
+                                "lan_direct"
+                            }
+                            mmmux_core::direct_pool_port::DirectRoute::TailnetDirect => {
+                                "tailnet_direct"
+                            }
+                            mmmux_core::direct_pool_port::DirectRoute::ManagedCloudRelay
+                            | mmmux_core::direct_pool_port::DirectRoute::DiyCloudflareEdge => {
+                                "cloud_relay"
+                            }
+                        };
+                        devices.push(json!({
+                            "device_id": peer.device_id,
+                            "device_name": peer.name,
+                            "os": peer.os,
+                            "this_machine": false,
+                            "is_caller_host": false,
+                            "route": route_label,
+                            "transport": route_label,
+                            "online": peer.online,
+                            "rtt_ms": peer.rtt_ms,
+                        }));
+                    }
+                }
                 let payload = json!({
-                    "devices": [{
-                        "device_id": device_id,
-                        "transport": "local_stdio",
-                        "online": true,
-                        "guard_mode": guard_mode,
-                        "kill_switch": kill_switch
-                    }]
+                    "caller_device_id": device_id,
+                    "devices": devices,
+                    "computers": devices,
                 });
                 return Some(json!({
                     "jsonrpc": "2.0",
@@ -856,6 +933,73 @@ pub async fn handle_jsonrpc_request_with_caller(
                         "structuredContent": payload
                     }
                 }));
+            }
+
+            // Superset local gateway: if `computer` explicitly targets a remote peer
+            // known to the resident daemon, transparently forward via the cross-device
+            // pool (LAN/Tailnet direct or Cloud Relay). Local targets stay 100% on Unix IPC.
+            if let Some(target_computer) = args
+                .get("computer")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let local_name = crate::cloud_client::hostname();
+                let targets_self = target_computer == device_id
+                    || target_computer.eq_ignore_ascii_case(&local_name);
+                if !targets_self {
+                    let remote_peer = runtime.ipc_state.computers.read().ok().and_then(|list| {
+                        list.iter()
+                            .find(|c| {
+                                c.device_id != device_id
+                                    && (c.device_id == target_computer
+                                        || c.name.eq_ignore_ascii_case(target_computer))
+                            })
+                            .cloned()
+                    });
+                    if let Some(peer) = remote_peer {
+                        use mmmux_core::direct_pool_port::{
+                            CrossDeviceDispatchRequest, CrossDeviceOutcome,
+                            classify_dispatch_mutation,
+                        };
+                        let payload_val = json!({ "name": tool_name, "arguments": args });
+                        let (is_mutating, dedupe_kind) =
+                            classify_dispatch_mutation("tools/call", &payload_val);
+                        let disp_req = CrossDeviceDispatchRequest {
+                            target_device_or_alias: peer.device_id.clone(),
+                            client_request_id: format!("stdio_{}_{}", unix_now_sec(), req_id),
+                            is_mutating,
+                            required_dedupe_kind: dedupe_kind.to_owned(),
+                            method: "tools/call".to_owned(),
+                            payload: payload_val,
+                        };
+                        let outcome = runtime.pool_adapter.dispatch_async(&disp_req).await;
+                        return Some(match outcome {
+                            CrossDeviceOutcome::Delivered { result, .. } => json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": result,
+                            }),
+                            CrossDeviceOutcome::NotDelivered { reason, .. }
+                            | CrossDeviceOutcome::PostSendUnknownFailClosed { reason, .. }
+                            | CrossDeviceOutcome::InFlightDuplicate { reason, .. }
+                            | CrossDeviceOutcome::DedupeCapacityExhausted { reason, .. } => json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "isError": true,
+                                    "content": [{ "type": "text", "text": format!("cross-device dispatch to {} failed: {reason}", peer.name) }],
+                                    "structuredContent": {
+                                        "ok": false,
+                                        "code": "remote_dispatch_failed",
+                                        "target_device_id": peer.device_id,
+                                        "message": reason,
+                                    }
+                                }
+                            }),
+                        });
+                    }
+                }
             }
 
             let result = runtime
@@ -921,6 +1065,111 @@ fn unix_now_sec() -> u64 {
         .unwrap_or(0)
 }
 
+fn detect_caller_parent_session_from_env() -> Option<String> {
+    for var in [
+        mmmux_core::session_kernel::ENV_SESSION_ID,
+        mmmux_core::session_kernel::ENV_PARENT_SESSION_ID,
+        "HC_TERMINAL",
+        "HC_TERMINAL_ID",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("mmmux") {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+async fn connect_verified_resident_daemon(config_dir: &Path) -> Option<mmmux_core::ipc::IpcClient> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let sock_path = config_dir.join(mmmux_core::brand::BRAND_IPC_SOCKET_NAME);
+    let meta = std::fs::symlink_metadata(&sock_path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return None;
+    }
+    // Verify same-UID ownership on the socket file (peer_cred is additionally
+    // enforced by mmmuxd on the server side of accept()).
+    let my_uid = unsafe { libc::geteuid() };
+    if meta.uid() != my_uid {
+        return None;
+    }
+    tokio::time::timeout(
+        Duration::from_millis(200),
+        mmmux_core::ipc::IpcClient::connect_unix(&sock_path),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
+#[cfg(not(unix))]
+async fn connect_verified_resident_daemon(
+    _config_dir: &Path,
+) -> Option<mmmux_core::ipc::IpcClient> {
+    None
+}
+
+fn profile_to_wire_str(profile: Option<ToolProfile>) -> Option<String> {
+    profile.map(|p| match p {
+        ToolProfile::Consumer6 => "consumer".to_owned(),
+        ToolProfile::Pro18 => "pro".to_owned(),
+    })
+}
+
+async fn try_delegate_to_resident_daemon(
+    client_slot: &mut Option<mmmux_core::ipc::IpcClient>,
+    config_dir: &Path,
+    opts: &StdioMcpOptions,
+    caller_parent_session: Option<&str>,
+    req: &Value,
+) -> Option<Option<Value>> {
+    let payload = json!({
+        "request": req,
+        "profile": profile_to_wire_str(opts.profile),
+        "caller_principal": "local_stdio",
+        "workspaces": opts
+            .workspaces
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+        "caller_parent_session": caller_parent_session,
+    });
+    for attempt in 0..2 {
+        if client_slot.is_none() {
+            *client_slot = connect_verified_resident_daemon(config_dir).await;
+        }
+        let client = client_slot.as_mut()?;
+        match client.call("mcp.jsonrpc", payload.clone()).await {
+            Ok(result) => {
+                let inner = result.get("response").cloned().filter(|v| !v.is_null());
+                return Some(inner);
+            }
+            Err(err) => {
+                // Older daemon without `mcp.jsonrpc` or auth rejection -> fall back locally.
+                if err.code == mmmux_core::ipc::ERR_METHOD_NOT_FOUND
+                    || err.code == mmmux_core::ipc::ERR_ORIGIN_FORBIDDEN
+                {
+                    *client_slot = None;
+                    return None;
+                }
+                *client_slot = None;
+                if attempt == 0 {
+                    continue;
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
 pub async fn run_stdio(opts: StdioMcpOptions) -> Result<(), String> {
     if opts.print_config {
         let cfg = build_print_config_json();
@@ -933,13 +1182,11 @@ pub async fn run_stdio(opts: StdioMcpOptions) -> Result<(), String> {
 
     let config_dir = opts.config_dir.clone().unwrap_or_else(default_config_dir);
     let device_id = ensure_local_device_id(&config_dir);
-    let runtime = Arc::new(HostV2Runtime::new(
-        crate::pool_slot::CrossDevicePoolSlot::default(),
-        Some(device_id.clone()),
-    ));
-    for ws in &opts.workspaces {
-        runtime.authorize_workspace(ws)?;
-    }
+    let caller_parent_session = detect_caller_parent_session_from_env();
+    // Prefer the resident `mmmuxd.sock` daemon (0600 + same-UID peer_cred) so all
+    // local IDE/Agent clients share one SessionGraph, MmNativeKernel, Guard, and pool.
+    let mut resident_client = connect_verified_resident_daemon(&config_dir).await;
+    let mut fallback_runtime: Option<Arc<HostV2Runtime>> = None;
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -962,13 +1209,46 @@ pub async fn run_stdio(opts: StdioMcpOptions) -> Result<(), String> {
                 continue;
             }
         };
-        if let Some(resp) = handle_jsonrpc_request(&runtime, &device_id, opts.profile, req).await {
+
+        let delegated = try_delegate_to_resident_daemon(
+            &mut resident_client,
+            &config_dir,
+            &opts,
+            caller_parent_session.as_deref(),
+            &req,
+        )
+        .await;
+
+        let resp_opt = if let Some(resp) = delegated {
+            resp
+        } else {
+            let rt = match fallback_runtime.as_ref() {
+                Some(existing) => Arc::clone(existing),
+                None => {
+                    let created = Arc::new(HostV2Runtime::new(
+                        crate::pool_slot::CrossDevicePoolSlot::default(),
+                        Some(device_id.clone()),
+                    ));
+                    for ws in &opts.workspaces {
+                        created.authorize_workspace(ws)?;
+                    }
+                    fallback_runtime = Some(Arc::clone(&created));
+                    created
+                }
+            };
+            let out = handle_jsonrpc_request(&rt, &device_id, opts.profile, req).await;
+            flush_local_audit_to_daemon(&rt, &config_dir).await;
+            out
+        };
+
+        if let Some(resp) = resp_opt {
             writeln!(stdout, "{resp}").map_err(|we| we.to_string())?;
             stdout.flush().map_err(|fe| fe.to_string())?;
         }
-        flush_local_audit_to_daemon(&runtime, &config_dir).await;
     }
-    flush_local_audit_to_daemon(&runtime, &config_dir).await;
+    if let Some(rt) = fallback_runtime.as_ref() {
+        flush_local_audit_to_daemon(rt, &config_dir).await;
+    }
     Ok(())
 }
 

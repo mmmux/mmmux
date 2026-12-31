@@ -2418,6 +2418,12 @@ pub struct HostV2Runtime {
     pub completed_bg_commands: Mutex<BTreeMap<String, CompletedBackgroundCommand>>,
     pub hc_monitor: Mutex<TransitionMonitor>,
     pub hc_bin_override: RwLock<Option<String>>,
+    pub hc_list_cache: Mutex<
+        Option<(
+            std::time::Instant,
+            mmmux_core::channel_adapter::HcLsSnapshot,
+        )>,
+    >,
     pub supervisor_auto_continue: Mutex<BTreeMap<String, bool>>,
     #[cfg(unix)]
     active_exec_commands: Arc<Mutex<BTreeMap<u64, ActiveExecHandle>>>,
@@ -2522,6 +2528,7 @@ impl HostV2Runtime {
             completed_bg_commands: Mutex::new(BTreeMap::new()),
             hc_monitor,
             hc_bin_override: RwLock::new(None),
+            hc_list_cache: Mutex::new(None),
             supervisor_auto_continue: Mutex::new(BTreeMap::new()),
             #[cfg(unix)]
             active_exec_commands: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2533,6 +2540,69 @@ impl HostV2Runtime {
             next_bg_run_seq: AtomicU64::new(1),
             next_bg_access_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Invalidate all short-TTL terminal list caches (called on spawn/stop/send/interrupt).
+    pub fn invalidate_terminal_list_caches(&self) {
+        if let Ok(mut g) = self.hc_list_cache.lock() {
+            *g = None;
+        }
+        self.kernel_registry.invalidate_list_caches();
+    }
+
+    /// Register the resident daemon's local MCP JSON-RPC dispatcher on `mmmuxd.sock`,
+    /// allowing `mm mcp` (stdio) to delegate directly into the shared `HostV2Runtime`.
+    pub fn install_local_mcp_handler(self: &Arc<Self>) {
+        let rt_weak = Arc::downgrade(self);
+        let handler: mmmux_core::ipc::LocalMcpDispatchHandler = Arc::new(move |dispatch_req| {
+            let rt_opt = rt_weak.upgrade();
+            Box::pin(async move {
+                let rt = rt_opt?;
+                for ws in &dispatch_req.workspaces {
+                    let trimmed = ws.trim();
+                    if !trimmed.is_empty() {
+                        let _ = rt.authorize_workspace(Path::new(trimmed));
+                    }
+                }
+                let profile = dispatch_req.profile.as_deref().and_then(|raw| {
+                    match raw.trim().to_ascii_lowercase().as_str() {
+                        "consumer" | "consumer6" => Some(ToolProfile::Consumer6),
+                        "pro" | "pro18" => Some(ToolProfile::Pro18),
+                        _ => None,
+                    }
+                });
+                let caller = dispatch_req
+                    .caller_principal
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "local_stdio".to_owned());
+                let dev_id = rt
+                    .local_device_id
+                    .clone()
+                    .unwrap_or_else(|| "dev_local".to_owned());
+                let mut req = dispatch_req.request;
+                if let Some(parent_hint) = dispatch_req
+                    .caller_parent_session
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && req.get("method").and_then(Value::as_str) == Some("tools/call")
+                    && let Some(args_obj) = req
+                        .pointer_mut("/params/arguments")
+                        .and_then(Value::as_object_mut)
+                    && !args_obj.contains_key("_caller_parent_session")
+                {
+                    args_obj.insert(
+                        "_caller_parent_session".to_owned(),
+                        Value::String(parent_hint.to_owned()),
+                    );
+                }
+                crate::mcp_stdio::handle_jsonrpc_request_with_caller(
+                    &rt, &dev_id, profile, &caller, req,
+                )
+                .await
+            })
+        });
+        self.ipc_state.set_local_mcp_handler(Some(handler));
     }
 
     #[cfg(unix)]
@@ -4367,7 +4437,9 @@ impl HostV2Runtime {
                     "run_command" | "mmmux_exec" | "mmmux_exec_start" | "mmmux_exec_kill" => {
                         "Run or manage a command"
                     }
-                    "dispatch_agent" | "mmmux_prompt" => "Dispatch an agent",
+                    "dispatch_agent" | "mmmux_prompt" | "mmmux_spawn" | "mmmux_stop" => {
+                        "Dispatch an agent"
+                    }
                     _ => "Use a workstation tool",
                 };
                 #[cfg(unix)]
@@ -7831,6 +7903,194 @@ fn record_controlled_by_edge(
     let _ = runtime.ipc_state.upsert_graph_edge(edge);
 }
 
+fn record_spawned_by_edge(
+    runtime: &HostV2Runtime,
+    parent_session_id: &str,
+    child_session_id: &str,
+    source: &str,
+) {
+    use mmmux_core::event_ledger::{
+        SessionEdgeKind, SessionEdgeRecord, SessionNodeKind, generate_uuid_v7,
+    };
+    let parent = parent_session_id.trim();
+    let child = child_session_id.trim();
+    if parent.is_empty() || child.is_empty() || parent == child {
+        return;
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let edge = SessionEdgeRecord {
+        edge_id: generate_uuid_v7(now_ms),
+        from_node_id: parent.to_owned(),
+        from_node_kind: SessionNodeKind::Session,
+        to_node_id: child.to_owned(),
+        to_node_kind: SessionNodeKind::Session,
+        edge_kind: SessionEdgeKind::SpawnedBy,
+        metadata_json: Some(json!({ "source": source }).to_string()),
+        created_at_ms: now_ms,
+        last_active_at_ms: now_ms,
+    };
+    let _ = runtime.ipc_state.upsert_graph_edge(edge);
+}
+
+fn sync_snapshot_to_ipc_graph(
+    runtime: &HostV2Runtime,
+    snap: &mmmux_core::session_kernel::KernelSessionSnapshot,
+) {
+    let dev_id = runtime.local_device_id.as_deref().unwrap_or("dev_local");
+    let node = mmmux_core::session_kernel::snapshot_to_node_record(dev_id, snap);
+    let _ = runtime.ipc_state.upsert_graph_node(node);
+    if let Some(ref parent) = snap.parent_session_id {
+        let source = if snap.provenance == "discovered" {
+            "hc_discovered"
+        } else {
+            "mcp"
+        };
+        record_spawned_by_edge(runtime, parent.as_str(), snap.session_id.as_str(), source);
+    }
+}
+
+fn resolve_parent_session_id(
+    args: &Value,
+) -> Option<mmmux_core::session_kernel::CanonicalSessionId> {
+    use mmmux_core::session_kernel::CanonicalSessionId;
+    let explicit = args
+        .get("parent_session_id")
+        .or_else(|| args.get("_caller_parent_session"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(raw) = explicit {
+        return CanonicalSessionId::parse(raw).ok();
+    }
+    for var in [
+        mmmux_core::session_kernel::ENV_SESSION_ID,
+        mmmux_core::session_kernel::ENV_PARENT_SESSION_ID,
+        "HC_TERMINAL",
+        "HC_TERMINAL_ID",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("mmmux")
+                && let Ok(sid) = CanonicalSessionId::parse(trimmed)
+            {
+                return Some(sid);
+            }
+        }
+    }
+    None
+}
+
+fn normalize_agent_kind(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "auto" {
+        return None;
+    }
+    if lower.contains("codex") {
+        return Some("codex".to_owned());
+    }
+    if lower.contains("claude") {
+        return Some("claude".to_owned());
+    }
+    if lower == "agy" || lower.contains("antigravity") {
+        return Some("agy".to_owned());
+    }
+    if lower == "pi" || lower.starts_with("pi-") || lower.ends_with("/pi") {
+        return Some("pi".to_owned());
+    }
+    if lower.contains("opencode") {
+        return Some("opencode".to_owned());
+    }
+    if matches!(
+        lower.as_str(),
+        "sh" | "/bin/sh" | "bash" | "/bin/bash" | "zsh" | "/bin/zsh" | "fish" | "shell"
+    ) {
+        return Some("shell".to_owned());
+    }
+    Some(lower)
+}
+
+fn detect_agent_kind(
+    explicit_agent: Option<&str>,
+    command: &[String],
+    title: Option<&str>,
+) -> Option<String> {
+    if let Some(kind) = explicit_agent.and_then(normalize_agent_kind) {
+        return Some(kind);
+    }
+    if let Some(first) = command.first() {
+        let base = Path::new(first)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(first);
+        if let Some(kind) = normalize_agent_kind(base) {
+            return Some(kind);
+        }
+    }
+    title.and_then(normalize_agent_kind)
+}
+
+fn resolve_agent_spawn_command(
+    agent: &str,
+    custom_command: Option<Vec<String>>,
+) -> (Vec<String>, Option<String>) {
+    if let Some(cmd) = custom_command.filter(|v| !v.is_empty()) {
+        let kind = detect_agent_kind(Some(agent), &cmd, None);
+        return (cmd, kind);
+    }
+    let kind = normalize_agent_kind(agent).unwrap_or_else(|| "shell".to_owned());
+    let cmd = match kind.as_str() {
+        "codex" => vec!["codex".to_owned()],
+        "claude" => vec!["claude".to_owned()],
+        "agy" => vec!["agy".to_owned()],
+        "pi" => vec!["pi".to_owned()],
+        "opencode" => vec!["opencode".to_owned()],
+        "shell" => vec!["/bin/sh".to_owned()],
+        other => vec![other.to_owned()],
+    };
+    (cmd, Some(kind))
+}
+
+const HC_LIST_CACHE_TTL: Duration = Duration::from_secs(2);
+
+fn hc_ls_cached(
+    runtime: &HostV2Runtime,
+    hc: &HcCliAdapter,
+) -> Result<mmmux_core::channel_adapter::HcLsSnapshot, String> {
+    if let Ok(g) = runtime.hc_list_cache.lock()
+        && let Some((ts, cached)) = g.as_ref()
+        && ts.elapsed() < HC_LIST_CACHE_TTL
+    {
+        return Ok(cached.clone());
+    }
+    let snap = hc.ls_json()?;
+    if let Ok(mut g) = runtime.hc_list_cache.lock() {
+        *g = Some((std::time::Instant::now(), snap.clone()));
+    }
+    Ok(snap)
+}
+
+fn looks_like_explicit_hc_terminal_id(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if let Some((machine, pane)) = s.split_once('/') {
+        return !machine.trim().is_empty()
+            && !pane.trim().is_empty()
+            && !machine.contains(char::is_whitespace)
+            && !pane.contains(char::is_whitespace);
+    }
+    let mut chars = s.chars();
+    matches!(chars.next(), Some('t'))
+        && s.len() >= 2
+        && s.len() <= 16
+        && chars.all(|c| c.is_ascii_alphanumeric())
+}
+
 fn map_kernel_exec_status(
     lifecycle_state: &str,
     exec_status: &str,
@@ -7943,8 +8203,22 @@ fn kernel_session_public_json(s: &mmmux_core::session_kernel::KernelSessionSnaps
         "status_confidence": s.status_confidence.as_str(),
         "compact_summary": safe_summary,
         "enrollment_mode": s.enrollment_mode.as_str(),
+        "provenance": s.provenance,
         "parent_session_id": s.parent_session_id.as_ref().map(|p| p.as_str()),
     })
+}
+
+fn sync_hc_override_to_kernel(runtime: &HostV2Runtime) {
+    if let Ok(g) = runtime.hc_bin_override.read()
+        && let Some(ref override_bin) = *g
+    {
+        let current = runtime.kernel_registry.herdr();
+        if current.cli_binary() != Some(override_bin.as_str()) {
+            runtime
+                .kernel_registry
+                .reconfigure_herdr(None, Some(override_bin.clone()));
+        }
+    }
 }
 
 async fn resolve_kernel_session_target(
@@ -7952,26 +8226,31 @@ async fn resolve_kernel_session_target(
     hint: &str,
 ) -> Result<mmmux_core::session_kernel::CanonicalSessionId, (String, String)> {
     use mmmux_core::session_kernel::{CanonicalSessionId, KernelKind};
+    sync_hc_override_to_kernel(runtime);
     let trimmed = hint.trim().strip_prefix("task_").unwrap_or(hint.trim());
     if trimmed.is_empty() {
         return Err(("invalid_params".to_owned(), "empty target".to_owned()));
     }
-    // Explicit `<kernel>:<native_id>` addressing.
+    // 1. Explicit `<kernel>:<native_id>` addressing: direct single-target fast path.
+    //    NEVER run a full `hc ls` / `list_all_sessions()` before trying direct lookup.
     if let Some((prefix, _rest)) = trimmed.split_once(':')
         && let Some(kind) = KernelKind::parse(prefix)
     {
         let sid = CanonicalSessionId::parse(trimmed)
             .map_err(|e| ("invalid_params".to_owned(), e.to_string()))?;
+        if let Some(snap) = runtime.kernel_registry.get_session(&sid).await {
+            sync_snapshot_to_ipc_graph(runtime, &snap);
+            return Ok(sid);
+        }
+        // Only fall back to cached full list when a fuzzy alias/name was given under `hc:`.
         if kind == KernelKind::HerdrCore
+            && !looks_like_explicit_hc_terminal_id(sid.native_id())
             && let Ok(hc) = discover_hc_adapter(runtime)
-            && let Ok(snap) = hc.ls_json()
+            && let Ok(snap) = hc_ls_cached(runtime, &hc)
             && let Some(addr) = resolve_hc_terminal_address(&snap.terminals, sid.native_id())
         {
             return CanonicalSessionId::new(KernelKind::HerdrCore, &addr)
                 .map_err(|e| ("internal_error".to_owned(), e.to_string()));
-        }
-        if runtime.kernel_registry.get_session(&sid).await.is_some() {
-            return Ok(sid);
         }
         return Err((
             "target_not_found".to_owned(),
@@ -7979,9 +8258,21 @@ async fn resolve_kernel_session_target(
         ));
     }
 
-    // Bare hint compatibility: check hc terminals first, then active non-hc sessions.
+    // 2. Explicit bare hc terminal address (`t2m2`, `macmini/t143`): single-target fast path first.
+    if looks_like_explicit_hc_terminal_id(trimmed)
+        && let Ok(snap) = runtime
+            .kernel_registry
+            .herdr()
+            .get_session_snapshot(trimmed)
+            .await
+    {
+        sync_snapshot_to_ipc_graph(runtime, &snap);
+        return Ok(snap.session_id);
+    }
+
+    // 3. Fuzzy name/alias fallback: check cached hc list first, then non-hc sessions.
     if let Ok(hc) = discover_hc_adapter(runtime)
-        && let Ok(snap) = hc.ls_json()
+        && let Ok(snap) = hc_ls_cached(runtime, &hc)
         && let Some(addr) = resolve_hc_terminal_address(&snap.terminals, trimmed)
     {
         return CanonicalSessionId::new(KernelKind::HerdrCore, &addr)
@@ -8214,28 +8505,28 @@ async fn dispatch_kernel_prompt(
     spawn_command: Option<Vec<String>>,
     cwd: Option<PathBuf>,
     title: Option<String>,
+    parent_session_id: Option<mmmux_core::session_kernel::CanonicalSessionId>,
+    explicit_agent: Option<String>,
 ) -> Value {
     use mmmux_core::session_kernel::{KernelKind, SpawnSessionRequest};
 
     // 1. Explicit target routing across all 4 kernels (plus bare hc compatibility).
+    //    Uses direct single-target fast path (default.sock OpenRPC for hc) without `hc ls`.
     if let Some(hint) = target_hint.map(str::trim).filter(|s| !s.is_empty()) {
         let sid = match resolve_kernel_session_target(runtime, hint).await {
             Ok(s) => s,
             Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
         };
-        if sid.kernel() == Some(KernelKind::HerdrCore)
-            && let Ok(hc) = discover_hc_adapter(runtime)
-        {
-            let resp = dispatch_hc_prompt(req_id, runtime, &hc, Some(sid.native_id()), prompt);
-            if resp.get("isError").and_then(Value::as_bool) != Some(true) {
-                record_controlled_by_edge(runtime, caller_principal, sid.as_str());
-            }
-            return resp;
-        }
         if let Err(e) = runtime.kernel_registry.send_text(&sid, prompt, true).await {
             return mcp_tool_error(req_id, "dispatch_failed", e.to_string());
         }
+        runtime.invalidate_terminal_list_caches();
         let kernel = sid.kernel().unwrap_or(KernelKind::MmNative);
+        let terminal_label = if kernel == KernelKind::HerdrCore {
+            sid.native_id().to_owned()
+        } else {
+            sid.as_str().to_owned()
+        };
         emit_working_dispatch_event(
             runtime,
             kernel_to_task_channel(kernel),
@@ -8245,11 +8536,12 @@ async fn dispatch_kernel_prompt(
         record_controlled_by_edge(runtime, caller_principal, sid.as_str());
         let payload = json!({
             "ok": true,
-            "terminal": sid.as_str(),
+            "terminal": terminal_label,
             "session_id": sid.as_str(),
             "task_id": sid.as_str(),
             "kernel": kernel.as_str(),
             "delivery_state": "submitted",
+            "workbench_deeplink": format!("mmmux://workbench?session_id={}", sid.as_str()),
         });
         return json!({
             "content": [{ "type": "text", "text": format!("submitted prompt to {}", sid.as_str()) }],
@@ -8261,7 +8553,15 @@ async fn dispatch_kernel_prompt(
     if explicit_kernel.is_some() || spawn_command.is_some() {
         let cmd_supplied = spawn_command.is_some();
         let command = spawn_command.unwrap_or_else(|| vec!["/bin/sh".to_owned()]);
+        let agent_kind = detect_agent_kind(explicit_agent.as_deref(), &command, title.as_deref());
         let selected_kernel = explicit_kernel.or_else(configured_default_spawn_kernel);
+        let mut extra_env = BTreeMap::new();
+        if let Some(ref parent) = parent_session_id {
+            extra_env.insert(
+                mmmux_core::session_kernel::ENV_PARENT_SESSION_ID.to_owned(),
+                parent.to_string(),
+            );
+        }
         let snap = match runtime
             .kernel_registry
             .spawn(
@@ -8269,12 +8569,12 @@ async fn dispatch_kernel_prompt(
                 SpawnSessionRequest {
                     command,
                     cwd,
-                    parent_session_id: None,
+                    parent_session_id: parent_session_id.clone(),
                     title,
-                    agent_kind: None,
+                    agent_kind: agent_kind.clone(),
                     cols: 100,
                     rows: 30,
-                    extra_env: BTreeMap::new(),
+                    extra_env,
                 },
             )
             .await
@@ -8288,12 +8588,20 @@ async fn dispatch_kernel_prompt(
                 .send_text(&snap.session_id, prompt, true)
                 .await;
         }
+        runtime.invalidate_terminal_list_caches();
         emit_working_dispatch_event(
             runtime,
             kernel_to_task_channel(snap.kernel),
             snap.session_id.as_str(),
             prompt,
         );
+        if let Some(parent) = snap
+            .parent_session_id
+            .as_ref()
+            .or(parent_session_id.as_ref())
+        {
+            record_spawned_by_edge(runtime, parent.as_str(), snap.session_id.as_str(), "mcp");
+        }
         record_controlled_by_edge(runtime, caller_principal, snap.session_id.as_str());
         let payload = json!({
             "ok": true,
@@ -8302,7 +8610,11 @@ async fn dispatch_kernel_prompt(
             "session_id": snap.session_id.as_str(),
             "task_id": snap.session_id.as_str(),
             "kernel": snap.kernel.as_str(),
+            "agent_kind": snap.agent_kind.as_deref().or(agent_kind.as_deref()),
+            "parent_session_id": snap.parent_session_id.as_ref().or(parent_session_id.as_ref()).map(|p| p.as_str()),
+            "provenance": "managed",
             "delivery_state": "submitted",
+            "workbench_deeplink": format!("mmmux://workbench?session_id={}", snap.session_id.as_str()),
         });
         return json!({
             "content": [{ "type": "text", "text": format!("spawned and dispatched to {}", snap.session_id.as_str()) }],
@@ -8441,6 +8753,12 @@ async fn execute_mmmux_prompt_tool(
         .or_else(|| args.get("title"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let parent_session_id = resolve_parent_session_id(args);
+    let explicit_agent = args
+        .get("agent")
+        .or_else(|| args.get("agent_kind"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     dispatch_kernel_prompt(
         req_id,
         runtime,
@@ -8451,8 +8769,213 @@ async fn execute_mmmux_prompt_tool(
         spawn_command,
         cwd,
         title,
+        parent_session_id,
+        explicit_agent,
     )
     .await
+}
+
+async fn execute_mmmux_spawn_tool(
+    req_id: Value,
+    args: &Value,
+    runtime: &HostV2Runtime,
+    caller_principal: Option<&str>,
+) -> Value {
+    use mmmux_core::session_kernel::{KernelKind, SpawnSessionRequest};
+    let Some(agent) = args
+        .get("agent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return mcp_tool_error(
+            req_id,
+            "invalid_params",
+            "mmmux_spawn requires non-empty agent (e.g. codex, claude, agy, pi, opencode, shell)",
+        );
+    };
+    let Some(task) = args
+        .get("task")
+        .or_else(|| args.get("prompt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return mcp_tool_error(
+            req_id,
+            "invalid_params",
+            "mmmux_spawn requires non-empty task",
+        );
+    };
+    let explicit_kernel = args
+        .get("kernel")
+        .and_then(Value::as_str)
+        .and_then(KernelKind::parse)
+        .or_else(configured_default_spawn_kernel);
+    let custom_command = args
+        .get("command")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+    let (command, agent_kind) = resolve_agent_spawn_command(agent, custom_command);
+    let cwd = args
+        .get("workspace")
+        .or_else(|| args.get("cwd"))
+        .or_else(|| args.get("workspace_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let title = args
+        .get("name")
+        .or_else(|| args.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| agent_kind.clone().map(|k| format!("{k}-worker")));
+    let parent_session_id = resolve_parent_session_id(args);
+    let mut extra_env = BTreeMap::new();
+    if let Some(ref parent) = parent_session_id {
+        extra_env.insert(
+            mmmux_core::session_kernel::ENV_PARENT_SESSION_ID.to_owned(),
+            parent.to_string(),
+        );
+    }
+    let snap = match runtime
+        .kernel_registry
+        .spawn(
+            explicit_kernel,
+            SpawnSessionRequest {
+                command,
+                cwd,
+                parent_session_id: parent_session_id.clone(),
+                title,
+                agent_kind: agent_kind.clone(),
+                cols: 100,
+                rows: 30,
+                extra_env,
+            },
+        )
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => return mcp_tool_error(req_id, "dispatch_failed", e.to_string()),
+    };
+    let send_res = runtime
+        .kernel_registry
+        .send_text(&snap.session_id, task, true)
+        .await;
+    runtime.invalidate_terminal_list_caches();
+    sync_snapshot_to_ipc_graph(runtime, &snap);
+    emit_working_dispatch_event(
+        runtime,
+        kernel_to_task_channel(snap.kernel),
+        snap.session_id.as_str(),
+        task,
+    );
+    let resolved_parent = snap
+        .parent_session_id
+        .as_ref()
+        .or(parent_session_id.as_ref());
+    if let Some(parent) = resolved_parent {
+        record_spawned_by_edge(
+            runtime,
+            parent.as_str(),
+            snap.session_id.as_str(),
+            "mmmux_spawn",
+        );
+    }
+    record_controlled_by_edge(runtime, caller_principal, snap.session_id.as_str());
+    let deeplink = format!("mmmux://workbench?session_id={}", snap.session_id.as_str());
+    let delivery_state = if send_res.is_ok() {
+        "submitted"
+    } else {
+        "spawned_pending_input"
+    };
+    let payload = json!({
+        "ok": true,
+        "spawned": true,
+        "session_id": snap.session_id.as_str(),
+        "task_id": snap.session_id.as_str(),
+        "terminal": snap.session_id.as_str(),
+        "kernel": snap.kernel.as_str(),
+        "agent_kind": snap.agent_kind.as_deref().or(agent_kind.as_deref()),
+        "parent_session_id": resolved_parent.map(|p| p.as_str()),
+        "provenance": "managed",
+        "delivery_state": delivery_state,
+        "workbench_deeplink": deeplink,
+    });
+    json!({
+        "content": [{ "type": "text", "text": format!("spawned {} ({}) — open {}", snap.session_id.as_str(), delivery_state, deeplink) }],
+        "structuredContent": payload,
+    })
+}
+
+async fn execute_mmmux_stop_tool(
+    req_id: Value,
+    args: &Value,
+    runtime: &HostV2Runtime,
+    caller_principal: Option<&str>,
+) -> Value {
+    let Some(target) = args
+        .get("target")
+        .or_else(|| args.get("session_id"))
+        .or_else(|| args.get("terminal"))
+        .or_else(|| args.get("task_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return mcp_tool_error(
+            req_id,
+            "invalid_params",
+            "mmmux_stop requires non-empty target",
+        );
+    };
+    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let sid = match resolve_kernel_session_target(runtime, target).await {
+        Ok(s) => s,
+        Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
+    };
+    let res = if force {
+        runtime
+            .kernel_registry
+            .kill(&sid, true)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        runtime
+            .kernel_registry
+            .interrupt(&sid)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    match res {
+        Ok(()) => {
+            runtime.invalidate_terminal_list_caches();
+            record_controlled_by_edge(runtime, caller_principal, sid.as_str());
+            let kernel = sid.kernel().map(|k| k.as_str()).unwrap_or("unknown");
+            let payload = json!({
+                "ok": true,
+                "session_id": sid.as_str(),
+                "terminal": sid.as_str(),
+                "kernel": kernel,
+                "force": force,
+                "stopped": true,
+            });
+            json!({
+                "content": [{ "type": "text", "text": format!("stopped {} (force={})", sid.as_str(), force) }],
+                "structuredContent": payload,
+            })
+        }
+        Err(e) => mcp_tool_error(req_id, "backend_unavailable", e),
+    }
 }
 
 async fn execute_mmmux_call_tool(
@@ -8498,7 +9021,7 @@ async fn execute_mmmux_call_tool(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if let Ok(hc) = discover_hc_adapter(runtime)
-                && let Ok(snap) = hc.ls_json()
+                && let Ok(snap) = hc_ls_cached(runtime, &hc)
             {
                 machines = snap
                     .machines
@@ -8531,7 +9054,7 @@ async fn execute_mmmux_call_tool(
             {
                 let mut terminals: Vec<Value> = Vec::new();
                 if let Ok(hc) = discover_hc_adapter(runtime)
-                    && let Ok(snap) = hc.ls_json()
+                    && let Ok(snap) = hc_ls_cached(runtime, &hc)
                 {
                     terminals.extend(snap.terminals.iter().map(hc_terminal_public_json));
                 }
@@ -8557,8 +9080,11 @@ async fn execute_mmmux_call_tool(
                 Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
             };
             if sid.kernel() == Some(KernelKind::HerdrCore)
-                && let Ok(hc) = discover_hc_adapter(runtime)
-                && let Ok(info) = hc.get_json(sid.native_id())
+                && let Ok(info) = runtime
+                    .kernel_registry
+                    .herdr()
+                    .get_terminal_info(sid.native_id())
+                    .await
             {
                 let payload = hc_terminal_public_json(&info);
                 return json!({
@@ -8591,17 +9117,11 @@ async fn execute_mmmux_call_tool(
                 Err((code, msg)) => return mcp_tool_error(req_id, &code, msg),
             };
             let lines = params.get("lines").and_then(Value::as_u64).unwrap_or(80) as usize;
-            let raw_res = if sid.kernel() == Some(KernelKind::HerdrCore)
-                && let Ok(hc) = discover_hc_adapter(runtime)
-            {
-                hc.read_tail(sid.native_id(), lines)
-            } else {
-                runtime
-                    .kernel_registry
-                    .read_tail(&sid, lines)
-                    .await
-                    .map_err(|e| e.to_string())
-            };
+            let raw_res = runtime
+                .kernel_registry
+                .read_tail(&sid, lines)
+                .await
+                .map_err(|e| e.to_string());
             match raw_res {
                 Ok(output) => {
                     let redacted = mmmux_core::secret_redactor::redact_terminal_tail(
@@ -8650,6 +9170,8 @@ async fn execute_mmmux_call_tool(
                 caller_principal,
                 Some(hint),
                 text,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -8705,6 +9227,12 @@ async fn execute_mmmux_call_tool(
                 .or_else(|| params.get("title"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let parent_session_id = resolve_parent_session_id(&params);
+            let explicit_agent = params
+                .get("agent")
+                .or_else(|| params.get("agent_kind"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             dispatch_kernel_prompt(
                 req_id,
                 runtime,
@@ -8715,6 +9243,8 @@ async fn execute_mmmux_call_tool(
                 spawn_command,
                 cwd,
                 title,
+                parent_session_id,
+                explicit_agent,
             )
             .await
         }
@@ -8731,11 +9261,7 @@ async fn execute_mmmux_call_tool(
                 .get("force")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let res = if sid.kernel() == Some(KernelKind::HerdrCore)
-                && let Ok(hc) = discover_hc_adapter(runtime)
-            {
-                hc.interrupt(sid.native_id())
-            } else if force && method == "mmmux.agent.task.stop" {
+            let res = if force && method == "mmmux.agent.task.stop" {
                 runtime
                     .kernel_registry
                     .kill(&sid, true)
@@ -8750,6 +9276,7 @@ async fn execute_mmmux_call_tool(
             };
             match res {
                 Ok(()) => {
+                    runtime.invalidate_terminal_list_caches();
                     record_controlled_by_edge(runtime, caller_principal, sid.as_str());
                     let terminal_label = if sid.kernel() == Some(KernelKind::HerdrCore) {
                         sid.native_id()
@@ -10339,6 +10866,20 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 .or_else(|| args.get("caller_principal"))
                 .and_then(Value::as_str);
             execute_mmmux_prompt_tool(req_id, &args, runtime, caller).await
+        }
+        "mmmux_spawn" => {
+            let caller = compiled
+                .pointer("/params/caller_principal")
+                .or_else(|| args.get("caller_principal"))
+                .and_then(Value::as_str);
+            execute_mmmux_spawn_tool(req_id, &args, runtime, caller).await
+        }
+        "mmmux_stop" => {
+            let caller = compiled
+                .pointer("/params/caller_principal")
+                .or_else(|| args.get("caller_principal"))
+                .and_then(Value::as_str);
+            execute_mmmux_stop_tool(req_id, &args, runtime, caller).await
         }
         "mmmux_call" => {
             let caller = compiled
@@ -13649,6 +14190,7 @@ async fn run_prepared_serve(
     configure_serve_workspaces(&runtime, &args)?;
     runtime.install_default_udp_data_handler();
     runtime.install_workspace_revocation_handler();
+    runtime.install_local_mcp_handler();
     runtime
         .ipc_state
         .set_event_ledger_path(&args.socket_dir.join("events.db"))?;

@@ -220,6 +220,28 @@ pub type SessionActionHandler = Arc<
         + Sync,
 >;
 
+/// Request payload forwarded from `mm mcp` (stdio) to the resident `mmmuxd` daemon
+/// over the authenticated `0600` same-UID `mmmuxd.sock` IPC channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalMcpDispatchRequest {
+    pub request: Value,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub caller_principal: Option<String>,
+    #[serde(default)]
+    pub workspaces: Vec<String>,
+    #[serde(default)]
+    pub caller_parent_session: Option<String>,
+}
+
+/// Async callback wired by `HostV2Runtime` to serve `mcp.jsonrpc` over `mmmuxd.sock`.
+pub type LocalMcpDispatchHandler = Arc<
+    dyn Fn(LocalMcpDispatchRequest) -> Pin<Box<dyn Future<Output = Option<Value>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Live event frame broadcast to `graph.subscribe` and `/v2/events/stream` subscribers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphPushEvent {
@@ -256,6 +278,7 @@ pub struct DaemonIpcState {
     last_relay_rtt_ms: std::sync::atomic::AtomicU64,
     pub workspace_revocation_handler: RwLock<Option<WorkspaceRevocationHandler>>,
     pub session_action_handler: RwLock<Option<SessionActionHandler>>,
+    pub local_mcp_handler: RwLock<Option<LocalMcpDispatchHandler>>,
     pub session_registry: RwLock<Option<Arc<SessionKernelRegistry>>>,
     graph_nodes_fallback: RwLock<std::collections::BTreeMap<String, SessionNodeRecord>>,
     graph_edges_fallback: RwLock<Vec<SessionEdgeRecord>>,
@@ -313,6 +336,8 @@ fn is_mutating_mcp_audit_event(ev: &mmmux_proto::orchestration::LocalAuditEventV
             | "mmmux_exec_start"
             | "mmmux_exec_kill"
             | "mmmux_prompt"
+            | "mmmux_spawn"
+            | "mmmux_stop"
             | "write_file"
             | "run_command"
             | "dispatch_agent"
@@ -380,6 +405,7 @@ impl DaemonIpcState {
             pty_attach: RwLock::new(None),
             workspace_revocation_handler: RwLock::new(None),
             session_action_handler: RwLock::new(None),
+            local_mcp_handler: RwLock::new(None),
             session_registry: RwLock::new(None),
             graph_nodes_fallback: RwLock::new(std::collections::BTreeMap::new()),
             graph_edges_fallback: RwLock::new(Vec::new()),
@@ -412,6 +438,12 @@ impl DaemonIpcState {
 
     pub fn set_workspace_revocation_handler(&self, handler: Option<WorkspaceRevocationHandler>) {
         if let Ok(mut g) = self.workspace_revocation_handler.write() {
+            *g = handler;
+        }
+    }
+
+    pub fn set_local_mcp_handler(&self, handler: Option<LocalMcpDispatchHandler>) {
+        if let Ok(mut g) = self.local_mcp_handler.write() {
             *g = handler;
         }
     }
@@ -1600,6 +1632,11 @@ impl DaemonIpcState {
             "sessions.send" => return self.handle_sessions_send_async(id, req.params).await,
             "sessions.stop" => return self.handle_sessions_stop_async(id, req.params).await,
             "sessions.wait" => return self.handle_sessions_wait_async(id, req.params).await,
+            "mcp.jsonrpc" => {
+                return self
+                    .handle_mcp_jsonrpc_async(id, req.params, peer_ctx)
+                    .await;
+            }
             _ => {}
         }
         self.handle_request_with_context(req, peer_ctx)
@@ -1683,6 +1720,55 @@ impl DaemonIpcState {
                 JsonRpcError::new(ERR_METHOD_NOT_FOUND, format!("unknown method '{other}'")),
             ),
         }
+    }
+
+    async fn handle_mcp_jsonrpc_async(
+        &self,
+        id: Value,
+        params: Value,
+        peer_ctx: &IpcPeerContext,
+    ) -> JsonRpcResponse {
+        let local_same_uid = peer_ctx.authority == IngressAuthority::LocalLoopbackOrIpc
+            && (peer_ctx.caller_principal.starts_with("local_uid:")
+                || peer_ctx.caller_principal
+                    == IpcPeerContext::local_in_process().caller_principal);
+        if !local_same_uid {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_ORIGIN_FORBIDDEN,
+                    "mcp.jsonrpc requires authenticated same-UID Unix socket peer",
+                ),
+            );
+        }
+        let Some(handler) = self
+            .local_mcp_handler
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone))
+        else {
+            return JsonRpcResponse::err(
+                id,
+                JsonRpcError::new(
+                    ERR_METHOD_NOT_FOUND,
+                    "local MCP handler not attached on resident daemon",
+                ),
+            );
+        };
+        let req: LocalMcpDispatchRequest = match serde_json::from_value(params) {
+            Ok(v) => v,
+            Err(err) => {
+                return JsonRpcResponse::err(
+                    id,
+                    JsonRpcError::new(
+                        ERR_INVALID_PARAMS,
+                        format!("invalid mcp.jsonrpc params: {err}"),
+                    ),
+                );
+            }
+        };
+        let response = handler(req).await;
+        JsonRpcResponse::ok(id, json!({ "response": response }))
     }
 
     fn handle_daemon_status(&self, id: Value) -> JsonRpcResponse {
