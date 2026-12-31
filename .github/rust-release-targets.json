@@ -2,7 +2,7 @@
   "schema_version": 1,
   "targets": [
     {
-      "runner": "macos-15",
+      "runner": "macos-14",
       "target": "aarch64-apple-darwin"
     },
     {

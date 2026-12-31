@@ -6069,6 +6069,8 @@ const EMBEDDED_SKILL_REF_PROTOCOL: &str =
     include_str!("../../../assets/mmmux-skill/references/orchestration-protocol.md");
 const EMBEDDED_SKILL_REF_CLIENTS: &str =
     include_str!("../../../assets/mmmux-skill/references/upper-clients-and-mcp.md");
+const EMBEDDED_SKILL_REF_DELEGATION: &str =
+    include_str!("../../../assets/mmmux-skill/references/delegation-policy-templates.md");
 
 pub(crate) fn embedded_skill_files() -> &'static [(&'static str, &'static str)] {
     &[
@@ -6089,6 +6091,10 @@ pub(crate) fn embedded_skill_files() -> &'static [(&'static str, &'static str)] 
         (
             "references/upper-clients-and-mcp.md",
             EMBEDDED_SKILL_REF_CLIENTS,
+        ),
+        (
+            "references/delegation-policy-templates.md",
+            EMBEDDED_SKILL_REF_DELEGATION,
         ),
     ]
 }
@@ -7850,6 +7856,7 @@ fn execute_mmmux_skill_tool(req_id: Value, args: &Value) -> Value {
         serde_json::from_str(EMBEDDED_SKILL_MANIFEST).unwrap_or_else(|_| json!({}));
     let refs = [
         "references/bootstrap-and-self-optimization.md",
+        "references/delegation-policy-templates.md",
         "references/middleware-backends.md",
         "references/orchestration-protocol.md",
         "references/upper-clients-and-mcp.md",
@@ -7885,6 +7892,12 @@ fn execute_mmmux_skill_tool(req_id: Value, args: &Value) -> Value {
             "references/upper-clients-and-mcp.md",
             EMBEDDED_SKILL_REF_CLIENTS,
         ),
+        Some("references/delegation-policy-templates.md") | Some("delegation-policy-templates") => {
+            (
+                "references/delegation-policy-templates.md",
+                EMBEDDED_SKILL_REF_DELEGATION,
+            )
+        }
         Some(other) => {
             return mcp_tool_error(
                 req_id,
@@ -8417,6 +8430,12 @@ fn emit_working_dispatch_event(
         .unwrap_or_default()
         .as_millis() as u64;
     if let Ok(mut mon) = runtime.hc_monitor.lock() {
+        let monitor_key = target_id
+            .strip_prefix("hc:")
+            .or_else(|| target_id.strip_prefix("rex:"))
+            .or_else(|| target_id.strip_prefix("tmux:"))
+            .or_else(|| target_id.strip_prefix("mm_native:"))
+            .unwrap_or(target_id);
         let (summary, _sha) = mmmux_core::secret_redactor::redact_and_truncate_summary(prompt);
         let sample = mmmux_core::channel_adapter::ChannelSample {
             task_id: target_id.to_owned(),
@@ -8435,7 +8454,7 @@ fn emit_working_dispatch_event(
             "01944200-0000-7000-8002-{:012x}",
             (now_ms.wrapping_add(1)) & 0xffff_ffff_ffff
         );
-        if let Some(ev) = mon.observe(channel, target_id, &sample, now_ms, event_id) {
+        if let Some(ev) = mon.observe(channel, monitor_key, &sample, now_ms, event_id) {
             let _ = runtime.ipc_state.publish_local_task_event(ev);
         }
     }
@@ -12556,8 +12575,8 @@ where
         let mut hc_alive = session_alive_rx.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval_at(
-                tokio::time::Instant::now() + Duration::from_secs(3),
-                Duration::from_secs(8),
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                Duration::from_secs(2),
             );
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -12598,8 +12617,8 @@ where
                 .checked_sub(Duration::from_secs(60))
                 .unwrap_or_else(std::time::Instant::now);
             let mut tick = tokio::time::interval_at(
-                tokio::time::Instant::now() + Duration::from_secs(3),
-                Duration::from_secs(8),
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                Duration::from_secs(2),
             );
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -20126,7 +20145,12 @@ esac
         let listed_refs = skill_res["structuredContent"]["references"]
             .as_array()
             .unwrap();
-        assert_eq!(listed_refs.len(), 4);
+        assert_eq!(listed_refs.len(), 5);
+        assert!(
+            listed_refs
+                .iter()
+                .any(|v| v.as_str() == Some("references/delegation-policy-templates.md"))
+        );
         assert!(
             listed_refs
                 .iter()
