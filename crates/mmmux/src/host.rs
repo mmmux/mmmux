@@ -2408,6 +2408,7 @@ pub struct HostV2Runtime {
     pub pool_slot: crate::pool_slot::CrossDevicePoolSlot,
     pub local_device_id: Option<String>,
     pub p2p: Arc<HostP2pMeshController>,
+    pub direct_mesh_pool: Arc<crate::direct_mesh_pool::ResidentDirectMeshPool>,
     pub mutation_dedupe: Arc<SharedMutationDedupeRegistry>,
     pub pool_adapter: Arc<HostCrossDevicePoolAdapter>,
     pub ipc_state: Arc<DaemonIpcState>,
@@ -2425,6 +2426,7 @@ pub struct HostV2Runtime {
         )>,
     >,
     pub supervisor_auto_continue: Mutex<BTreeMap<String, bool>>,
+    pub supervisor_queued_followups: Mutex<BTreeMap<String, std::collections::VecDeque<String>>>,
     #[cfg(unix)]
     active_exec_commands: Arc<Mutex<BTreeMap<u64, ActiveExecHandle>>>,
     #[cfg(target_os = "macos")]
@@ -2479,6 +2481,9 @@ impl HostV2Runtime {
         let resolved_dev_id = local_device_id
             .clone()
             .unwrap_or_else(|| "dev_local".to_owned());
+        let direct_mesh_pool = Arc::new(crate::direct_mesh_pool::ResidentDirectMeshPool::new(
+            resolved_dev_id.clone(),
+        ));
         let pty_backend = Arc::new(LocalPtySessionRegistry::new());
         let default_sock = default_mmmux_config_dir()
             .map(|d| d.join(BRAND_IPC_SOCKET_NAME))
@@ -2518,6 +2523,7 @@ impl HostV2Runtime {
             pool_slot,
             local_device_id,
             p2p,
+            direct_mesh_pool,
             mutation_dedupe,
             pool_adapter,
             ipc_state,
@@ -2530,6 +2536,7 @@ impl HostV2Runtime {
             hc_bin_override: RwLock::new(None),
             hc_list_cache: Mutex::new(None),
             supervisor_auto_continue: Mutex::new(BTreeMap::new()),
+            supervisor_queued_followups: Mutex::new(BTreeMap::new()),
             #[cfg(unix)]
             active_exec_commands: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(target_os = "macos")]
@@ -2539,6 +2546,83 @@ impl HostV2Runtime {
             next_session_epoch: AtomicU64::new(1),
             next_bg_run_seq: AtomicU64::new(1),
             next_bg_access_seq: AtomicU64::new(1),
+        }
+    }
+
+    /// Wire the native 2.x `ResidentDirectMeshPool` into `pool_slot` for production `mmmuxd`.
+    pub fn install_resident_direct_mesh_pool(&self) {
+        if let Ok(mut slot) = self.pool_slot.write()
+            && slot.is_none()
+        {
+            *slot = Some(Arc::clone(&self.direct_mesh_pool)
+                as Arc<dyn crate::pool_slot::PoolRpcPort + Send + Sync>);
+        }
+    }
+
+    /// Queue a local `/supervisor` follow-up prompt for `session_id`.
+    pub fn enqueue_supervisor_followup(&self, session_id: &str, text: String) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.supervisor_queued_followups.lock() {
+            map.entry(session_id.to_owned())
+                .or_default()
+                .push_back(trimmed.to_owned());
+        }
+    }
+
+    /// Evaluate `/supervisor` Auto-Continue / Queued Follow-ups on a session transition.
+    /// Auto-dispatches the next queued follow-up on `working -> done`, and halts
+    /// immediately on `blocked`, `failed`, or an engaged Kill Switch.
+    pub async fn process_auto_continue_on_transition(
+        &self,
+        session_id: &str,
+        prev_status: &str,
+        next_status: &str,
+    ) -> &'static str {
+        if self.guard.kill_switch.is_engaged() {
+            return "stopped_by_kill_switch";
+        }
+        if matches!(
+            next_status,
+            "blocked" | "needs_input" | "waiting_approval" | "failed" | "error"
+        ) {
+            return "stopped_by_blocked_or_failed";
+        }
+        if prev_status != "working" || next_status != "done" {
+            return "no_transition_match";
+        }
+        let enabled = self
+            .supervisor_auto_continue
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).copied())
+            .unwrap_or(false);
+        if !enabled {
+            return "auto_continue_disabled";
+        }
+        let next_followup = self
+            .supervisor_queued_followups
+            .lock()
+            .ok()
+            .and_then(|mut m| m.get_mut(session_id).and_then(|q| q.pop_front()));
+        let Some(text) = next_followup else {
+            return "queue_empty";
+        };
+        let Ok(sid) = mmmux_core::session_kernel::CanonicalSessionId::parse(session_id) else {
+            return "invalid_session_id";
+        };
+        if self
+            .kernel_registry
+            .send_text(&sid, &text, true)
+            .await
+            .is_ok()
+        {
+            self.invalidate_terminal_list_caches();
+            "dispatched_queued_followup"
+        } else {
+            "dispatch_failed"
         }
     }
 
@@ -11460,6 +11544,7 @@ pub struct ManagedCloudV2ClientConfig {
     pub keyring: EntitlementKeyring,
     pub os_arch: String,
     pub p2p_peers: PeerKeyring,
+    pub peer_directory: Vec<crate::direct_mesh_pool::PeerDirectoryEntry>,
     pub p2p_bind_addr: Option<SocketAddr>,
     pub approval_hold_timeout: Duration,
     pub approval_heartbeat_interval: Duration,
@@ -11499,6 +11584,7 @@ impl ManagedCloudV2ClientConfig {
             keyring,
             os_arch,
             p2p_peers: PeerKeyring::default(),
+            peer_directory: Vec::new(),
             p2p_bind_addr: None,
             approval_hold_timeout: DEFAULT_APPROVAL_HOLD_TIMEOUT,
             approval_heartbeat_interval: Duration::from_secs(5),
@@ -11788,10 +11874,10 @@ where
     let sig_b64 = URL_SAFE_NO_PAD.encode(cfg.device_signing_key.sign(&sig_input).to_bytes());
     let pub_b64 = URL_SAFE_NO_PAD.encode(cfg.device_signing_key.verifying_key().to_bytes());
 
-    let p2p_capabilities = if cfg.p2p_peers.is_empty() {
-        Vec::new()
-    } else {
+    let p2p_capabilities = if cfg.paired || !cfg.p2p_peers.is_empty() {
         vec!["udp_ed25519_v1".to_owned()]
+    } else {
+        Vec::new()
     };
     let hello = HelloV2 {
         protocol_version: PROTOCOL_VERSION_V2,
@@ -14109,15 +14195,122 @@ fn prepare_managed_cloud(
     }
     let mut cfg = ManagedCloudV2ClientConfig::new(
         ws_url,
-        device_id,
+        device_id.clone(),
         tenant_id,
-        device_signing_key,
+        device_signing_key.clone(),
         keyring,
         args.os_arch.clone(),
     );
     cfg.paired = paired;
-    cfg.p2p_bind_addr = args.p2p_bind;
+    cfg.p2p_bind_addr = args.p2p_bind.or_else(|| {
+        if paired {
+            "0.0.0.0:0".parse().ok()
+        } else {
+            None
+        }
+    });
+    if paired
+        && let Some(hub_url) = crate::cloud_client::CloudCredentials::path()
+            .ok()
+            .and_then(|p| {
+                crate::cloud_client::CloudCredentials::load(&p)
+                    .ok()
+                    .flatten()
+            })
+            .map(|c| c.hub_url().to_owned())
+    {
+        let (peer_keyring, peer_entries) =
+            fetch_tenant_peer_keyring_best_effort(&hub_url, &device_id, &device_signing_key);
+        cfg.p2p_peers = peer_keyring;
+        cfg.peer_directory = peer_entries;
+    }
     Ok(Some(cfg))
+}
+
+/// Best-effort startup fetch of same-tenant peer Ed25519 public keys from
+/// `GET {hub_url}/api/v2/devices/peers` so production `PeerKeyring` and
+/// `ResidentDirectMeshPool` are populated without static key config.
+#[cfg(unix)]
+fn fetch_tenant_peer_keyring_best_effort(
+    hub_url: &str,
+    device_id: &str,
+    signing_key: &SigningKey,
+) -> (
+    PeerKeyring,
+    Vec<crate::direct_mesh_pool::PeerDirectoryEntry>,
+) {
+    let mut keyring = PeerKeyring::default();
+    let mut entries = Vec::new();
+    let url = format!("{}/api/v2/devices/peers", hub_url.trim_end_matches('/'));
+    let ts = unix_now();
+    let msg = format!("{ts}:{device_id}");
+    let sig_b64 = URL_SAFE_NO_PAD.encode(signing_key.sign(msg.as_bytes()).to_bytes());
+    let Ok(out) = std::process::Command::new("/usr/bin/curl")
+        .args([
+            "-fsS",
+            "--max-time",
+            "2",
+            "-H",
+            &format!("X-MMMUX-Device-Id: {device_id}"),
+            "-H",
+            &format!("X-MMMUX-Timestamp: {ts}"),
+            "-H",
+            &format!("X-MMMUX-Signature: {sig_b64}"),
+            &url,
+        ])
+        .output()
+    else {
+        return (keyring, entries);
+    };
+    if !out.status.success() {
+        return (keyring, entries);
+    }
+    let Ok(body) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return (keyring, entries);
+    };
+    let Some(peers) = body.get("peers").and_then(Value::as_array) else {
+        return (keyring, entries);
+    };
+    for item in peers {
+        let Some(pid) = item.get("device_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let pub_b64 = item
+            .get("pubkey_ed25519")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if pid != device_id
+            && let Ok(bytes) = decode_ed25519_32(pub_b64, "peer ed25519 pubkey")
+            && let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+        {
+            let _ = keyring.pin_peer(pid.to_owned(), vk);
+        }
+        entries.push(crate::direct_mesh_pool::PeerDirectoryEntry {
+            device_id: pid.to_owned(),
+            device_name: item
+                .get("device_name")
+                .and_then(Value::as_str)
+                .unwrap_or(pid)
+                .to_owned(),
+            os_platform: item
+                .get("os_platform")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            pubkey_ed25519: pub_b64.to_owned(),
+            online: item.get("online").and_then(Value::as_bool).unwrap_or(false),
+            enrollment_mode: item
+                .get("enrollment_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("direct_enrolled")
+                .to_owned(),
+            lan_addrs: Vec::new(),
+            tailnet_ipv4: None,
+            tailnet_port: None,
+            udp_p2p_addr: None,
+        });
+    }
+    (keyring, entries)
 }
 
 /// Run `mmmuxd serve`: starts `HostV2Runtime`, binds `mmmuxd.sock`, and optionally
@@ -14188,9 +14381,31 @@ async fn run_prepared_serve(
         runtime.ipc_state.set_full_access_enabled(true);
     }
     configure_serve_workspaces(&runtime, &args)?;
+    runtime.install_resident_direct_mesh_pool();
     runtime.install_default_udp_data_handler();
     runtime.install_workspace_revocation_handler();
     runtime.install_local_mcp_handler();
+    if let Some(ref cfg) = prepared_ws_cfg
+        && !cfg.peer_directory.is_empty()
+    {
+        runtime
+            .direct_mesh_pool
+            .update_peer_directory(cfg.peer_directory.clone());
+        let computers: Vec<ComputerStatus> = cfg
+            .peer_directory
+            .iter()
+            .map(|p| ComputerStatus {
+                device_id: p.device_id.clone(),
+                name: p.device_name.clone(),
+                os: p.os_platform.clone(),
+                online: p.online,
+                route: mmmux_core::direct_pool_port::DirectRoute::ManagedCloudRelay,
+                rtt_ms: None,
+                authorized_folders: Vec::new(),
+            })
+            .collect();
+        runtime.ipc_state.set_computers(computers);
+    }
     runtime
         .ipc_state
         .set_event_ledger_path(&args.socket_dir.join("events.db"))?;

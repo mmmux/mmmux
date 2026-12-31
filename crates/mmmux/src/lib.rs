@@ -3,6 +3,7 @@
 pub mod cli_fallback;
 #[cfg(unix)]
 pub mod cloud_client;
+pub mod direct_mesh_pool;
 pub mod host;
 pub mod local_events;
 pub mod mcp_http;

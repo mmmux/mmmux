@@ -1,6 +1,7 @@
 //! `mmmux-core` — Brand manifest constants, Consumer 6-Tool facade, 3-tier
 //! deterministic local guard, IPC server, P2P mesh, and PtyAttachV2 host.
 
+pub mod acp_tap;
 pub mod brand;
 pub mod channel_adapter;
 pub mod consumer_facade;

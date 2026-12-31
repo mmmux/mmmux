@@ -961,6 +961,13 @@ async fn run_doctor(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
         paired,
         local_p2p_capable,
     );
+    let local_mesh_probe = crate::direct_mesh_pool::ResidentDirectMeshPool::new(
+        cloud_device_id
+            .clone()
+            .unwrap_or_else(|| "dev_local".to_owned()),
+    );
+    let mesh_observability =
+        crate::direct_mesh_pool::format_mesh_observability_json(&local_mesh_probe);
 
     let report = json!({
         "version": BRAND_VERSION,
@@ -989,6 +996,7 @@ async fn run_doctor(args: &[String], ctx: &CliContext) -> Result<String, Fallbac
             "relay_rtt_ms": relay_rtt_ms,
         },
         "connection": connection_diag.to_json(),
+        "mesh_observability": mesh_observability,
     });
 
     let mut lines = vec![
