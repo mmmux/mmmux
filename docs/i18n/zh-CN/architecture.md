@@ -50,7 +50,7 @@
 
 1. **Tier 1 — 云端自治 Agent 与 Bot（最推荐主力）**：`Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent` 搭配 Engine 1 OAuth 2.1 MCP + 签名 Webhook Wake + NSH 监工台，实现手机/网页随时统筹多机并行与自动唤醒闭环。
 2. **Tier 2 — 普通回合制 Web Chat**：`ChatGPT`、`Grok`、`Gemini`、`Perplexity`、`Notion AI`、`DeepSeek`、`Doubao`（豆包）（另含 `Mistral Le Chat`、`Manus`、`Microsoft Copilot Studio`、`Slackbot` 核验中）留在原生标签页，通过 Engine 2 Chrome MV3 `26.1228.22` 扩展（默认 `SemiAutoDraft` 半自动草稿 / 严格空闲态 `AutoSendWhenIdle` DOM 回执注入）+ NSH 监工台协同 —— 明确不走套壳浏览器路线。
-3. **Tier 3 — 本地 IDE / ADE / CLI**：`Cursor`、`Mira`、`Codex`、`Antigravity`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB`、`Cline` 接入统一 21 工具 `/mcp` 目录与跨机 P2P / 出站中继平面。
+3. **Tier 3 — 本地 IDE / ADE / CLI**：`Cursor`、`Codex`、`Antigravity`、`Trae`、`Qoder`、`T3 Code`、`BB`、`Cline` 接入统一 21 工具 `/mcp` 目录与跨机 P2P / 出站中继平面。
 
 - **最大化 Token 价值**：游标 `task_events` 配合一步复合快照 `mmmux_inspect`、`[mmmux wake]` 主动唤醒以及 NSH 工作台原地点击解阻塞，省去一半以上主对话步数与 Token 消耗。
 

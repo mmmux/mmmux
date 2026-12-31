@@ -4,11 +4,11 @@
   "server_version_pin": "26.1228.31",
   "entrypoint": "SKILL.md",
   "sha256": {
-    "SKILL.md": "af0a2cb636577757f3307a1885708662b76dbd03c3d72ec73801ecc1be760911",
-    "references/bootstrap-and-self-optimization.md": "2d6edb9f01d591db4f008ff7c1934e9cadfab00a866a84a52877b6ac792019c5",
+    "SKILL.md": "7bd20e4b639910f296f27a55c08ddb3630305c94626927355738876b0ab3a384",
+    "references/bootstrap-and-self-optimization.md": "c2dc39161052bb20ce668eb899ac95cb3cc5d57a9852110caa32fdd0824efaad",
     "references/middleware-backends.md": "b5cfd1a37f7c558307db342ba5d57ae87394bc7f724859f499e38125f4de5c60",
     "references/orchestration-protocol.md": "7386612b0cc520cf9a85f6528ed7484fa7653da4904e09be329e450a9455f4dc",
-    "references/upper-clients-and-mcp.md": "bd771ab39fe1af0326f9ace4834cc6765c621b8154243982ea5635dc574af7f4",
+    "references/upper-clients-and-mcp.md": "2b46415a499e972c1d22206ef8207914274310b3b7ce48b6b1f196456de573dd",
     "references/delegation-policy-templates.md": "94075734376fabd87b78da6cac5946f856d3525e562372170280d0bbc8376e21"
   }
 }

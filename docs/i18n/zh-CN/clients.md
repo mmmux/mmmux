@@ -45,25 +45,18 @@
 - **最大化订阅与本地算力价值**：游标 `task_events` 配合一步复合快照 `mmmux_inspect`，将选项/审批阻塞交由 NSH 监工台原地处理，并通过 `final_excerpt` 优先的紧凑摘要省下超过一半的主对话步数与 Token。
 - **不走套壳浏览器路线**：普通网页聊天（`ChatGPT 网页版`、`Gemini 网页版`、`DeepSeek`、`Doubao`（豆包））留在原生浏览器标签页由 Engine 2 MV3 `26.1228.22` 扩展桥接（默认 `SemiAutoDraft` 或严格空闲 `AutoSendWhenIdle`）；本地 IDE（`Cursor`、`Mira`、`Antigravity`、`Trae`、`Qoder`、`Orca`、`T3 Code`、`BB`、`Cline`）共享同一 `mmmuxd` 三级安全护栏与零重放去重平面。
 
-## 4. 与 Mira / Orca / Cursor 等本地重客户端的组合范式
+## 4. 从对话打开子任务现场
 
-如果你长期只在单台工作站上使用 `hc`（`herdr-core`）搭配 `Mira`、`Orca` 或 `Cursor` 等重客户端，**单机场景并不一定需要 `mmmux`**。下表诚实对比单机 `Mira + hc` 与 `Mira + mmmux + hc` 的边界与增量价值：
+以 Mira、Orca 等客户端为例，先将可配置的子任务交给 mmmux，通过 hc 启动。仅在客户端内部执行的子代理需要客户端提供接入点。
 
-| 对比维度 | 单机 `Mira + hc` | `Mira + mmmux + hc` |
-| --- | --- | --- |
-| **单机终端速度** | 本机 IPC 直连、链路最短——只守着一台机器和一个客户端时已足够 | 增加薄层零信任控制面，保留本机直连速度与 `hc` 无损接管 |
-| **跨 AI 产品接力** | 绑定在 `Mira` 自身会话与本地视图内 | 共享 `SessionGraph`：早手机 Bot 派单 → 午网页 Gemini 审代码 → 晚 `Mira` / `Cursor` / NSH 工作台接管 |
-| **多机细粒度权限隔离** | 往往需要宽泛宿主信任或逐台配置 SSH | 默认只读、细粒度 PAT 目录/工具/设备隔离、`20s → 300s` 审批卡与一键 Kill Switch |
-| **异构无 `hc` 机器纳管** | 依赖每台目标机安装 `hc` | 统一优先级平面（`hc → rex → tmux → mm-native`）：无缝纳管 `tmux` VPS 与零复用器裸机 |
-| **本地 Bot 主动回传** | 需要自写轮询或胶水脚本 | 内置 `mm wake-hook`，在 `blocked` / `done` 跳变时触发本地命令或回环 Webhook（`<= 280B` 脱敏） |
-| **跨机拓扑与全局监工** | 多机视图分散或仅靠桥接窗格拼装 | 明确区分 `direct_enrolled` 与 `bridged_via_hc`（`mm runtime adopt <machine>`），在 NSH `<Window id="main">` 跨机置顶 `Needs input` 雷达 |
+设计示例：同时派出测试和审查任务。展开主任务，选择测试终端查看失败命令，再打开审查会话查看待确认的问题。关闭查看窗口后，工作进程继续运行。已结束任务能查看的内容取决于终端保留的历史。
 
 ### `mmmux` 带来的六项明确增量
 
-1. **跨 AI 产品接力**：换大脑不丢手脚。每次经由任意内核拉起会话都会注入 `MMMUX_SESSION_ID`、`MMMUX_PARENT_SESSION_ID` 与 `MMMUX_SOCKET`，在 `SessionGraph` 中自动沉淀跨入口谱系（无论发起方是手机 Bot、网页 Chat 还是 `Mira` / `Orca` / `Cursor`）。
+1. **按主任务整理**：通过 `SessionGraph` 记录已知的父子关系。其他获授权的入口可以沿着这些关系找到同一子任务。
 2. **多机细粒度权限隔离**：通过细粒度 PAT 限定每个调用方可触达的设备、目录与 MCP 工具范围，配合 `openat(O_DIRECTORY | O_NOFOLLOW)`、`env_clear()` 与单调 `(daemon_instance_id, kill_switch_epoch)` Kill Switch。
 3. **异构无 `hc` 机器统一纳管**：装有 `rex`、`tmux` 或零外部复用器（`mm-native`）的机器会与 `hc` 节点一起进入同一雷达，共享一致的 `mmmux_inspect`、`mm ls`、`mm send`、`mm wait` 工作流。
-4. **`mm wake-hook` 主动回传**：构建在 `mmmuxd.sock` `graph.subscribe` 与本地回环 SSE（`/v2/events/stream`，支持 `Last-Event-ID` 无损续传）之上；一旦会话跳变至 `blocked` 或 `done`，按 `(event_id, hook_id)` 去重并以 `<= 280B` 脱敏载荷回调本地命令或回环 Webhook，自动唤醒 `Mira` / `OrcaBot` 而无需空转轮询。
+4. **本地回调**：通过 `mm wake-hook` 将阻塞或完成事件投递到本地命令或回环 Webhook。客户端负责关联原话题。
 5. **跨机拓扑融合（`direct_enrolled` vs `bridged_via_hc`）**：`mmmux_inspect`、`SessionGraph` 与 NSH 显式标注远端节点模式：
    - `direct_enrolled`：目标机运行独立注册的 `mmmuxd`（`computer="<device>"`），具备完整沙箱、PAT 与 Kill Switch 强制边界。
    - `bridged_via_hc`：通过本机 `hc` 桥接可达的远端主机（`target="<machine>/<pane>"`）。执行 `mm runtime adopt <machine>` 即可一键引导升级为 `direct_enrolled`，消除双网络割裂。

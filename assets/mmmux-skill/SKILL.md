@@ -12,7 +12,7 @@ description: Unified mmmux middleware orchestration skill for Run / Task / Dispa
 
 - **MCP start**: Call `mmmux_skill(action="load")` once on complex or multi-machine tasks, then run `mmmux_devices` to inspect online computers, `guard_mode` (`read_only` | `sandbox` | `full_access`), and `kill_switch`.
 - **Local CLI health**: `mm --version && mm status --json && mm computers --json && mm native-host status --json`.
-- **Client onboarding**: Run `mm mcp --print-config` for ready-to-use Claude Code, Codex, Cursor, Mira, and remote OAuth (`https://app.mmmux.com/mcp`) templates. Scope PATs to least privilege (`allowed_devices`, `allowed_tools`, `allowed_workspace_prefixes`).
+- **Client onboarding**: Run `mm mcp --print-config` for ready-to-use Claude Code, Codex, Cursor, and remote OAuth (`https://app.mmmux.com/mcp`) templates. Scope PATs to least privilege (`allowed_devices`, `allowed_tools`, `allowed_workspace_prefixes`).
 
 ## 2. Middleware Mental Model & Multi-Kernel Routing
 
@@ -25,7 +25,7 @@ description: Unified mmmux middleware orchestration skill for Run / Task / Dispa
 ## 3. Upper Client & Tool Passthrough
 
 - **Web Chats & Bots**: Claude, ChatGPT, Gemini, Grok, Perplexity, Grokbot, Muse, ChatGPT-dots, custom Webhooks.
-- **IDE / ADE Clients**: Cursor, Antigravity, Trae, Qoder, Orca, T3 Code, BB.
+- **IDE / ADE Clients**: Cursor, Antigravity, Trae, Qoder, T3 Code, BB.
 - **Passthrough**: Keep user-owned skills and external MCP toolchains unchanged; `mmmux` supplies cross-machine routing, guardrails, and supervision.
 
 ## 4. Run / Task / Dispatch / Decision Gate

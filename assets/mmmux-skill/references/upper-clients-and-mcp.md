@@ -6,7 +6,7 @@
 
 1. **Tier 1 (Recommended Primary) — Autonomous Cloud Agents & Bots**: `Muse`, `GrokBot`, `ChatGPT Dot`, `Gemini Agent` via Engine 1 OAuth 2.1 MCP + signed HMAC Webhook Wake + Desktop Supervisor.
 2. **Tier 2 — Turn-Based Web Chats (No Wrapper Browser)**: `ChatGPT`, `Grok`, `Gemini`, `Perplexity`, `Notion AI`, `DeepSeek`, `Doubao` (plus `Mistral Le Chat`, `Manus`, `Microsoft Copilot Studio`, `Slackbot` in verification) via direct OAuth MCP or Engine 2 Chrome MV3 Extension (`SemiAutoDraft` default / idle-guarded `AutoSendWhenIdle` DOM receipt injection) + Desktop Supervisor.
-3. **Tier 3 — Local IDEs / ADEs / CLIs**: `Cursor`, `Codex`, `Antigravity`, `Trae`, `Qoder`, `Orca`, `T3 Code`, `BB` via Pro 21-Tool surface over local stdio (`mm mcp`) or cross-machine P2P / Relay.
+3. **Tier 3 — Local IDEs / ADEs / CLIs**: `Cursor`, `Codex`, `Antigravity`, `Trae`, `Qoder`, `T3 Code`, `BB` via Pro 21-Tool surface over local stdio (`mm mcp`) or cross-machine P2P / Relay.
 
 ## Quick Onboarding Matrix (`mm mcp --print-config`)
 
@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | Claude Code | `claude mcp add mmmux -- mm mcp --workspace /path/to/repo` | Local stdio, Pro 21 tools by default |
 | Codex CLI | `[mcp_servers.mmmux]` with `command = "mm"`, `args = ["mcp", "--workspace", "/path/to/repo"]` | Local stdio, explicit workspace allowlist |
-| Cursor / Mira | `mcpServers.mmmux` JSON emitted by `mm mcp --print-config` | Add `--profile consumer` for 8-tool compact mode |
+| Local MCP clients | `mcpServers.mmmux` JSON emitted by `mm mcp --print-config` | Add `--profile consumer` for 8-tool compact mode |
 | Remote OAuth / Bots | `https://app.mmmux.com/mcp` | OAuth 2.1 PKCE or scoped PAT (`allowed_devices`, `allowed_tools`, `allowed_workspace_prefixes`) |
 
 ## Token-Value Maximization & User Toolchain Passthrough
