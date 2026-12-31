@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! M1d E2E tests: `mmmuxd serve` production wiring of `SessionKernelRegistry`,
 //! loopback SSE (`local-events.json` 0600 + Bearer token), `[[wake_hooks]]` TOML,
 //! `mm` session CLI IPC delegation, and `handle_supervisor_action_dispatch` -> `MmNativeKernel`.
