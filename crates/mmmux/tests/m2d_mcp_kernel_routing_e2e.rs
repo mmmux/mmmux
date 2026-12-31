@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! M2d E2E tests: zero-`hc` MCP routing across `tmux` and `mm_native`,
 //! `controlled_by` SessionGraph edges without prompt plaintext, multi-kernel
 //! `task_events` / `task_wait`, and exited session `done`/`failed` convergence
