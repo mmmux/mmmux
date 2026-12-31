@@ -351,7 +351,7 @@ function WorkbenchView() {
             attachLabel={t("wbAttach")}
             theme={mode()}
             onSelect={() => workbench.selectedSessionId.set(node.session_id)}
-            onAttach={() => workbench.attachTerminal(node.session_id, false)}
+            onAttach={() => workbench.openWorkerReadOnly(node.session_id)}
           />
         ))}
       </View>
@@ -519,7 +519,7 @@ function WorkbenchView() {
                       attachLabel={t("wbAttach")}
                       theme={mode()}
                       onSelect={() => workbench.selectedSessionId.set(entry.node.session_id)}
-                      onAttach={() => workbench.attachTerminal(entry.node.session_id, false)}
+                      onAttach={() => workbench.openWorkerReadOnly(entry.node.session_id)}
                     />
                   ))}
                 </View>

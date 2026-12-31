@@ -158,6 +158,7 @@ fn sanitize_opt_summary(raw: Option<&str>) -> Option<String> {
 }
 
 const SESSION_GRAPH_SCHEMA_VERSION: u64 = 2;
+#[cfg_attr(any(not(unix), target_env = "musl"), allow(dead_code))]
 const META_SESSION_GRAPH_SCHEMA_VERSION: &str = "session_graph_schema_version";
 
 /// Generate an RFC 9562 UUIDv7 string using `now_ms` + CSPRNG random bits.
@@ -1334,7 +1335,7 @@ mod sqlite_ffi {
                 })
                 .cloned()
                 .collect();
-            out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+            out.sort_by_key(|b| std::cmp::Reverse(b.updated_at_ms));
             Ok(out)
         }
 
@@ -1364,7 +1365,7 @@ mod sqlite_ffi {
                 .filter(|e| edge_kind.is_none_or(|k| e.edge_kind == k))
                 .cloned()
                 .collect();
-            out.sort_by(|a, b| b.last_active_at_ms.cmp(&a.last_active_at_ms));
+            out.sort_by_key(|b| std::cmp::Reverse(b.last_active_at_ms));
             Ok(out)
         }
 
@@ -1413,8 +1414,8 @@ mod sqlite_ffi {
                 .comms
                 .iter()
                 .filter(|c| c.local_seq > since_seq)
-                .cloned()
                 .take(limit.clamp(1, 500))
+                .cloned()
                 .collect())
         }
 

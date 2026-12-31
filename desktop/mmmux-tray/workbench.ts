@@ -193,6 +193,30 @@ export interface SessionTreeEntry {
   parentLabel: string | null;
 }
 
+export interface SessionIdentityFingerprint {
+  session_id: string;
+  native_id: string;
+  created_at_ms: number;
+}
+
+export type UnreachableReason =
+  | "device_offline"
+  | "terminal_unavailable"
+  | "access_denied"
+  | null;
+
+export interface ParentTaskGroup {
+  parentId: string;
+  parentNode: SessionNodeRecord | null;
+  parentClosed: boolean;
+  workers: SessionTreeEntry[];
+}
+
+export interface OrganizedTaskTree {
+  groups: ParentTaskGroup[];
+  unlinked: SessionNodeRecord[];
+}
+
 export interface RadarGroups {
   needsInput: SessionNodeRecord[];
   working: SessionNodeRecord[];
@@ -363,6 +387,144 @@ export function buildSessionGraphTree(
     }
   }
   return result;
+}
+
+/**
+ * Step 2 (Organize): Group delegated workers strictly by explicit `spawned_by` edges.
+ * Never infers ancestry from similar titles, prompts, or working directories; unlinked
+ * sessions remain separately discoverable in `unlinked`. Active children stay reachable
+ * under their parent group even after the parent session is closed or removed.
+ */
+export function groupDelegatedWorkersByParent(
+  nodes: readonly SessionNodeRecord[],
+  edges: readonly SessionEdgeRecord[],
+): OrganizedTaskTree {
+  const byId = new Map<string, SessionNodeRecord>();
+  for (const node of nodes) {
+    byId.set(node.session_id, node);
+  }
+
+  const childrenByParent = new Map<string, string[]>();
+  const parentOf = new Map<string, string>();
+  for (const edge of edges) {
+    if (edge.edge_kind !== "spawned_by") continue;
+    if (!byId.has(edge.to_node_id) || edge.from_node_id === edge.to_node_id) continue;
+    if (!parentOf.has(edge.to_node_id)) {
+      parentOf.set(edge.to_node_id, edge.from_node_id);
+      const list = childrenByParent.get(edge.from_node_id) ?? [];
+      list.push(edge.to_node_id);
+      childrenByParent.set(edge.from_node_id, list);
+    }
+  }
+
+  // Find top-level parent IDs that have at least one delegated child.
+  const topParentIds = new Set<string>();
+  for (const parentId of childrenByParent.keys()) {
+    let cur = parentId;
+    const seen = new Set<string>();
+    while (parentOf.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = parentOf.get(cur)!;
+    }
+    topParentIds.add(cur);
+  }
+
+  const linkedNodeIds = new Set<string>();
+  const groups: ParentTaskGroup[] = [];
+
+  for (const rootParentId of [...topParentIds].sort()) {
+    const parentNode = byId.get(rootParentId) ?? null;
+    if (parentNode) linkedNodeIds.add(parentNode.session_id);
+    const workers: SessionTreeEntry[] = [];
+    const visited = new Set<string>([rootParentId]);
+
+    const walk = (pid: string, depth: number) => {
+      const kids = [...(childrenByParent.get(pid) ?? [])].sort();
+      for (const cid of kids) {
+        if (visited.has(cid)) continue;
+        visited.add(cid);
+        const child = byId.get(cid);
+        if (!child) continue;
+        linkedNodeIds.add(child.session_id);
+        workers.push({
+          node: child,
+          depth,
+          incomingEdgeKind: "spawned_by",
+          parentLabel: pid,
+        });
+        walk(cid, depth + 1);
+      }
+    };
+    walk(rootParentId, 1);
+
+    const parentClosed =
+      parentNode === null
+      || parentNode.lifecycle_state === "ended"
+      || parentNode.lifecycle_state === "destroyed"
+      || parentNode.lifecycle_state === "settled";
+    groups.push({
+      parentId: rootParentId,
+      parentNode,
+      parentClosed,
+      workers,
+    });
+  }
+
+  const unlinked = nodes
+    .filter((n) => !linkedNodeIds.has(n.session_id))
+    .sort((a, b) => b.updated_at_ms - a.updated_at_ms || a.session_id.localeCompare(b.session_id));
+
+  return { groups, unlinked };
+}
+
+/** Step 5: Classify terminal open/reconnect failures into 3 distinct UI states. */
+export function classifyAttachErrorReason(
+  code?: string | null,
+  reason?: string | null,
+): UnreachableReason {
+  const combined = `${code ?? ""} ${reason ?? ""}`.toLowerCase();
+  if (!combined.trim() || combined.includes("detached") || combined.includes("user")) {
+    return null;
+  }
+  if (
+    combined.includes("device_offline")
+    || combined.includes("offline")
+    || combined.includes("unreachable")
+  ) {
+    return "device_offline";
+  }
+  if (
+    combined.includes("access_denied")
+    || combined.includes("denied")
+    || combined.includes("unauthorized")
+    || combined.includes("forbidden")
+    || combined.includes("kill_switch")
+  ) {
+    return "access_denied";
+  }
+  if (
+    combined.includes("terminal_unavailable")
+    || combined.includes("not_found")
+    || combined.includes("expired")
+    || combined.includes("removed")
+    || combined.includes("identity_mismatch")
+    || combined.includes("reused_pane")
+  ) {
+    return "terminal_unavailable";
+  }
+  return "terminal_unavailable";
+}
+
+/** Verify `(session_id, native_id, created_at_ms)` fingerprint to prevent opening a reused pane. */
+export function verifySessionIdentityFingerprint(
+  expected: SessionIdentityFingerprint,
+  actual: Pick<SessionNodeRecord, "session_id" | "native_id" | "created_at_ms">,
+): boolean {
+  return (
+    expected.session_id === actual.session_id
+    && expected.native_id === actual.native_id
+    && expected.created_at_ms === actual.created_at_ms
+  );
 }
 
 export function createEmptyTerminalBuffer(cols = 80, rows = 24): TerminalBuffer {
@@ -674,8 +836,12 @@ export function createWorkbenchStore(port: WorkbenchPort = createNativeWorkbench
   const activeAttachId = signal<string | null>(null);
   const writerLeaseHeld = signal(false);
   const attachStatus = signal<"idle" | "attaching" | "approval_hold" | "open" | "closed">("idle");
+  const unreachableReason = signal<UnreachableReason>(null);
+  const followLiveOutput = signal(true);
+  const highlightedTreeSessionId = signal<string | null>(null);
   const terminalBuffer = signal<TerminalBuffer>(createEmptyTerminalBuffer(80, 24));
   const lastExternalCommand = signal<string | null>(null);
+  const openedFingerprints = new Map<string, SessionIdentityFingerprint>();
 
   let stopAttachStream: (() => void) | null = null;
   let attachGeneration = 0;
@@ -693,6 +859,7 @@ export function createWorkbenchStore(port: WorkbenchPort = createNativeWorkbench
     });
 
   const graphTree = () => buildSessionGraphTree(nodes(), edges());
+  const parentTaskGroups = () => groupDelegatedWorkersByParent(nodes(), edges());
 
   const selectedSession = () => {
     const id = selectedSessionId();
@@ -746,17 +913,50 @@ export function createWorkbenchStore(port: WorkbenchPort = createNativeWorkbench
     stopAttachStream = null;
   }
 
-  function attachTerminal(sessionId: string, readOnly: boolean, cols = 80, rows = 24) {
+  function locateInTree(sessionId: string) {
+    deviceFilter.set("all");
+    kernelFilter.set("all");
+    selectedSessionId.set(sessionId);
+    highlightedTreeSessionId.set(sessionId);
+    centerMode.set("graph");
+  }
+
+  function openWorkerReadOnly(sessionId: string, cols = 80, rows = 24) {
+    attachTerminal(sessionId, true, cols, rows);
+  }
+
+  function attachTerminal(sessionId: string, readOnly = true, cols = 80, rows = 24) {
     stopLocalAttachStream();
     const gen = attachGeneration;
     const node = nodes().find((n) => n.session_id === sessionId);
-    attachedSessionId.set(sessionId);
     selectedSessionId.set(sessionId);
     centerMode.set("terminal");
+    unreachableReason.set(null);
+    error.set(null);
+
+    // Step 5: Verify identity fingerprint `(session_id, native_id, created_at_ms)` on reopen/reconnect.
+    if (node) {
+      const prior = openedFingerprints.get(sessionId);
+      if (prior && !verifySessionIdentityFingerprint(prior, node)) {
+        attachStatus.set("closed");
+        writerLeaseHeld.set(false);
+        unreachableReason.set("terminal_unavailable");
+        error.set("pane_identity_mismatch: underlying terminal was reused or replaced");
+        return;
+      }
+      if (!prior) {
+        openedFingerprints.set(sessionId, {
+          session_id: node.session_id,
+          native_id: node.native_id,
+          created_at_ms: node.created_at_ms,
+        });
+      }
+    }
+
+    attachedSessionId.set(sessionId);
     attachStatus.set("attaching");
     writerLeaseHeld.set(false);
     terminalBuffer.set(createEmptyTerminalBuffer(cols, rows));
-    error.set(null);
 
     stopAttachStream = port.attachPty(
       { session_id: sessionId, device_id: node?.device_id, read_only: readOnly, cols, rows },
@@ -767,6 +967,7 @@ export function createWorkbenchStore(port: WorkbenchPort = createNativeWorkbench
           attachStatus.set("approval_hold");
         } else if (ev.event === "pty_opened") {
           attachStatus.set("open");
+          unreachableReason.set(null);
           writerLeaseHeld.set(Boolean(ev.writer_lease_granted));
         } else if (ev.event === "pty_patch" && ev.patch) {
           terminalBuffer.set(applyDirtyRowPatch(terminalBuffer(), ev.patch));
@@ -774,11 +975,20 @@ export function createWorkbenchStore(port: WorkbenchPort = createNativeWorkbench
           attachStatus.set("closed");
           writerLeaseHeld.set(false);
           activeAttachId.set(null);
+          const classified = classifyAttachErrorReason(ev.code, ev.reason);
+          if (classified) {
+            unreachableReason.set(classified);
+            error.set(`${classified}: ${ev.reason ?? ev.code ?? "unavailable"}`);
+          }
         }
       },
       (err) => {
         if (gen !== attachGeneration) return;
-        if (err) error.set(err.message);
+        if (err) {
+          const classified = classifyAttachErrorReason(err.message, err.message);
+          unreachableReason.set(classified);
+          error.set(err.message);
+        }
         writerLeaseHeld.set(false);
         activeAttachId.set(null);
         if (attachStatus() !== "closed") attachStatus.set("idle");
@@ -875,15 +1085,21 @@ export function createWorkbenchStore(port: WorkbenchPort = createNativeWorkbench
     activeAttachId,
     writerLeaseHeld,
     attachStatus,
+    unreachableReason,
+    followLiveOutput,
+    highlightedTreeSessionId,
     terminalBuffer,
     lastExternalCommand,
     deviceIds,
     radarGroups,
     graphTree,
+    parentTaskGroups,
     selectedSession,
     selectedSessionEdges,
     refresh,
     actOnSession,
+    locateInTree,
+    openWorkerReadOnly,
     attachTerminal,
     acquireWriterLease,
     releaseWriterLease,
