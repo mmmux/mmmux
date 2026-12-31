@@ -36,7 +36,7 @@
 | Entry Tier | Representative Surfaces | Best For | Typical Workflow |
 | --- | --- | --- | --- |
 | **Tier 1 · Personal Bots**<br>*(Long-running delegation)* | `Muse`, `GrokBot`, `ChatGPT Dot`, `Gemini Agent` | Solo builders, tech leads, and multi-machine operators delegating end-to-end goals | Dispatch multi-repo work from mobile or web and receive signed HMAC `[mmmux wake]` receipts on completion or blocker — backed by native approval cards and a global Kill Switch |
-| **Tier 2 · Conversational Chats**<br>*(Zero new apps, real browser tabs)* | `ChatGPT`, `Grok`, `Gemini`, `Perplexity`, `Notion AI`, `DeepSeek`, `Doubao` | Everyday subscribers, writers, analysts, and researchers — **explicitly no wrapper browser** | Connect via native OAuth 2.1 MCP or the Chrome MV3 `26.1228.37` extension bridge (`SemiAutoDraft` default / idle-guarded `AutoSendWhenIdle`); start read-only and hot-unlock writes in the same chat |
+| **Tier 2 · Conversational Chats**<br>*(Zero new apps, real browser tabs)* | `ChatGPT`, `Grok`, `Gemini`, `Perplexity`, `Notion AI`, `DeepSeek`, `Doubao` | Everyday subscribers, writers, analysts, and researchers — **explicitly no wrapper browser** | Connect via native OAuth 2.1 MCP or the Chrome MV3 `26.1228.38` extension bridge (`SemiAutoDraft` default / idle-guarded `AutoSendWhenIdle`); start read-only and hot-unlock writes in the same chat |
 | **Tier 3 · Coding ADEs**<br>*(Coding home with cross-machine reach)* | `Cursor`, `Antigravity`, `Codex`, `Trae`, `Qoder`, `T3 Code`, `BB`, `Cline` | Engineers working across multiple computers, build boxes, and parallel worktrees | Connect to the unified `/mcp` endpoint (24-tool catalog) while passing user-owned Skills and external MCP servers through unchanged; coordinate `hc`, `rex`, `tmux`, or `mm-native` across machines |
 
 > **History Relay & Status Grouping**: `mmmux` relays task history across connected entries and organizes parallel sessions under **`Needs input` (pinned first) / `Working` / `Done`**. Relay scope strictly follows verified connected entries — we never overclaim automatic full-history synchronization across every third-party platform.
@@ -75,7 +75,7 @@
 ## Supported Clients & Honest Verification Matrix
 
 - **Direct Connect (OAuth 2.1 / Remote MCP — `Verified`)**: `ChatGPT` *(Pro/Business/Enterprise/Desktop; custom MCP & write actions depend on plan and workspace policy)*, `Grok` *(plan & regional limits apply)*, `Perplexity` *(plan & client limits apply)*, `Notion AI` *(workspace plan & admin policy apply)*, `Gemini Enterprise` *(org plan & regional limits apply)*, `Cursor`.
-- **Browser Extension Bridge (Chrome MV3 `26.1228.37` — `Verified`)**: `ChatGPT Web` *(including Free/Plus)*, `Gemini Web`, `DeepSeek`, `Doubao` — stays in native browser tabs with zero wrapper browser.
+- **Browser Extension Bridge (Chrome MV3 `26.1228.38` — `Verified`)**: `ChatGPT Web` *(including Free/Plus)*, `Gemini Web`, `DeepSeek`, `Doubao` — stays in native browser tabs with zero wrapper browser.
 - **MCP Connectors (`Verification In Progress`)**: `Mistral Le Chat`, `Manus`, `Microsoft Copilot Studio`, `Slackbot`.
 - **Personal Bots & Additional Coding ADEs (`Verification In Progress`)**: `Muse`, `GrokBot`, `ChatGPT Dot`, `Gemini Agent`, `Antigravity`, `Codex`, `Trae`, `Qoder`, `T3 Code`, `BB`, `Cline` *(see [Clients & ADEs](docs/i18n/en/clients.md))*.
 

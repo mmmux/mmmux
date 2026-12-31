@@ -269,9 +269,35 @@ pub fn redact_terminal_tail(raw: &str, max_lines: usize, max_bytes: usize) -> St
     format!("...\n{}", &joined[start_idx..])
 }
 
+fn is_tui_footer_chrome(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("› ask codex")
+        || lower.starts_with("> ask codex")
+        || lower.starts_with("← for agents")
+        || lower.starts_with("? for shortcuts")
+        || lower.contains("? for shortcuts")
+        || lower.contains("f2 to view")
+        || lower.contains("routing group ")
+        || lower.contains("bypass permissions")
+        || lower.contains("esc to interrupt")
+        || lower.starts_with("⎿ tip:")
+        || lower.starts_with("└ tip:")
+        || lower.starts_with("tip:")
+        || lower.contains("context left")
+        || (lower.contains(" · ")
+            && (lower.starts_with("gpt-")
+                || lower.starts_with("claude ")
+                || lower.starts_with("gemini ")
+                || lower.starts_with("grok ")))
+}
+
 /// Extract up to the last 3 meaningful (alphanumeric-containing) lines from
-/// raw terminal output, strip ANSI sequences, redact secrets, and truncate to
-/// `<= MAX_EXTERNAL_AI_SUMMARY_BYTES` (280 bytes).
+/// raw terminal output, strip ANSI sequences, filter Coding Agent TUI footer
+/// chrome, redact secrets, and truncate to `<= MAX_EXTERNAL_AI_SUMMARY_BYTES` (280 bytes).
 pub fn extract_meaningful_tail_snippet(raw: &str) -> Option<String> {
     let no_ansi = strip_ansi_sequences(raw);
     let normalized = no_ansi.replace("\r\n", "\n").replace('\r', "\n");
@@ -284,8 +310,18 @@ pub fn extract_meaningful_tail_snippet(raw: &str) -> Option<String> {
     if meaningful.is_empty() {
         return None;
     }
-    let start = meaningful.len().saturating_sub(3);
-    let joined = meaningful[start..].join(" | ");
+    let filtered: Vec<&str> = meaningful
+        .iter()
+        .copied()
+        .filter(|line| !is_tui_footer_chrome(line))
+        .collect();
+    let pool = if filtered.is_empty() {
+        &meaningful
+    } else {
+        &filtered
+    };
+    let start = pool.len().saturating_sub(3);
+    let joined = pool[start..].join(" | ");
     let (redacted, _) = redact_and_truncate_summary(&joined);
     if redacted.trim().is_empty() {
         None
@@ -363,5 +399,36 @@ mod tests {
         assert!(snippet.contains("waiting for user input"));
         assert!(snippet.len() <= MAX_EXTERNAL_AI_SUMMARY_BYTES);
         assert!(extract_meaningful_tail_snippet("────\n   \n\x1b[31m...\x1b[0m").is_none());
+    }
+
+    #[test]
+    fn extract_meaningful_tail_snippet_filters_codex_and_claude_tui_footers() {
+        let codex_tail = concat!(
+            "• Ran cargo test --workspace\n",
+            "M7E_CLEAN_ANSWER_OK\n",
+            "  └ Tip: Press ⌥. to increase reasoning effort or ⌥, to decrease it.\n",
+            "\n",
+            "› Ask Codex to do anything\n",
+            "\n",
+            "  GPT-6.2 Sol · routing group high · /private/tmp\n",
+            "  ← for agents · ? for shortcuts ⚠ 4 warnings · f2 to view\n"
+        );
+        let snippet = extract_meaningful_tail_snippet(codex_tail).expect("codex snippet");
+        assert!(snippet.contains("M7E_CLEAN_ANSWER_OK"), "got: {snippet}");
+        assert!(!snippet.contains("routing group"), "got: {snippet}");
+        assert!(!snippet.contains("f2 to view"), "got: {snippet}");
+        assert!(!snippet.contains("Ask Codex"), "got: {snippet}");
+
+        let claude_tail = concat!(
+            "All 42 tests passed.\n",
+            "⎿ Tip: Use /compact to free context\n",
+            "⏵⏵ bypass permissions on · 78% context left · esc to interrupt\n"
+        );
+        let c_snip = extract_meaningful_tail_snippet(claude_tail).expect("claude snippet");
+        assert_eq!(c_snip, "All 42 tests passed.");
+
+        // Fallback if all lines are TUI chrome so we never drop non-empty output unexpectedly.
+        let chrome_only = "› Ask Codex to do anything\n  ← for agents · ? for shortcuts\n";
+        assert!(extract_meaningful_tail_snippet(chrome_only).is_some());
     }
 }

@@ -1,6 +1,6 @@
 # CLI Reference
 
-All entrypoints resolve from one binary via `argv[0]` as defined in [`brand.toml`](../../../brand.toml) using CalVer `YY.MDD.BUILD` (`26.1228.37`).
+All entrypoints resolve from one binary via `argv[0]` as defined in [`brand.toml`](../../../brand.toml) using CalVer `YY.MDD.BUILD` (`26.1228.38`).
 
 ## 1. Daily Commands (`mm` / `mmmux`)
 
@@ -27,7 +27,7 @@ mm doctor
 mm service status
 ```
 
-All three entrypoints (`mm`, `mmmux`, `mmmuxd`) dispatch directly to the unified `26.1228.37` runtime.
+All three entrypoints (`mm`, `mmmux`, `mmmuxd`) dispatch directly to the unified `26.1228.38` runtime.
 
 ## 3. Multi-Kernel & Zero-Multiplexer Fallback CLI Trees (M1 / M2 Spec)
 
