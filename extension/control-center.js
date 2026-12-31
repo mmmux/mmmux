@@ -523,8 +523,8 @@ function renderPageContext(state) {
       });
     } else if (diag?.connector?.ok === false && diag.connector.reason === "connector-masked-by-notebook") {
       helpText = t("cc_page_diag_connector_masked_by_notebook");
-    } else if (diag?.connector?.ok === false
-      && (diag.connector.reason === "notebook-context-blocks-connector" || diag.connector.notebookLocked === true)) {
+    } else if (diag?.connector?.notebookLocked === true
+      || (diag?.connector?.ok === false && diag.connector.reason === "notebook-context-blocks-connector")) {
       helpText = t("cc_page_diag_notebook_locked");
     } else if (diag?.lastWake?.ok === false) {
       helpText = t("cc_page_diag_wake_failed", {

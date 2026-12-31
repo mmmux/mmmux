@@ -2558,8 +2558,26 @@ test("user sees Notebook mode blocking hint when Gemini is in a Notebook route o
   chatRt.root.appendChild(nbPanel);
   assert.equal(chatRt.adapter.isNotebookContextActive(), true);
 
-  // 4. Control Center rendering and locales.
+  // 3b. Active sidebar Notebook link on /u/1/app/<id> -> true; inactive link or generic promo button -> false.
+  const boundChatRt = loadGeminiRuntime({ url: "https://gemini.google.com/u/1/app/cf27d19e03a95aff" });
+  boundChatRt.adapter.elementVisible = () => true;
+  const promoBtn = makeNode({ tag: "button", attrs: { "aria-label": "Try Gemini Notebook" } });
+  const nav = makeNode({ tag: "nav", attrs: { "aria-label": "Notebooks" } });
+  const inactiveNbLink = makeNode({ tag: "a", attrs: { href: "/notebook/3df8f10c-1234", "aria-label": "MMmux" } });
+  nav.appendChild(inactiveNbLink);
+  boundChatRt.root.appendChild(promoBtn);
+  boundChatRt.root.appendChild(nav);
+  assert.equal(boundChatRt.adapter.isNotebookContextActive(), false);
+  const activeNbLink = makeNode({
+    tag: "a",
+    attrs: { href: "/notebook/3df8f10c-1234", "aria-current": "page", "aria-label": "MMmux" },
+  });
+  nav.appendChild(activeNbLink);
+  assert.equal(boundChatRt.adapter.isNotebookContextActive(), true);
+
+  // 4. Control Center rendering and locales (including proactive warning when notebookLocked is true).
   const ccSource = readFileSync(new URL("../extension/control-center.js", import.meta.url), "utf8");
+  assert.match(ccSource, /notebookLocked === true/);
   assert.match(ccSource, /notebook-context-blocks-connector/);
   assert.match(ccSource, /cc_page_diag_notebook_locked/);
   for (const lang of ["en", "zh", "ja"]) {

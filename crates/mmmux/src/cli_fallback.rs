@@ -401,14 +401,26 @@ fn is_safe_machine_name(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+fn version_probe_arg_for_binary(bin_path: &Path) -> &'static str {
+    let stem = bin_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if stem.eq_ignore_ascii_case("tmux") {
+        "-V"
+    } else {
+        "--version"
+    }
+}
+
 fn probe_binary_version(bin_path: &Path) -> Option<String> {
     let out = Command::new(bin_path)
-        .arg("--version")
+        .arg(version_probe_arg_for_binary(bin_path))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let text = if !out.stdout.is_empty() {
         String::from_utf8_lossy(&out.stdout)
     } else {
@@ -3608,5 +3620,21 @@ mod doctor_connection_tests {
         assert!(!direct_diag.downgraded);
         assert!(direct_diag.downgrade_reasons.is_empty());
         assert!(direct_diag.warnings.is_empty());
+    }
+
+    #[test]
+    fn version_probe_arg_uses_dash_v_for_tmux() {
+        assert_eq!(
+            version_probe_arg_for_binary(Path::new("/opt/homebrew/bin/tmux")),
+            "-V"
+        );
+        assert_eq!(
+            version_probe_arg_for_binary(Path::new("/usr/local/bin/hc")),
+            "--version"
+        );
+        assert_eq!(
+            version_probe_arg_for_binary(Path::new("/usr/local/bin/rex")),
+            "--version"
+        );
     }
 }
