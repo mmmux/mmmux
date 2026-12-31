@@ -19,7 +19,7 @@
 
 ## 4. Chrome 扩展权限披露
 
-可选 Chrome MV3 `26.1228.36` 扩展仅声明侧边栏控制中心、本地 Native IPC 回退与受控 WebChat 标签页路由所需的最小权限：
+可选 Chrome MV3 `26.1228.37` 扩展仅声明侧边栏控制中心、本地 Native IPC 回退与受控 WebChat 标签页路由所需的最小权限：
 
 - `storage`：保存扩展配置、端点模式与本地会话状态。
 - `scripting`：在受支持的 WebChat 源站上注入并协调内容脚本。

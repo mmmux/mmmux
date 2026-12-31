@@ -7763,10 +7763,14 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
     for (raw_term, prev_status) in snap.terminals.iter().zip(prev_statuses) {
         let mut t = raw_term.clone();
         let (status, confidence) = HcCliAdapter::map_status(t.status.as_deref());
-        let is_summary_transition = matches!(
+        let is_working_to_idle_done = prev_status == Some(TaskExecutionStatus::Working)
+            && status == TaskExecutionStatus::Idle
+            && !is_shell_agent(t.agent.as_deref());
+        let is_summary_transition = (matches!(
             status,
             TaskExecutionStatus::Blocked | TaskExecutionStatus::Done | TaskExecutionStatus::Failed
-        ) && prev_status != Some(status);
+        ) && prev_status != Some(status))
+            || is_working_to_idle_done;
 
         let mut tail_snippet: Option<String> = None;
         let mut git_tag: Option<String> = None;
@@ -7793,6 +7797,7 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
                 TaskExecutionStatus::Blocked => !has_msg,
                 TaskExecutionStatus::Done => !has_msg && git_tag.is_none(),
                 TaskExecutionStatus::Failed => !has_msg,
+                TaskExecutionStatus::Idle if is_working_to_idle_done => !has_msg,
                 _ => false,
             };
             if need_tail && let Ok(raw_tail) = hc.read_tail(&t.address, 15) {
@@ -7801,8 +7806,17 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
             }
         }
 
-        let summary =
-            compose_hc_transition_summary(status, &t, tail_snippet.as_deref(), git_tag.as_deref());
+        let summary_status = if is_working_to_idle_done {
+            TaskExecutionStatus::Done
+        } else {
+            status
+        };
+        let summary = compose_hc_transition_summary(
+            summary_status,
+            &t,
+            tail_snippet.as_deref(),
+            git_tag.as_deref(),
+        );
         prepared.push((t, status, confidence, summary));
     }
 
@@ -18379,7 +18393,7 @@ mod tests {
             let tui_v: Value = loop {
                 let raw = rx.next().await.unwrap().unwrap().into_text().unwrap();
                 let v: Value = serde_json::from_str(&raw).unwrap();
-                if v.get("kind").and_then(Value::as_str) == Some("task_events_uplift_v2") {
+                if v.get("result").is_none() {
                     continue;
                 }
                 break v;
