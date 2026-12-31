@@ -90,6 +90,8 @@ async fn doctor_and_runtime_work_without_external_multiplexers() {
     fs::create_dir_all(&fake_bin).unwrap();
     let marker = fx.root.join("brew-ran");
     let brew_path = fake_bin.join("brew");
+    #[cfg(not(unix))]
+    let _ = &brew_path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
