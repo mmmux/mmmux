@@ -1,4 +1,5 @@
-import { Animated, Scroll, Text, View, createAnimatedValue, createMotion, effect, reduceMotion, signal } from "nsh";
+import { Animated, Text, View, createAnimatedValue, createMotion, effect, reduceMotion, signal } from "nsh";
+import { translate, type Language } from "./i18n";
 import type { ApprovalDecisionWire, PendingApproval, TrayTask } from "./state";
 import { approvalAmber, motionTokens, neutralTokens } from "./ui/tokens";
 
@@ -99,6 +100,7 @@ const colors = stops.map(t => "oklab(" + from.map((c, i) => (c + (to[i] - c) * t
 
 export function ApprovalCard(props: {
   row: PendingApproval; machine: string; focused: boolean; paused: boolean; busy: boolean;
+  language: Language;
   decide(decision: ApprovalDecisionWire, id: string): void;
 }) {
   const now = signal(Math.floor(Date.now() / 1000));
@@ -136,8 +138,9 @@ export function ApprovalCard(props: {
     const disabled = () => props.busy || countdown().seconds === 0 || (value !== "Deny" && props.paused)
       || (value === "TrustFolderSession" && !props.row.targetFolder);
     return <View role="button" onPress={() => { if (!disabled()) props.decide(value, props.row.approvalId); }}
-      class="flex-1 rounded-md bg-secondary px-2 py-3 items-center" style={{ minHeight: 48, opacity: disabled() ? 0.48 : 1 }}>
-      <Text class="text-xs font-medium text-foreground">{label}</Text>
+      class="rounded-md bg-secondary px-3 py-3 items-center justify-center"
+      style={{ minHeight: 48, width: "max-content", flexShrink: 0, opacity: disabled() ? 0.48 : 1 }}>
+      <Text class="text-xs font-medium text-foreground" style={{ numberOfLines: 1 }}>{label}</Text>
     </View>;
   }
   return <View class="rounded-xl border bg-card p-3 gap-2" style={{ ...motion.style, borderColor: approvalAmber, borderLeftWidth: props.focused ? 4 : 2 }}>
@@ -149,25 +152,31 @@ export function ApprovalCard(props: {
     </View>
     <Text class="text-sm font-semibold text-foreground">{labels[props.row.tool] ?? "Review tool request"}</Text>
     {props.row.targetFolder ? <Text class="text-xs text-muted-foreground">{props.row.targetFolder}</Text> : null}
-    <View class="flex-row gap-2">{decision("Allow Once", "AllowOnce")}{decision("Trust Folder", "TrustFolderSession")}{decision("Deny", "Deny")}</View>
+    <View class="flex-row gap-2 flex-wrap">
+      {decision(translate(props.language, "approvalAllowOnce"), "AllowOnce")}
+      {decision(translate(props.language, "approvalTrustFolder"), "TrustFolderSession")}
+      {decision(translate(props.language, "approvalDeny"), "Deny")}
+    </View>
+    {props.row.targetFolder ? <Text class="text-xs text-muted-foreground">{translate(props.language, "approvalTrustScope")}</Text> : null}
   </View>;
 }
 
 export function ApprovalPanel(props: {
   pending: PendingApproval[]; settled: PendingApproval[]; tasks: TrayTask[]; trusted: string[];
   focused: string | null; paused: boolean; busy: boolean; machine(id?: string): string; notices: NoticeRouter;
+  language: Language;
   decide(decision: ApprovalDecisionWire, id: string): void; revoke(): void;
 }) {
   const groups = () => queueGroups(props.tasks);
   const muteVersion = signal(0);
   const rows = () => [...props.pending].sort((a, b) => Number(b.approvalId === props.focused) - Number(a.approvalId === props.focused));
   const taskLabel = (item: TrayTask, fallback: string) => props.machine(item.device_id) + " · " + (item.summary ?? fallback);
-  return <Scroll class="flex-1">
+  return (
     <View class="gap-3 pb-3">
       <Text class="text-sm font-semibold text-foreground">Needs input</Text>
       {props.focused && !props.pending.some(item => item.approvalId === props.focused) ? <Text class="text-xs text-muted-foreground">This approval is no longer pending.</Text> : null}
       {rows().length ? rows().map(row => <ApprovalCard row={row} machine={props.machine(row.deviceId)}
-        focused={props.focused === row.approvalId} paused={props.paused} busy={props.busy} decide={props.decide} />)
+        focused={props.focused === row.approvalId} paused={props.paused} busy={props.busy} language={props.language} decide={props.decide} />)
         : <Text class="text-xs text-muted-foreground">No approvals waiting</Text>}
       {groups().waiting.map(item => <Text class="text-xs text-foreground">{taskLabel(item, "Task needs input")}</Text>)}
       <Text class="text-sm font-semibold text-foreground">Working</Text>
@@ -192,5 +201,5 @@ export function ApprovalPanel(props: {
         <Text class="text-xs text-foreground">Revoke all trust</Text>
       </View> : <Text class="text-xs text-muted-foreground">No session folders trusted</Text>}
     </View>
-  </Scroll>;
+  );
 }

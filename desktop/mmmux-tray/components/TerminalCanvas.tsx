@@ -1,6 +1,7 @@
 import { Canvas, Text, View, signal, type CanvasRenderingContext2D, type CanvasSize, type KeyEvent } from "nsh";
 import { Input } from "nsh/base";
-import { Badge, Button, Card } from "../ui/components";
+import type { Language } from "../i18n";
+import { Badge, Button, Card, SessionStatusBadge } from "../ui/components";
 import { neutralTokens, type ThemeMode } from "../ui/tokens";
 import {
   encodeKeyEventToTerminalBytes,
@@ -23,6 +24,7 @@ export interface TerminalCanvasProps {
   writerLeaseHeld: boolean;
   lastExternalCommand?: string | null;
   theme: ThemeMode;
+  language: Language;
   labels: {
     title: string;
     leaseWriter: string;
@@ -135,11 +137,11 @@ export function TerminalCanvas(props: TerminalCanvasProps) {
     <Card surface="default" padding="sm" theme={mode()}>
       <View class="gap-2.5">
         <View class="flex-row justify-between items-center gap-2 flex-wrap">
-          <View class="flex-row items-center gap-1.5 flex-wrap">
+          <View class="flex-1 flex-row items-center gap-1.5 flex-wrap" style={{ minWidth: 120, flexShrink: 1 }}>
             <Text class="text-xs font-semibold" style={{ color: t().textPrimary }}>
               {props.labels.title}
             </Text>
-            <Badge label={props.sessionId} tone="neutral" mono theme={mode()} />
+            <Badge label={props.sessionId} tone="neutral" mono singleLine theme={mode()} />
             <Badge label={props.kernel} tone="neutral" mono theme={mode()} />
             <Badge label={enrollmentLabel()} tone="neutral" mono theme={mode()} />
             <Badge
@@ -155,29 +157,21 @@ export function TerminalCanvas(props: TerminalCanvasProps) {
               theme={mode()}
             />
             {props.buffer.osc7501 ? (
-              <Badge
-                label={props.buffer.osc7501.status}
-                tone={
-                  props.buffer.osc7501.status === "blocked"
-                    ? "blocked"
-                    : props.buffer.osc7501.status === "working"
-                      ? "working"
-                      : props.buffer.osc7501.status === "done"
-                        ? "done"
-                        : "neutral"
-                }
-                dot
+              <SessionStatusBadge
+                status={props.buffer.osc7501.status}
+                language={props.language}
                 theme={mode()}
               />
             ) : null}
           </View>
 
-          <View class="flex-row items-center gap-1.5 flex-wrap">
+          <View class="flex-row items-center gap-1.5 flex-wrap" style={{ flexShrink: 0, maxWidth: "100%" }}>
             {props.writerLeaseHeld ? (
               <Button
                 label={props.labels.releaseLease}
                 variant="secondary"
                 size="sm"
+                singleLine
                 theme={mode()}
                 onPress={props.onReleaseLease}
               />
@@ -186,6 +180,7 @@ export function TerminalCanvas(props: TerminalCanvasProps) {
                 label={props.labels.acquireLease}
                 variant="primary"
                 size="sm"
+                singleLine
                 theme={mode()}
                 onPress={props.onAcquireLease}
               />
@@ -194,6 +189,7 @@ export function TerminalCanvas(props: TerminalCanvasProps) {
               label={props.labels.detach}
               variant="ghost"
               size="sm"
+              singleLine
               theme={mode()}
               onPress={props.onDetach}
             />
@@ -201,6 +197,7 @@ export function TerminalCanvas(props: TerminalCanvasProps) {
               label={props.labels.openExternal}
               variant="secondary"
               size="sm"
+              singleLine
               theme={mode()}
               onPress={props.onOpenExternal}
             />

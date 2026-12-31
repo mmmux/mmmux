@@ -288,7 +288,7 @@ test("main workbench window renders radar, SessionGraph, approvals, and terminal
   expect(app.texts()).toContain("结构化纠偏 / 指令派发");
   await app.press("真终端");
   expect(app.texts()).toContain("终端逃生舱");
-  expect(app.texts()).toContain("外部原生终端");
+  expect(app.texts()).toContain("外部终端打开");
   expect(app.texts()).toContain("获取写租约");
   expect(app.texts()).toContain("Relay WSS");
   expect(app.texts()).toContain("-- ms");

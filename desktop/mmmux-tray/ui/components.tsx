@@ -1,6 +1,7 @@
 import { Text, View } from "nsh";
 import { Button as BaseButton, Switch as BaseSwitch } from "nsh/base";
 import type { JSX } from "nsh";
+import { translate, type Language, type MessageKey } from "../i18n";
 import { neutralTokens, type ThemeMode } from "./tokens";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
@@ -19,6 +20,8 @@ export interface ButtonProps {
   disabled?: boolean;
   theme?: ThemeMode;
   minHeight?: number;
+  horizontalPadding?: number;
+  singleLine?: boolean;
   accessibilityLabel?: string;
   testID?: string;
 }
@@ -87,6 +90,9 @@ export function Button(props: ButtonProps) {
       }
       style={{
         minHeight: props.minHeight ?? (size() === "sm" ? 32 : 42),
+        paddingHorizontal: props.horizontalPadding,
+        width: props.singleLine ? "max-content" : undefined,
+        flexShrink: props.singleLine ? 0 : undefined,
         backgroundColor: bg(),
         borderColor: borderColor(),
         borderWidth: 1,
@@ -95,7 +101,7 @@ export function Button(props: ButtonProps) {
     >
       <Text
         class={size() === "sm" ? "text-xs font-semibold" : "text-sm font-semibold"}
-        style={{ color: fg() }}
+        style={{ color: fg(), numberOfLines: props.singleLine ? 1 : undefined }}
       >
         {props.loading ? `${props.label}…` : props.label}
       </Text>
@@ -220,6 +226,7 @@ export interface BadgeProps {
   tone?: BadgeTone;
   dot?: boolean;
   mono?: boolean;
+  singleLine?: boolean;
   theme?: ThemeMode;
   testID?: string;
 }
@@ -250,7 +257,7 @@ export function Badge(props: BadgeProps) {
     <View
       testID={props.testID}
       class="flex-row items-center gap-1.5 rounded-full px-2 py-0.5"
-      style={{ backgroundColor: colors().bg }}
+      style={{ backgroundColor: colors().bg, maxWidth: props.singleLine ? "100%" : undefined }}
     >
       {props.dot ? (
         <View
@@ -260,7 +267,7 @@ export function Badge(props: BadgeProps) {
       ) : null}
       <Text
         class={props.mono ? "font-mono text-xs font-medium" : "text-xs font-medium"}
-        style={{ color: colors().fg }}
+        style={{ color: colors().fg, numberOfLines: props.singleLine ? 1 : undefined, flexShrink: 1 }}
       >
         {props.label}
       </Text>
@@ -371,42 +378,39 @@ export function ApprovalCard(props: ApprovalCardProps) {
           </View>
         ) : null}
 
-        <View class="flex-row gap-2">
-          <View class="flex-1">
-            <Button
-              label={props.labels?.allowOnce ?? "Allow Once"}
-              variant="primary"
-              size="sm"
-              minHeight={48}
-              disabled={allowDisabled()}
-              theme={mode()}
-              onPress={props.onApprove}
-            />
-          </View>
+        <View class="flex-row gap-2 flex-wrap">
+          <Button
+            label={props.labels?.allowOnce ?? "Allow Once"}
+            variant="primary"
+            size="sm"
+            minHeight={48}
+            singleLine
+            disabled={allowDisabled()}
+            theme={mode()}
+            onPress={props.onApprove}
+          />
           {props.onTrustFolder ? (
-            <View class="flex-1">
-              <Button
-                label={props.labels?.trustFolder ?? "Trust Folder"}
-                variant="secondary"
-                size="sm"
-                minHeight={48}
-                disabled={allowDisabled() || !props.targetFolder}
-                theme={mode()}
-                onPress={props.onTrustFolder}
-              />
-            </View>
-          ) : null}
-          <View class="flex-1">
             <Button
-              label={props.labels?.deny ?? "Deny"}
-              variant="danger"
+              label={props.labels?.trustFolder ?? "Trust Folder"}
+              variant="secondary"
               size="sm"
               minHeight={48}
-              disabled={denyDisabled()}
+              singleLine
+              disabled={allowDisabled() || !props.targetFolder}
               theme={mode()}
-              onPress={props.onDeny}
+              onPress={props.onTrustFolder}
             />
-          </View>
+          ) : null}
+          <Button
+            label={props.labels?.deny ?? "Deny"}
+            variant="danger"
+            size="sm"
+            minHeight={48}
+            singleLine
+            disabled={denyDisabled()}
+            theme={mode()}
+            onPress={props.onDeny}
+          />
         </View>
       </View>
     </View>
@@ -421,6 +425,7 @@ export interface SessionRowProps {
   deviceLabel?: string;
   agentKind?: string | null;
   status: string;
+  language: Language;
   summary?: string | null;
   depth?: number;
   selected?: boolean;
@@ -431,26 +436,35 @@ export interface SessionRowProps {
   onAttach?: () => void;
 }
 
-export function statusBadgeTone(status: string): BadgeTone {
+function sessionStatusBadge(status: string): { tone: BadgeTone; key: MessageKey } {
   switch (status.trim().toLowerCase()) {
     case "blocked":
     case "needs_input":
     case "waiting_approval":
-      return "blocked";
+      return { tone: "blocked", key: "wbStatusPending" };
     case "working":
     case "running":
     case "active":
-      return "working";
+      return { tone: "working", key: "wbRadarWorking" };
     case "done":
     case "completed":
     case "settled":
-      return "done";
+      return { tone: "done", key: "wbRadarDone" };
     case "failed":
     case "error":
-      return "alert";
+      return { tone: "alert", key: "wbStatusFailed" };
     default:
-      return "neutral";
+      return { tone: "neutral", key: "wbRadarIdle" };
   }
+}
+
+export function SessionStatusBadge(props: { status: string; language: Language; theme: ThemeMode }) {
+  const status = () => sessionStatusBadge(props.status);
+  return (
+    <View style={{ flexShrink: 0 }}>
+      <Badge label={translate(props.language, status().key)} tone={status().tone} dot singleLine theme={props.theme} />
+    </View>
+  );
 }
 
 export function kernelDisplayLabel(kernel: string): string {
@@ -475,7 +489,6 @@ export function SessionRow(props: SessionRowProps) {
   const mode = () => props.theme ?? "light";
   const t = () => neutralTokens[mode()];
   const indent = () => Math.max(0, Math.min(props.depth ?? 0, 8)) * 14;
-  const tone = () => statusBadgeTone(props.status);
   const enrollmentLabel = () =>
     props.enrollmentMode === "bridged_via_hc" ? "bridged_via_hc" : "direct_enrolled";
 
@@ -504,15 +517,15 @@ export function SessionRow(props: SessionRowProps) {
           class="flex-1 px-2.5 py-2 gap-1.5"
         >
           <View class="flex-row justify-between items-center gap-2">
-            <View class="flex-1 gap-0.5">
-              <Text class="text-xs font-semibold" style={{ color: t().textPrimary }}>
+            <View class="flex-1 gap-0.5" style={{ flexShrink: 1, minWidth: 0 }}>
+              <Text class="text-xs font-semibold" style={{ color: t().textPrimary, numberOfLines: 2 }}>
                 {props.title}
               </Text>
-              <Text class="font-mono text-xs" style={{ color: t().textMuted }}>
+              <Text class="font-mono text-xs" style={{ color: t().textMuted, numberOfLines: 1, textOverflow: "ellipsis-middle" }}>
                 {[props.sessionId, props.deviceLabel, props.agentKind].filter(Boolean).join(" · ")}
               </Text>
             </View>
-            <Badge label={props.status} tone={tone()} dot theme={mode()} />
+            <SessionStatusBadge status={props.status} language={props.language} theme={mode()} />
           </View>
 
           <View class="flex-row items-center gap-1.5 flex-wrap">
