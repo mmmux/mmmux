@@ -246,7 +246,6 @@ function createCurrentHarness(options = {}) {
       activeH2WTabUrls,
       activeH2WTabUrlsForProvider,
       syncExperimentalContentScripts,
-      syncSupportedContentScripts,
       syncDynamicContentScripts,
       browserConversationInfoFromSupportedUrl,
       providerProjectPageKey,
@@ -377,7 +376,7 @@ test(
       "parseConversation",
       "isHome",
     ];
-    const validTiers = new Set(["core", "supported_dynamic", "experimental"]);
+    const validTiers = new Set(["core", "experimental"]);
     const origins = new Set();
     const tabPatterns = new Set();
     const permPatterns = new Set();
@@ -389,7 +388,7 @@ test(
     assert.equal(api.PROVIDER_REGISTRY.__proto__, undefined);
     assert.deepEqual(
       Object.keys(api.PROVIDER_REGISTRY),
-      ["chatgpt", "claude", "grok", "gemini"],
+      ["chatgpt", "claude", "grok", "gemini", "perplexity", "notion"],
     );
 
     for (const [key, entry] of Object.entries(api.PROVIDER_REGISTRY)) {
@@ -436,25 +435,26 @@ test(
 );
 
 test(
-  "user gets core active tab URLs for ChatGPT, Claude, Gemini, and permitted Grok | Given core Gemini and retired z.ai/deepseek | When activeH2WTabUrls and activeH2WTabUrlsForProvider run | Then core providers stay enabled, retired sites stay excluded, and hostile keys return empty",
+  "user discovers static WebChat providers | Given the manifest-managed sites and retired z.ai and DeepSeek | When active tab patterns are requested | Then the static sites are available and hostile keys return empty",
   async () => {
-    for (const grokPerm of [false, true]) {
-      const permissions = grokPerm ? ["https://grok.com/*"] : [];
-      const curr = createCurrentHarness({ permissions });
-      const expected = ["*://claude.ai/*", "*://chatgpt.com/*", "*://gemini.google.com/*"];
-      if (grokPerm) expected.push("*://grok.com/*");
-
-      assert.deepEqual(await curr.api.activeH2WTabUrls(), expected);
-      assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider("claude"), ["*://claude.ai/*"]);
-      assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider("chatgpt"), ["*://chatgpt.com/*"]);
-      assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider("gemini"), ["*://gemini.google.com/*"]);
-      assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider("grok"), grokPerm ? ["*://grok.com/*"] : []);
-      assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider("z.ai"), expected);
-      assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider("deepseek"), expected);
-
-      for (const protoKey of ["__proto__", "constructor", "toString", "hasOwnProperty"]) {
-        assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider(protoKey), []);
-      }
+    const curr = createCurrentHarness();
+    const patterns = Object.entries({
+      claude: "*://claude.ai/*",
+      chatgpt: "*://chatgpt.com/*",
+      gemini: "*://gemini.google.com/*",
+      grok: "*://grok.com/*",
+      perplexity: "*://www.perplexity.ai/*",
+      notion: "*://app.notion.com/*",
+    });
+    const expected = patterns.map(([, pattern]) => pattern);
+    assert.deepEqual(await curr.api.activeH2WTabUrls(), expected);
+    for (const [site, pattern] of patterns) {
+      assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider(site), [pattern]);
+    }
+    assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider("z.ai"), expected);
+    assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider("deepseek"), expected);
+    for (const protoKey of ["__proto__", "constructor", "toString", "hasOwnProperty"]) {
+      assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider(protoKey), []);
     }
   },
 );
@@ -499,9 +499,10 @@ test(
 );
 
 test(
-  "user unregisters retired dynamic scripts and syncs only supported Grok | Given legacy experimental script IDs registered in Chrome | When syncDynamicContentScripts runs | Then retired scripts are unregistered and only mmmux-supported-grok is managed dynamically",
+  "user upgrades to a single Grok adapter | Given old Grok and experimental script IDs registered in Chrome | When dynamic scripts are synchronized | Then the old registrations are removed and the manifest supplies the Grok script",
   async () => {
     const retiredIds = [
+      "mmmux-supported-grok",
       "mmmux-experimental-grok",
       "mmmux-experimental-gemini",
       "mmmux-experimental-zai",
@@ -516,7 +517,7 @@ test(
       assert.equal(unregistered.includes(id), true, `retired script must be unregistered: ${id}`);
     }
     const registered = fake.calls.filter((c) => c.op === "registerContentScripts").flatMap((c) => c.specs.map((s) => s.id));
-    assert.deepEqual(registered, ["mmmux-supported-grok"]);
+    assert.deepEqual(registered, []);
   },
 );
 

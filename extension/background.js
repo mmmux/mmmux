@@ -57,8 +57,10 @@ import {
 } from "./background/hub-wake-sse.js";
 import {
   WAKE_DELIVERY_MODES,
+  WAKE_SCOPED_PROVIDERS,
   bindRunControllerTab,
   createWakeRouterState,
+  detectWebChatProvider,
   unbindRunControllerTab,
 } from "./wake-router-core.js";
 import {
@@ -149,22 +151,11 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
   }),
   grok: Object.freeze({
     site: "grok",
-    tier: "supported_dynamic",
+    tier: "core",
     origin: "https://grok.com",
     tabPattern: "*://grok.com/*",
-    permPattern: "https://grok.com/*",
     experimentalFlag: null,
-    scriptSpec: Object.freeze({
-      id: "mmmux-supported-grok",
-      matches: ["https://grok.com/*"],
-      js: [
-        "content/base.js", "content/injector/grok.js", "performance-core.js",
-        "content/hud/state-view.js", "content/hud/tooltip.js", "content/hud/renderer.js",
-        "content/hud/hud.js", "content/wake.js",
-      ],
-      runAt: "document_idle",
-      persistAcrossSessions: true,
-    }),
+    scriptSpec: null,
     parseConversation(rawUrl) {
       try {
         const url = new URL(String(rawUrl || ""));
@@ -236,6 +227,26 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
     },
     isHome: null,
   }),
+  perplexity: Object.freeze({
+    site: "perplexity",
+    tier: "core",
+    origin: "https://www.perplexity.ai",
+    tabPattern: "*://www.perplexity.ai/*",
+    experimentalFlag: null,
+    scriptSpec: null,
+    parseConversation: null,
+    isHome: isRootSiteHomeUrl,
+  }),
+  notion: Object.freeze({
+    site: "notion",
+    tier: "core",
+    origin: "https://app.notion.com",
+    tabPattern: "*://app.notion.com/*",
+    experimentalFlag: null,
+    scriptSpec: null,
+    parseConversation: null,
+    isHome: (url) => url.pathname === "/ai" && !url.search && !url.hash,
+  }),
 }));
 const PROVIDER_ENTRIES = Object.freeze(Object.values(PROVIDER_REGISTRY));
 const PROVIDER_BY_ORIGIN = new Map(PROVIDER_ENTRIES.map((entry) => [entry.origin, entry]));
@@ -244,16 +255,10 @@ const CORE_TAB_PROVIDER_ORDER = Object.freeze(["claude", "chatgpt", "gemini"]);
 // is what makes an untyped provider argument behave exactly as before: JavaScript
 // performs the property-key conversion itself (symbols stay symbols, a boxed
 // symbol converts to its symbol, an object may be converted once per lookup) and
-// a key that misses a table still falls through to Object.prototype. Both tables
-// are derived from the registry, so entries stay the single source of truth.
+// a key that misses a table still falls through to Object.prototype.
 const EXPERIMENTAL_TAB_PATTERNS = Object.freeze(Object.fromEntries(
   PROVIDER_ENTRIES
     .filter((entry) => entry.tier === "experimental")
-    .map((entry) => [entry.site, entry.tabPattern]),
-));
-const SUPPORTED_DYNAMIC_TAB_PATTERNS = Object.freeze(Object.fromEntries(
-  PROVIDER_ENTRIES
-    .filter((entry) => entry.tier === "supported_dynamic")
     .map((entry) => [entry.site, entry.tabPattern]),
 ));
 function getProviderEntry(site) {
@@ -263,11 +268,11 @@ function getProviderEntry(site) {
 }
 function supportedBrowserRegistryProviders() {
   return PROVIDER_ENTRIES.filter(
-    (entry) => (entry.tier === "core" || entry.tier === "supported_dynamic")
-      && typeof entry.parseConversation === "function",
+    (entry) => entry.tier === "core" && typeof entry.parseConversation === "function",
   );
 }
 const RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS = [
+  "mmmux-supported-grok",
   "mmmux-experimental-grok",
   "mmmux-experimental-gemini",
   "mmmux-experimental-zai",
@@ -464,10 +469,8 @@ let CFG = {
   progressTemplate: "",
   manualContinueMessage: "",
   idleNudgeEnabled: true,
-  // Core WebChat surfaces (chatgpt, claude, gemini) are manifest-managed and
-  // work out of the box. Grok is a supported dynamic surface governed by
-  // Chrome site access. Non-MCP prompt-injection experimental sites (z.ai,
-  // deepseek) are retired.
+  // Supported WebChat surfaces are manifest-managed. The former z.ai and
+  // DeepSeek experimental scripts are retired.
 };
 let PROJECT_AUTOMATION = {};
 let CONVERSATION_AUTOMATION = {};
@@ -516,30 +519,12 @@ async function activeH2WTabUrls() {
       urls.push(entry.tabPattern);
     }
   }
-  for (const entry of PROVIDER_ENTRIES) {
-    if (entry.tier === "supported_dynamic"
-        && entry.permPattern
-        && await hasHostPermission(entry.permPattern)) {
-      urls.push(entry.tabPattern);
-    }
-  }
   return urls;
 }
 
 async function activeH2WTabUrlsForProvider(provider) {
   const urls = await activeH2WTabUrls();
-  // The pre-refactor code matched the two core providers by strict string
-  // equality and only then read the remaining patterns off the plain tables, so
-  // an untyped provider was converted by that property read (and could throw)
-  // instead of being rejected. Reproduce both steps here, and only here:
-  // getProviderEntry keeps rejecting non-strings for every other caller.
-  const pattern = provider === "chatgpt"
-    ? getProviderEntry("chatgpt")?.tabPattern
-    : provider === "claude"
-      ? getProviderEntry("claude")?.tabPattern
-      : provider === "gemini"
-        ? getProviderEntry("gemini")?.tabPattern
-        : EXPERIMENTAL_TAB_PATTERNS[provider] || SUPPORTED_DYNAMIC_TAB_PATTERNS[provider] || null;
+  const pattern = getProviderEntry(provider)?.tabPattern || EXPERIMENTAL_TAB_PATTERNS[provider];
   if (!pattern) return urls;
   return urls.includes(pattern) ? [pattern] : [];
 }
@@ -602,9 +587,7 @@ async function syncProviderContentScriptsForTier(tier, { logPrefix, retiredIds =
   }
   for (const entry of entries) {
     const registration = { ...entry.scriptSpec };
-    const permitted = tier === "experimental"
-      ? (experimentalSiteEnabled(entry.site) && await hasHostPermission(entry.permPattern))
-      : await hasHostPermission(entry.permPattern);
+    const permitted = experimentalSiteEnabled(entry.site) && await hasHostPermission(entry.permPattern);
     if (!permitted) {
       if (registered.has(registration.id)) {
         try { await chrome.scripting.unregisterContentScripts({ ids: [registration.id] }); } catch (_) {}
@@ -628,19 +611,14 @@ async function syncProviderContentScriptsForTier(tier, { logPrefix, retiredIds =
 }
 
 function syncExperimentalContentScripts() {
-  return syncProviderContentScriptsForTier("experimental", { logPrefix: "experimental" });
-}
-
-function syncSupportedContentScripts() {
-  return syncProviderContentScriptsForTier("supported_dynamic", {
-    logPrefix: "supported",
+  return syncProviderContentScriptsForTier("experimental", {
+    logPrefix: "experimental",
     retiredIds: RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS,
   });
 }
 
 async function syncDynamicContentScripts() {
   await syncExperimentalContentScripts();
-  await syncSupportedContentScripts();
 }
 
 const orphanTabHealInFlight = new Set();
@@ -649,9 +627,6 @@ function manifestScriptsForSupportedTabUrl(rawUrl) {
   try {
     const url = new URL(String(rawUrl || ""));
     const origin = url.origin;
-    if (origin === "https://grok.com") {
-      return [...(PROVIDER_REGISTRY.grok?.scriptSpec?.js || [])];
-    }
     const manifestScripts = chrome.runtime?.getManifest?.()?.content_scripts;
     if (!Array.isArray(manifestScripts)) return [];
     for (const spec of manifestScripts) {
@@ -669,14 +644,11 @@ async function healOrphanedSupportedTabs() {
   if (!chrome.tabs?.query || !chrome.tabs?.sendMessage || !chrome.scripting?.executeScript) return;
   let tabs = [];
   try {
-    tabs = await chrome.tabs.query({
-      url: [
-        "https://chatgpt.com/*",
-        "https://gemini.google.com/*",
-        "https://claude.ai/*",
-        "https://grok.com/*",
-      ],
-    });
+    const matches = chrome.runtime?.getManifest?.()?.content_scripts
+      ?.filter((spec) => spec.js?.includes("content/wake.js"))
+      .flatMap((spec) => spec.matches) || [];
+    if (!matches.length) return;
+    tabs = await chrome.tabs.query({ url: matches });
   } catch (_) {
     return;
   }
@@ -1051,13 +1023,6 @@ const configReady = new Promise((r) => { resolveConfigReady = r; });
   void healOrphanedSupportedTabs();
   resolveConfigReady();
 })();
-
-if (chrome.permissions?.onAdded?.addListener) {
-  chrome.permissions.onAdded.addListener(() => { void syncSupportedContentScripts(); });
-}
-if (chrome.permissions?.onRemoved?.addListener) {
-  chrome.permissions.onRemoved.addListener(() => { void syncSupportedContentScripts(); });
-}
 
 // #1037: the keepalive worker outlives tabs, so per-tab memory must be
 // released when Chrome closes the tab. Persisted archive/contract state stays.
@@ -17068,12 +17033,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
-      if (registeringProvider?.tier === "supported_dynamic"
-          && !await hasHostPermission(registeringProvider.permPattern)) {
-        sendResponse({ ok: false, error: "site-access-disabled" });
-        return;
-      }
-      if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       let bindings = await loadBindings();
       if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       const rawPageInfo = registeringSite === "chatgpt"
@@ -19765,10 +19724,12 @@ async function probeControllerTabSnapshot(tabId) {
   } catch (_) {
     return { tabId, url: "" };
   }
+  const requiresScopedComposer = WAKE_SCOPED_PROVIDERS.includes(detectWebChatProvider(tabUrl));
   const msgResp = await new Promise((resolve) => {
     try {
       chrome.tabs.sendMessage(tabId, { type: "mmmux_wake_probe_tab" }, (resp) => {
-        if (chrome.runtime.lastError || !resp || typeof resp !== "object") {
+        if (chrome.runtime.lastError || !resp || typeof resp !== "object"
+            || (requiresScopedComposer && resp.scopedWakeComposer !== true)) {
           resolve(null);
           return;
         }
@@ -19785,6 +19746,10 @@ async function probeControllerTabSnapshot(tabId) {
     }
   });
   if (msgResp) return msgResp;
+
+  if (requiresScopedComposer) {
+    return { tabId, url: tabUrl };
+  }
 
   // Fallback via chrome.scripting for tabs opened before extension reload or sites without static wake.js
   try {
@@ -19814,7 +19779,7 @@ async function probeControllerTabSnapshot(tabId) {
   return { tabId, url: tabUrl };
 }
 
-async function deliverWakeReceiptToTab(tabId, receipt, _binding, expectedUrl) {
+async function deliverWakeReceiptToTab(tabId, receipt, binding, expectedUrl) {
   const msgResult = await new Promise((resolve) => {
     try {
       chrome.tabs.sendMessage(
@@ -19849,6 +19814,9 @@ async function deliverWakeReceiptToTab(tabId, receipt, _binding, expectedUrl) {
     }
   });
   if (!msgResult?.needsFallback) return msgResult;
+  if (WAKE_SCOPED_PROVIDERS.includes(binding.provider)) {
+    return { ok: false, reason: "wake_adapter_unavailable" };
+  }
 
   const results = await chrome.scripting.executeScript({
     target: { tabId },

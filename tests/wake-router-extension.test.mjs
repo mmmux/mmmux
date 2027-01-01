@@ -11,6 +11,7 @@ import {
   routeTaskStatusEventToTab,
   routeWakeEventToTab,
   WAKE_DELIVERY_MODES,
+  WAKE_SCOPED_PROVIDERS,
 } from "../extension/wake-router-core.js";
 
 const SAMPLE_WAKE = {
@@ -27,12 +28,16 @@ const SAMPLE_WAKE = {
   created_at_ms: 1700000000000,
 };
 
-test("user binds Gemini, ChatGPT, Claude, or DeepSeek tab as Run controller | Given supported WebChat URLs | When bindRunControllerTab runs | Then all 4 providers bind cleanly and unknown origins fail closed", () => {
+test("user binds a supported WebChat tab as a Run controller | Given the supported providers and both Notion origins | When the tab is bound | Then it routes under the matching provider with default drafts", () => {
   const state = createWakeRouterState();
   for (const [idx, [url, expected]] of [
     ["https://gemini.google.com/app", "gemini"],
     ["https://chatgpt.com/c/123", "chatgpt"],
     ["https://claude.ai/chat/456", "claude"],
+    ["https://grok.com/c/123e4567-e89b-12d3-a456-426614174000", "grok"],
+    ["https://www.perplexity.ai/search/example-thread", "perplexity"],
+    ["https://www.notion.so/ai", "notion"],
+    ["https://app.notion.com/ai", "notion"],
     ["https://chat.deepseek.com/a/chat/s/789", "deepseek"],
   ].entries()) {
     assert.equal(detectWebChatProvider(url), expected);
@@ -44,6 +49,21 @@ test("user binds Gemini, ChatGPT, Claude, or DeepSeek tab as Run controller | Gi
   const bad = bindRunControllerTab(state, { runId: "run_bad", tabId: 99, url: "https://evil.example/" });
   assert.equal(bad.ok, false);
   assert.equal(bad.error, "unsupported_webchat_provider");
+});
+
+test("user keeps wakes in the originally bound thread | Given a Grok project, Perplexity thread, or Notion AI tab | When the tab switches conversations | Then routing rejects the new conversation even if it is idle", () => {
+  for (const [url, nextUrl] of [
+    ["https://grok.com/project/example?chat=one", "https://grok.com/project/example?chat=two"],
+    ["https://www.perplexity.ai/search/one", "https://www.perplexity.ai/search/two"],
+    ["https://app.notion.com/ai?threadId=one", "https://app.notion.com/ai?threadId=two"],
+  ]) {
+    const state = createWakeRouterState();
+    bindRunControllerTab(state, { runId: SAMPLE_WAKE.run_id, tabId: 42, url, mode: WAKE_DELIVERY_MODES.AUTO_SEND_WHEN_IDLE });
+    const idle = { tabId: 42, isGenerating: false, composerEmpty: true, userTyping: false };
+    assert.equal(routeWakeEventToTab(state, SAMPLE_WAKE, { ...idle, url: nextUrl }).reason, "controller_tab_mismatch");
+    assert.equal(routeWakeEventToTab(state, SAMPLE_WAKE, { ...idle, url, isGenerating: true }).domAction, "prefill_draft");
+    assert.equal(routeWakeEventToTab(state, { ...SAMPLE_WAKE, event_id: "wk_evt_02" }, { ...idle, url }).domAction, "insert_and_send");
+  }
 });
 
 test("user receives WakeEvent in default SemiAutoDraft mode with strict event_id dedupe | Given a bound Claude tab | When routing the same WakeEvent twice | Then first pre-fills compact ANSI-free draft without auto-sending and second is deduped", () => {
@@ -189,6 +209,40 @@ test("user enables AutoSendWhenIdle safely without interrupting active generatio
 });
 
 const backgroundSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+
+test("user avoids generic DOM edits on Tier 2 chat pages | Given an outdated or missing provider listener | When the worker probes and delivers a Wake | Then it declines the generic composer fallback", async () => {
+  const start = backgroundSource.indexOf("async function probeControllerTabSnapshot(");
+  const end = backgroundSource.indexOf("\nconst mmmuxHubWakeBridge =", start);
+  assert.ok(start >= 0 && end > start);
+  for (const [provider, url] of [
+    ["grok", "https://grok.com/"],
+    ["perplexity", "https://www.perplexity.ai/"],
+    ["notion", "https://app.notion.com/ai"],
+  ]) {
+    const runtime = {};
+    const chrome = {
+      runtime,
+      tabs: {
+        async get() { return { url }; },
+        sendMessage(_id, msg, callback) {
+          if (msg.type === "mmmux_wake_probe_tab") {
+            callback({ url, isGenerating: false, composerEmpty: true, userTyping: false });
+          } else {
+            runtime.lastError = { message: "Receiving end does not exist" };
+            try { callback(); } finally { delete runtime.lastError; }
+          }
+        },
+      },
+      scripting: { executeScript() { assert.fail("generic DOM fallback reached"); } },
+    };
+    const context = vm.createContext({ chrome, WAKE_SCOPED_PROVIDERS, detectWebChatProvider });
+    vm.runInContext(backgroundSource.slice(start, end), context);
+    const snapshot = await context.probeControllerTabSnapshot(42);
+    assert.deepEqual({ ...snapshot }, { tabId: 42, url });
+    const delivery = await context.deliverWakeReceiptToTab(42, { domAction: "prefill_draft" }, { provider }, url);
+    assert.equal(delivery.reason, "wake_adapter_unavailable");
+  }
+});
 
 test("user receives foreground agent_settled wake without waiting on a slow background tab | Given handlePushBlock extracted from background.js with a slow background binding ordered before an active foreground binding on the same workspace | When agent_settled arrives | Then the foreground binding runs first and finishes before the background binding settles", async () => {
   const blockStart = backgroundSource.indexOf("async function handlePushBlock(block, streamCtrl = null)");

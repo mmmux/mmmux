@@ -50,10 +50,10 @@ for (const r of referenced) {
   ok(existsSync(path.join(EXT, r)), `manifest reference exists: ${r}`);
 }
 ok(manifest.background?.type === "module", "background is a module worker");
-ok(manifest.content_scripts.length === 4
-    && manifest.content_scripts.some((entry) => entry.matches.includes("https://gemini.google.com/*"))
+ok(["gemini.google.com", "grok.com", "www.perplexity.ai", "www.notion.so", "app.notion.com"]
+    .every((host) => manifest.content_scripts.some((entry) => entry.matches.includes("https://" + host + "/*")))
     && manifest.content_scripts.every((entry) => !entry.matches.some((match) => /z\.ai|deepseek/.test(match))),
-  "manifest includes static ChatGPT/Claude/Gemini scripts and excludes retired z.ai/deepseek");
+  "manifest includes the static WebChat origin list and excludes retired z.ai/DeepSeek");
 ok(manifest.permissions?.includes("nativeMessaging"), "manifest enables Chrome Native Messaging for automatic local authentication");
 ok(manifest.permissions?.includes("sidePanel")
     && manifest.side_panel?.default_path === "control-center.html"
@@ -256,9 +256,8 @@ ok(backgroundSource.includes("PROVIDER_REGISTRY")
     && backgroundSource.includes("await hasHostPermission(entry.permPattern)"),
   "core providers include ChatGPT, Claude, and Gemini with dynamic registration gated by live Chrome access");
 ok(backgroundSource.includes("PROVIDER_REGISTRY")
-    && backgroundSource.includes('tier: "supported_dynamic"')
-    && backgroundSource.includes('permPattern: "https://grok.com/*"')
-    && backgroundSource.includes('id: "mmmux-supported-grok"')
+    && backgroundSource.includes('"mmmux-supported-grok"')
+    && !backgroundSource.includes('id: "mmmux-supported-grok"')
     && backgroundSource.includes('"mmmux-experimental-grok"')
     && backgroundSource.includes('"mmmux-experimental-gemini"')
     && backgroundSource.includes('"mmmux-experimental-zai"')
@@ -266,7 +265,7 @@ ok(backgroundSource.includes("PROVIDER_REGISTRY")
     && backgroundSource.includes("await hasHostPermission(entry.permPattern)")
     && !backgroundSource.includes("syncSupportedOptionalContentScripts")
     && manifest.host_permissions?.includes("<all_urls>"),
-  "supported Grok inherits install-time all-site access and retired dynamic script IDs unregister cleanly");
+  "Grok inherits install-time all-site access and retires its old dynamic script ID");
 const browserActuationSendSource = backgroundSource.match(
   /async function sendBrowserActuationTabMessage\([\s\S]*?\n}\n/,
 )?.[0] || "";
@@ -1115,8 +1114,9 @@ ok(
 );
 ok(zhLocale.label_automation_mode === "允许 ChatGPT 项目使用 Auto"
     && zhLocale.hint_automation_mode.includes("HUD")
-    && zhLocale.options_surfaces_hint.includes("开箱即用"),
-  "zh Settings keeps Project Auto explicit and surfaces out-of-the-box");
+    && zhLocale.options_surfaces_hint.includes("Perplexity")
+    && zhLocale.options_surfaces_hint.includes("Notion AI"),
+  "zh Settings keeps Project Auto explicit and lists the new WebChat sites");
 for (const obsolete of ["hud_wake_on", "hud_wake_off", "hud_nudge_on", "hud_nudge_off", "hud_llm", "hud_llm_off"]) {
   ok(!(obsolete in zhLocale), `obsolete HUD locale key removed: ${obsolete}`);
 }
@@ -1158,11 +1158,9 @@ ok(optionsSource.includes("github.com/mmmux/mmmux/blob/main/docs/i18n/en/quick-s
 ok(backgroundSource.includes('site: "gemini"')
     && backgroundSource.includes('tier: "core"')
     && backgroundSource.includes('site: "grok"')
-    && backgroundSource.includes('id: "mmmux-supported-grok"')
-    && backgroundSource.includes('matches: ["https://grok.com/*"]')
-    && backgroundSource.includes('"content/injector/grok.js"')
+    && manifest.content_scripts.some((entry) => entry.matches.includes("https://grok.com/*")
+      && entry.js.includes("content/injector/grok.js"))
     && backgroundSource.includes('error: "experimental-site-disabled"')
-    && backgroundSource.includes('error: "site-access-disabled"')
     && zAiAdapterSource.includes('experimentalStorageFlag: "experimentalZAiEnabled"')
     && deepSeekAdapterSource.includes('experimentalStorageFlag: "experimentalDeepSeekEnabled"')
     && geminiAdapterSource.includes("experimentalStorageFlag: null")

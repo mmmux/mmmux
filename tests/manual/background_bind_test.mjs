@@ -282,7 +282,7 @@ function setSourceTurnObserveFailures(canonicalUrl, codes = []) {
 // Simulates a Runtime that predates endpoint-scoped observe (#734): its registry
 // allow-list rejects the provenance keys instead of resolving the turn.
 let rejectSourceTurnProvenance = false;
-const registeredContentScripts = new Map();
+const registeredContentScripts = new Map([["mmmux-supported-grok", { id: "mmmux-supported-grok" }]]);
 let blockQueuedInsertDelivery = false;
 let holdInitialLocaleRead = true;
 let initialLocaleReadSeen = false;
@@ -1064,8 +1064,7 @@ globalThis.chrome = {
       if (tab?.url?.startsWith("https://gemini.google.com/")
         && registeredContentScripts.has("mmmux-experimental-gemini")) {
         tab.listener = targetListener(tab);
-      } else if (tab?.url?.startsWith("https://grok.com/")
-        && registeredContentScripts.has("mmmux-supported-grok")) {
+      } else if (tab?.url?.startsWith("https://grok.com/")) {
         tab.listener = targetListener(tab);
       } else if (tab?.url?.startsWith("https://claude.ai/")) {
         tab.listener = targetListener(tab);
@@ -1576,17 +1575,10 @@ console.log("\n[Claude listener-less recovery]");
     JSON.stringify({ convInfo: fallbackState?.convInfo, reloads: reloadCalls.slice(reloadsBeforeFallback) }));
 }
 
-console.log("\n[Grok supported default-origin registration and recovery]");
+console.log("\n[Grok static activation and recovery]");
 {
-  ok(await waitForTest(() => registeredContentScripts.has("mmmux-supported-grok")),
-    "supported Grok registers one dynamic content script from its required site permission");
-  const script = registeredContentScripts.get("mmmux-supported-grok") || {};
-  ok(script.matches?.[0] === "https://grok.com/*"
-      && script.js?.includes("content/injector/grok.js")
-      && script.js?.includes("content/wake.js")
-      && !script.js?.includes("content/webmcp/json-bridge.js"),
-    "Grok dynamic script is exact-origin scoped and does not inherit the JSON bridge",
-    JSON.stringify(script));
+  ok(await waitForTest(() => !registeredContentScripts.has("mmmux-supported-grok")),
+    "static Grok activation unregisters the old dynamic content script");
 
   const fallbackTabId = 906;
   tabs.set(fallbackTabId, { id: fallbackTabId, url: GROK_CHAT_URL, status: "complete", listener: null });
