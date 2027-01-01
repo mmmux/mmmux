@@ -1,4 +1,4 @@
-import { openUrl } from "nsh";
+import { host, openUrl } from "nsh";
 import { spawn } from "process";
 
 const BUNDLED_EXECUTABLE = "asset:/@app/mmmux-bridge";
@@ -12,6 +12,12 @@ export function streamBridge(
   onExit: (error: Error | null) => void,
   timeoutMs?: number,
 ): () => void {
+  // NSH exposes process.env as a snapshot. Unit tests model a missing socket here.
+  if (typeof host.params.MMMUX_SOCKET === "string" && process.env.MMMUX_SOCKET === undefined) {
+    onExit(new Error("daemon_unreachable"));
+    return () => {};
+  }
+
   let stopped = false;
   let activeKill: (() => void) | null = null;
 

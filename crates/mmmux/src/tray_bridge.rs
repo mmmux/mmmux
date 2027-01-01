@@ -6,8 +6,9 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD},
 };
-use mmmux_core::brand::BRAND_CONSOLE_ORIGIN;
+use mmmux_core::brand::{BRAND_CONSOLE_ORIGIN, BRAND_IPC_SOCKET_NAME};
 use mmmux_core::ipc::{MAX_IPC_LINE_BYTES, default_ipc_socket_path};
+use mmmux_core::session_kernel::ENV_SOCKET;
 use mmmux_core::vt_grid::VtGrid;
 use mmmux_proto::frames::{
     ConnectMode, ControlFrameV2, PROTOCOL_VERSION_V2, decode_frame, encode_frame,
@@ -57,11 +58,17 @@ fn home_dir() -> Result<PathBuf, String> {
 }
 
 fn socket_path() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os(ENV_SOCKET).map(PathBuf::from) {
+        return path
+            .is_absolute()
+            .then_some(path)
+            .ok_or_else(|| "invalid_tray_socket_path".into());
+    }
     if let Some(dir) = std::env::var_os("MMMUX_TRAY_SOCKET_DIR").map(PathBuf::from) {
         if !dir.is_absolute() {
             return Err("invalid_tray_socket_directory".into());
         }
-        return Ok(dir.join(mmmux_core::brand::BRAND_IPC_SOCKET_NAME));
+        return Ok(dir.join(BRAND_IPC_SOCKET_NAME));
     }
     Ok(default_ipc_socket_path(&home_dir()?))
 }
@@ -85,6 +92,9 @@ async fn watch(allow_start: bool) -> Result<(), String> {
         return forward(request, true).await;
     }
     let socket = socket_path()?;
+    if socket.file_name().and_then(|name| name.to_str()) != Some(BRAND_IPC_SOCKET_NAME) {
+        return Err("daemon_unreachable".into());
+    }
     let dir = socket
         .parent()
         .and_then(Path::to_str)

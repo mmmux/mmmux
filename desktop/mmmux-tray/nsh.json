@@ -1,7 +1,7 @@
 {
   "name": "mmmux",
   "id": "com.mmmux.app",
-  "version": "26.1228.38",
+  "version": "27.101.1",
   "build": 1,
   "capabilities": {
     "host": [
@@ -21,7 +21,8 @@
         "mmmux"
       ],
       "env": [
-        "MMMUX_TRAY_SOCKET_DIR"
+        "MMMUX_TRAY_SOCKET_DIR",
+        "MMMUX_SOCKET"
       ]
     },
     "windows": true
