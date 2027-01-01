@@ -398,7 +398,9 @@ function siteLabel(site) {
   if (site === "chatgpt") return "ChatGPT";
   if (site === "claude" || site === "claude.ai") return "Claude";
   if (site === "gemini") return "Gemini";
-  if (site === "grok") return "Grok";
+  if (site === "grok") return t("cc_site_grok");
+  if (site === "perplexity") return t("cc_site_perplexity");
+  if (site === "notion") return t("cc_site_notion");
   if (site === "z.ai" || site === "zai") return "z.ai";
   if (site === "deepseek") return "DeepSeek";
   return site || t("cc_page_unknown_site");

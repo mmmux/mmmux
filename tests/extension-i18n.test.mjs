@@ -53,6 +53,17 @@ test("system locale detection normalizes Chinese and Japanese variants and falls
   }
 });
 
+test("user can identify each newly enabled site | Given the English, Chinese, and Japanese catalogs | When Control Center and Options show providers | Then all three catalogs name Grok, Perplexity, and Notion AI", async () => {
+  for (const code of ["en", "zh", "ja"]) {
+    const catalog = await localeCatalog(code);
+    for (const [site, name] of [["grok", "Grok"], ["perplexity", "Perplexity"], ["notion", "Notion AI"]]) {
+      assert.equal(catalog["cc_site_" + site], name);
+      assert.ok(catalog.options_surfaces_hint.includes(name));
+      assert.ok(catalog.cc_page_unsupported_meta.includes(name));
+    }
+  }
+});
+
 test("first-run detection persists a supported locale and initialized invalid state fails closed to English", async () => {
   const originalChrome = globalThis.chrome;
   const originalFetch = globalThis.fetch;
