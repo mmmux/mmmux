@@ -7800,7 +7800,7 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
                 TaskExecutionStatus::Idle if is_working_to_idle_done => !has_msg,
                 _ => false,
             };
-            if need_tail && let Ok(raw_tail) = hc.read_tail(&t.address, 15) {
+            if need_tail && let Ok(raw_tail) = hc.read_tail(&t.address, 40) {
                 tail_snippet =
                     mmmux_core::secret_redactor::extract_meaningful_tail_snippet(&raw_tail);
             }
@@ -9011,7 +9011,7 @@ async fn execute_mmmux_spawn_tool(
         Some("codex" | "claude" | "agy" | "pi" | "opencode")
     ) {
         format!(
-            "{task}\n\n[mmmux worker discipline: run builds/tests locally in this workspace; do not leave blocking persistent dev servers running in background; do not offload cold builds over cross-machine SSH unless explicitly requested.]"
+            "{task}\n\n[mmmux worker discipline: honor AGENTS.local.md / user AGENTS.md remote build-host rules when present (otherwise run builds/tests in this workspace); do not leave blocking persistent dev servers running in background.]"
         )
     } else {
         task.to_owned()
@@ -20630,6 +20630,11 @@ EOF
     ;;
   read)
     printf '\033[32mAll 14 checks passed\033[0m\nsecret=ghp_TailSecret1234567890abcd\n'
+    i=0
+    while [ "$i" -lt 20 ]; do
+      printf '? for shortcuts\n'
+      i=$((i + 1))
+    done
     ;;
   *)
     exit 1

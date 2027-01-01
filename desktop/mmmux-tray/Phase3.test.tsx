@@ -1,7 +1,8 @@
-import { expect, open, test } from "nsh/test";
+import { expect, test } from "nsh/test";
 import { approvalCountdown, createNoticeRouter, locateApproval, motionTokens, queueGroups } from "./approval-panel";
 import { createOnboarding, funnelStages, type OnboardingPort, type OAuthProgress } from "./onboarding";
 import { createInMemoryDaemonIpcTransport, createTrayStore, type PendingApproval } from "./state";
+import { openTray } from "./test-tray";
 
 const discovery = { clients: ["Claude"], machine: "Fixture Mac", paired: true, daemon_running: true, connections_url: "https://app.mmmux.com/connections" };
 
@@ -135,7 +136,7 @@ test("user can approve while motion is in flight | Given a ready queue and indep
 });
 
 test("user can navigate full bilingual Mac desktop UI from welcome to Guard, Permissions, Agents, and Settings | Given the upgraded nsh tray app | When switching tabs, toggling the 3 privacy/approval switches, and switching language | Then every screen renders cleanly and reacts immediately", async () => {
-  const app = await open("./Tray.tsx");
+  const app = await openTray();
   expect(app.texts()).toContain("欢迎使用 MMmux");
   expect(app.texts()).toContain("中文");
   expect(app.texts()).toContain("English");

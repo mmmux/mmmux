@@ -1,6 +1,7 @@
-import { expect, open, test } from "nsh/test";
+import { expect, test } from "nsh/test";
 import { drawTerminalCanvas } from "./components/TerminalCanvas";
 import { classifyTransportPath } from "./state";
+import { openTray } from "./test-tray";
 import { neutralTokens } from "./ui/tokens";
 import {
   applyDirtyRowPatch,
@@ -277,7 +278,7 @@ test("workbench store coordinates graph actions, writer lease, PTY patches, and 
 });
 
 test("main workbench window renders radar, SessionGraph, approvals, and terminal canvas cleanly", async () => {
-  const app = await open("./Tray.tsx", { width: 1200, height: 780, platform: "macos" });
+  const app = await openTray({ width: 1200, height: 780, platform: "macos" });
   await app.press("多内核工作台");
   expect(app.texts()).toContain("多内核工作台");
   expect(app.texts()).toContain("拓扑树");
@@ -346,7 +347,7 @@ test("mmmux://workbench deep-link parsing decodes %2F, %3A, %25 across all 4 ker
 
 test("mmmux://workbench deep-link wakes main window, selects decoded session, and opens terminal view", async () => {
   // Cold launch via urlScheme (delivered through nsh.json schemes -> UrlScheme.on("open")).
-  const app = await open("./Tray.tsx", {
+  const app = await openTray({
     width: 1200,
     height: 780,
     platform: "macos",
