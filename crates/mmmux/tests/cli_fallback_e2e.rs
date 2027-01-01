@@ -21,9 +21,12 @@ struct TempFixture {
 
 impl TempFixture {
     fn new(label: &str) -> Self {
+        Self::new_in(&std::env::temp_dir(), label)
+    }
+
+    fn new_in(tmp: &std::path::Path, label: &str) -> Self {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root =
-            std::env::temp_dir().join(format!("mmmux-cli-fb-{label}-{}-{seq}", std::process::id()));
+        let root = tmp.join(format!("mmmux-cli-fb-{label}-{}-{seq}", std::process::id()));
         let home = root.join("home");
         let config = home.join(".config").join("mmmux");
         let workspace = root.join("workspace");
@@ -588,4 +591,319 @@ esac
     let rs: Value = serde_json::from_str(&rex_spawn).unwrap();
     assert_eq!(rs["session_id"], "rex:rx_9");
     assert_eq!(rs["kernel"], "rex");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tell_delivers_over_the_daemon_socket_and_watch_resumes_from_its_cursor() {
+    use mmmux::host::HostV2Runtime;
+    use mmmux_core::ipc::{IpcClient, IpcServer};
+    use serde_json::json;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+
+    let fx = TempFixture::new_in(std::path::Path::new("/tmp"), "tell-watch");
+    let daemon = Arc::new(HostV2Runtime::new(Default::default(), None));
+    fs::create_dir_all(&fx.config).unwrap();
+    daemon
+        .ipc_state
+        .set_event_ledger_path(&fx.config.join("events.db"))
+        .unwrap();
+    daemon
+        .kernel_registry
+        .mm_native()
+        .set_tmp_root(fx.config.join("pty"));
+    daemon.guard.set_local_full_access(true);
+    daemon.install_local_mcp_handler();
+    let server = IpcServer::bind_unix(&fx.socket, daemon.ipc_state.clone())
+        .await
+        .unwrap()
+        .spawn();
+    let mut ipc = IpcClient::connect_unix(&fx.socket).await.unwrap();
+    let captured = fx.workspace.join("received.txt");
+    let spawn = ipc.sessions_spawn(json!({
+        "kernel": "mm_native",
+        "command": ["/bin/sh", "-c", "for i in 1 2 3 4 5 6; do IFS= read -r line; printf '%s\\n' \"$line\"; done > \"$1\"", "sh", captured],
+    })).await.unwrap();
+    let target = spawn["session_id"].as_str().unwrap();
+    let since = ipc.graph_snapshot().await.unwrap()["watch_cursor"].to_string();
+    let from = "rex:source";
+    let reply_to = "hc:reply";
+    let private_text = "m8a plaintext Ω canary";
+    let mm = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mmmux"));
+        cmd.env("HOME", &fx.home)
+            .env("MMMUX_SOCKET", &fx.socket)
+            .env("MMMUX_SESSION_ID", from)
+            .env("PATH", "/usr/bin:/bin");
+        cmd
+    };
+    let watch = mm()
+        .args([
+            "watch",
+            "--since",
+            &since,
+            "--session",
+            from,
+            "--kernel",
+            "mm_native",
+            "--timeout",
+            "2",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let first = mm()
+        .args([
+            "tell",
+            target,
+            private_text,
+            "--reply-to",
+            reply_to,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first.stdout).unwrap()["graph_recorded"],
+        true
+    );
+
+    let methods = ipc.call("mcp.jsonrpc", json!({ "request": {
+        "id": 2, "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "mmmux_methods" }
+    }})).await.unwrap();
+    assert!(methods.to_string().contains("mmmux.sessions.tell"));
+    let second = ipc.call("mcp.jsonrpc", json!({ "request": {
+        "id": 3, "jsonrpc": "2.0", "method": "tools/call", "params": {
+            "name": "mmmux_call", "arguments": { "method": "mmmux.sessions.tell", "params": {
+                "target": target, "message": "second message", "from_session_id": from, "wait_ms": 1500
+            }}
+        }
+    }})).await.unwrap();
+    assert!(
+        second.to_string().contains("\"timed_out\":false"),
+        "{second}"
+    );
+    let expected = format!(
+        "<mmmux from=\"{from}\" reply_to=\"{reply_to}\">\n{private_text}\n</mmmux>\n<mmmux from=\"{from}\">\nsecond message\n</mmmux>\n"
+    );
+    assert_eq!(fs::read_to_string(&captured).unwrap(), expected);
+
+    let watched = tokio::task::spawn_blocking(|| watch.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        watched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&watched.stderr)
+    );
+    let lines = String::from_utf8(watched.stdout).unwrap();
+    assert!(!lines.contains(private_text));
+    let watched: Vec<Value> = lines
+        .lines()
+        .map(|line| {
+            assert!(line.len() < 280);
+            serde_json::from_str(line).unwrap()
+        })
+        .collect();
+    assert_eq!(watched.len(), 2, "{watched:?}");
+    assert_eq!(watched[0]["event"], "communicates_with");
+    assert_eq!(
+        watched[0]["payload"]["char_len"],
+        private_text.chars().count()
+    );
+    assert_eq!(watched[1]["payload"]["msg_count"], 2);
+    let first_cursor = watched[0]["cursor"].as_u64().unwrap();
+    assert!(watched[1]["cursor"].as_u64().unwrap() > first_cursor);
+
+    let replay = mm()
+        .args([
+            "watch",
+            "--since",
+            &first_cursor.to_string(),
+            "--session",
+            from,
+            "--once",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(replay.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replay.stdout).unwrap(),
+        watched[1]
+    );
+    let list = ipc
+        .call(
+            "events.list",
+            json!({ "stream": "graph", "since_seq": first_cursor }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        list["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event == &watched[1])
+    );
+    assert!(
+        list["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["event"] == "session.ended")
+    );
+
+    let snap = ipc.graph_snapshot().await.unwrap();
+    let edge = snap["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|edge| edge["edge_kind"] == "communicates_with")
+        .unwrap();
+    assert_eq!(edge["from_node_id"], from);
+    assert_eq!(edge["to_node_id"], target);
+    let metadata: Value = serde_json::from_str(edge["metadata_json"].as_str().unwrap()).unwrap();
+    assert_eq!(metadata["msg_count"], 2);
+    assert_eq!(metadata.as_object().unwrap().len(), 3);
+    for format in ["tree", "json", "dot"] {
+        let output = mm().args(["graph", "--format", format]).output().unwrap();
+        assert!(output.status.success());
+        let rendered = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            rendered.contains("communicates_with")
+                && rendered.contains(from)
+                && rendered.contains(target)
+        );
+        assert!(!rendered.contains(private_text));
+    }
+
+    let before_wake = ipc.graph_snapshot().await.unwrap()["watch_cursor"].to_string();
+    ipc.call("wake.publish", json!({
+        "event_id": "wake_test", "run_id": "run", "task_id": "task", "dispatch_id": "dispatch",
+        "pane_id": target, "device_id": "local", "outcome": "accepted", "created_at_ms": 1,
+        "compact_summary": format!("ready token=ghp_SecretTokenVerify1234567890 {}", "长".repeat(180)),
+    })).await.unwrap();
+    let wake = mm()
+        .args([
+            "watch",
+            "--since",
+            &before_wake,
+            "--session",
+            target,
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(wake.status.success());
+    assert!(wake.stdout.len() <= 280);
+    let line = String::from_utf8(wake.stdout).unwrap();
+    assert!(line.contains("wakeup.summary") && line.contains("[REDACTED]"));
+    assert!(!line.contains("SecretTokenVerify") && !line.contains('\x1b'));
+
+    // A connected daemon rejection must never be replayed by the CLI fallback.
+    daemon.guard.kill_switch.engage();
+    let denied = mm()
+        .args(["tell", target, "should stay unsent"])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("kill switch"));
+
+    drop(ipc);
+    server.shutdown().await;
+    // Replay the committed events after a new daemon opens the same ledger.
+    let daemon = HostV2Runtime::new(Default::default(), None);
+    daemon
+        .ipc_state
+        .set_event_ledger_path(&fx.config.join("events.db"))
+        .unwrap();
+    let server = IpcServer::bind_unix(&fx.socket, daemon.ipc_state.clone())
+        .await
+        .unwrap()
+        .spawn();
+    let replay = mm()
+        .args([
+            "watch",
+            "--since",
+            &first_cursor.to_string(),
+            "--session",
+            from,
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(replay.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replay.stdout).unwrap(),
+        watched[1]
+    );
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tell_falls_back_to_offline_native_without_logging_the_message() {
+    let fx = TempFixture::new("tell-offline");
+    let ctx = fx.ctx_no_ext_mux();
+    let captured = fx.workspace.join("received.txt");
+    let spawn = run_fallback_cli_with_ctx(
+        &argv(&[
+            "spawn",
+            "--kernel",
+            "mm_native",
+            "--json",
+            "--",
+            "/bin/sh",
+            "-c",
+            "for i in 1 2 3; do IFS= read -r line; printf '%s\n' \"$line\"; done > \"$1\"",
+            "sh",
+            captured.to_str().unwrap(),
+        ]),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let session: Value = serde_json::from_str(&spawn).unwrap();
+    let target = session["session_id"].as_str().unwrap();
+    let result = run_fallback_cli_with_ctx(
+        &argv(&[
+            "tell",
+            target,
+            "offline plaintext canary",
+            "--from",
+            "cli",
+            "--wait",
+            "--timeout",
+            "3",
+            "--json",
+        ]),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let receipt: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(receipt["graph_recorded"], true);
+    assert_eq!(receipt["wait"]["state"], "done");
+    assert_eq!(
+        fs::read_to_string(captured).unwrap(),
+        "<mmmux from=\"cli\">\noffline plaintext canary\n</mmmux>\n"
+    );
+    let graph = run_fallback_cli_with_ctx(&argv(&["graph", "--json"]), &ctx)
+        .await
+        .unwrap();
+    let graph: Value = serde_json::from_str(&graph).unwrap();
+    assert_eq!(graph["edges"][0]["kind"], "communicates_with");
+    assert_eq!(graph["edges"][0]["metadata"]["msg_count"], 1);
+    assert!(!graph.to_string().contains("offline plaintext canary"));
 }

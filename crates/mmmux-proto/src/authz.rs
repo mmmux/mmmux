@@ -377,7 +377,10 @@ fn classify_call_capability(args: &Value) -> Option<Capability> {
 
     if matches!(
         method,
-        "mmmux.agent.task.dispatch" | "mmmux.agent.run" | "mmmux.agent.cancel"
+        "mmmux.agent.task.dispatch"
+            | "mmmux.agent.run"
+            | "mmmux.agent.cancel"
+            | "mmmux.sessions.tell"
     ) || method.starts_with("mmmux.agent.")
     {
         return Some(Capability::DispatchAgent);

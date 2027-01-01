@@ -9,6 +9,7 @@ use mmmux_proto::orchestration::{
     StatusConfidence, TaskChannelKind, TaskEventPayloadMode, TaskExecutionStatus,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::path::Path;
 
 /// Node kind for directed `SessionGraph` edges.
@@ -124,6 +125,69 @@ pub struct SessionEdgeRecord {
     pub metadata_json: Option<String>,
     pub created_at_ms: u64,
     pub last_active_at_ms: u64,
+}
+
+/// A cursor-bearing event in the local graph stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphPushEvent {
+    pub cursor: u64,
+    pub event: String,
+    pub payload: Value,
+}
+
+const GRAPH_EVENT_RETENTION: usize = 4096;
+
+pub(crate) fn communication_edge(
+    from: &str,
+    to: &str,
+    char_len: usize,
+    now: u64,
+    previous: Option<&SessionEdgeRecord>,
+) -> SessionEdgeRecord {
+    let now = previous.map_or(now, |edge| now.max(edge.last_active_at_ms));
+    let previous_count = previous
+        .and_then(|edge| edge.metadata_json.as_deref())
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|meta| meta["msg_count"].as_u64())
+        .unwrap_or_default();
+    SessionEdgeRecord {
+        edge_id: previous.map_or_else(|| generate_uuid_v7(now), |e| e.edge_id.clone()),
+        from_node_id: from.to_owned(),
+        from_node_kind: if from == "cli" {
+            SessionNodeKind::Human
+        } else {
+            SessionNodeKind::Session
+        },
+        to_node_id: to.to_owned(),
+        to_node_kind: SessionNodeKind::Session,
+        edge_kind: SessionEdgeKind::CommunicatesWith,
+        metadata_json: Some(
+            json!({
+                "last_msg_at_ms": now,
+                "msg_count": previous_count.saturating_add(1),
+                "char_len": char_len,
+            })
+            .to_string(),
+        ),
+        created_at_ms: previous.map_or(now, |edge| edge.created_at_ms),
+        last_active_at_ms: now,
+    }
+}
+
+pub(crate) fn communication_payload(edge: &SessionEdgeRecord, kernel: &str) -> Value {
+    let metadata = edge
+        .metadata_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or_default();
+    json!({
+        "from_session_id": redact_and_truncate_summary(&edge.from_node_id).0,
+        "to_session_id": redact_and_truncate_summary(&edge.to_node_id).0,
+        "kernel": kernel,
+        "last_msg_at_ms": metadata["last_msg_at_ms"],
+        "msg_count": metadata["msg_count"],
+        "char_len": metadata["char_len"],
+    })
 }
 
 /// Persistent row in `session_comms`.
@@ -426,6 +490,11 @@ mod sqlite_ffi {
                      excerpt_redacted TEXT,
                      payload_sha256   TEXT NOT NULL,
                      created_at_ms    INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS local_graph_events (
+                     cursor  INTEGER PRIMARY KEY AUTOINCREMENT,
+                     event   TEXT NOT NULL,
+                     payload TEXT NOT NULL
                  );
                  CREATE INDEX IF NOT EXISTS idx_session_nodes_state
                      ON session_nodes (lifecycle_state, exec_status, updated_at_ms DESC);
@@ -1141,6 +1210,71 @@ mod sqlite_ffi {
             Ok(out)
         }
 
+        pub fn append_graph_event(&mut self, event: &str, payload: &Value) -> Result<(), String> {
+            let stmt =
+                self.prepare("INSERT INTO local_graph_events (event, payload) VALUES (?1, ?2)")?;
+            Self::bind_text(&stmt, 1, event)?;
+            Self::bind_text(&stmt, 2, &payload.to_string())?;
+            if unsafe { sqlite3_step(stmt.0) } != SQLITE_DONE {
+                return Err(format!("append graph event: {}", self.last_err()));
+            }
+            self.exec_batch(&format!(
+                "DELETE FROM local_graph_events WHERE cursor <= last_insert_rowid() - {GRAPH_EVENT_RETENTION}"
+            ))
+        }
+
+        pub fn graph_event_cursor(&self) -> Result<u64, String> {
+            Ok(
+                self.query_pragma_i64("SELECT COALESCE(MAX(cursor), 0) FROM local_graph_events")?
+                    as u64,
+            )
+        }
+
+        pub fn query_graph_events(
+            &self,
+            since: u64,
+            limit: usize,
+        ) -> Result<Vec<GraphPushEvent>, String> {
+            let stmt = self.prepare(
+                "SELECT cursor, event, payload FROM local_graph_events WHERE cursor > ?1 ORDER BY cursor LIMIT ?2",
+            )?;
+            unsafe {
+                sqlite3_bind_int64(stmt.0, 1, since.min(i64::MAX as u64) as i64);
+                sqlite3_bind_int64(stmt.0, 2, limit as i64);
+            }
+            let mut events = Vec::new();
+            loop {
+                match unsafe { sqlite3_step(stmt.0) } {
+                    SQLITE_ROW => events.push(GraphPushEvent {
+                        cursor: unsafe { sqlite3_column_int64(stmt.0, 0) } as u64,
+                        event: Self::col_str(&stmt, 1),
+                        payload: serde_json::from_str(&Self::col_str(&stmt, 2))
+                            .map_err(|e| e.to_string())?,
+                    }),
+                    SQLITE_DONE => return Ok(events),
+                    _ => return Err(format!("query graph events: {}", self.last_err())),
+                }
+            }
+        }
+
+        pub fn record_communication(
+            &mut self,
+            from: &str,
+            to: &str,
+            kernel: &str,
+            char_len: usize,
+            now: u64,
+        ) -> Result<SessionEdgeRecord, String> {
+            self.exec_batch("BEGIN IMMEDIATE")?;
+            let result = self
+                .record_communication_inner(from, to, kernel, char_len, now)
+                .and_then(|edge| self.exec_batch("COMMIT").map(|()| edge));
+            if result.is_err() {
+                let _ = self.exec_batch("ROLLBACK");
+            }
+            result
+        }
+
         /// Upsert a spawned session node and, if `parent_session_id` is provided,
         /// automatically create a `spawned_by` edge (`parent -> child`).
         pub fn record_spawned_session(
@@ -1277,6 +1411,7 @@ mod sqlite_ffi {
         edges: Vec<SessionEdgeRecord>,
         comms: Vec<SessionCommRecord>,
         seen_comms: BTreeSet<String>,
+        graph_events: std::collections::VecDeque<GraphPushEvent>,
     }
 
     impl SqliteEventLedger {
@@ -1289,6 +1424,7 @@ mod sqlite_ffi {
                 edges: Vec::new(),
                 comms: Vec::new(),
                 seen_comms: BTreeSet::new(),
+                graph_events: Default::default(),
             })
         }
 
@@ -1367,6 +1503,40 @@ mod sqlite_ffi {
                 .collect();
             out.sort_by_key(|b| std::cmp::Reverse(b.last_active_at_ms));
             Ok(out)
+        }
+
+        pub fn append_graph_event(&mut self, event: &str, payload: &Value) -> Result<(), String> {
+            push_graph_event(&mut self.graph_events, event, payload.clone());
+            Ok(())
+        }
+
+        pub fn graph_event_cursor(&self) -> Result<u64, String> {
+            Ok(self.graph_events.back().map_or(0, |ev| ev.cursor))
+        }
+
+        pub fn query_graph_events(
+            &self,
+            since: u64,
+            limit: usize,
+        ) -> Result<Vec<GraphPushEvent>, String> {
+            Ok(self
+                .graph_events
+                .iter()
+                .filter(|ev| ev.cursor > since)
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+
+        pub fn record_communication(
+            &mut self,
+            from: &str,
+            to: &str,
+            kernel: &str,
+            char_len: usize,
+            now: u64,
+        ) -> Result<SessionEdgeRecord, String> {
+            self.record_communication_inner(from, to, kernel, char_len, now)
         }
 
         pub fn record_spawned_session(
@@ -1558,3 +1728,40 @@ fn release_allocator_pressure() {
 fn release_allocator_pressure() {}
 
 pub use sqlite_ffi::SqliteEventLedger;
+
+impl SqliteEventLedger {
+    fn record_communication_inner(
+        &mut self,
+        from: &str,
+        to: &str,
+        kernel: &str,
+        char_len: usize,
+        now: u64,
+    ) -> Result<SessionEdgeRecord, String> {
+        let existing =
+            self.list_session_edges(Some(to), Some(SessionEdgeKind::CommunicatesWith))?;
+        let prior = existing
+            .iter()
+            .find(|edge| edge.from_node_id == from && edge.to_node_id == to);
+        let edge = communication_edge(from, to, char_len, now, prior);
+        self.upsert_session_edge(&edge)?;
+        self.append_graph_event("communicates_with", &communication_payload(&edge, kernel))?;
+        Ok(edge)
+    }
+}
+
+pub(crate) fn push_graph_event(
+    queue: &mut std::collections::VecDeque<GraphPushEvent>,
+    event: &str,
+    payload: Value,
+) {
+    let cursor = queue.back().map_or(1, |ev| ev.cursor + 1);
+    if queue.len() >= GRAPH_EVENT_RETENTION {
+        queue.pop_front();
+    }
+    queue.push_back(GraphPushEvent {
+        cursor,
+        event: event.to_owned(),
+        payload,
+    });
+}
