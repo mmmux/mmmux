@@ -16,9 +16,11 @@ use crate::guard::{ApprovalDecision, LocalGuardPipeline};
 use crate::p2p_mesh::P2pMeshState;
 use crate::pty_attach_host::PtyAttachHostManager;
 use crate::session_kernel::{
-    CanonicalSessionId, ENV_SESSION_ID, KernelEvent, KernelKind, KernelSessionSnapshot,
-    SessionKernel, SessionKernelRegistry, SpawnSessionRequest, snapshot_to_node_record,
+    CanonicalSessionId, ENV_SESSION_ID, KernelKind, KernelSessionSnapshot, SessionKernelRegistry,
+    SpawnSessionRequest, snapshot_to_node_record,
 };
+#[cfg(unix)]
+use crate::session_kernel::{KernelEvent, SessionKernel};
 use mmmux_proto::authz::IngressAuthority;
 use mmmux_proto::entitlement::EntitlementTicket;
 use mmmux_proto::frames::{
