@@ -172,7 +172,7 @@ fn render_main_help() -> String {
          \tmm exec [--workspace <dir>] [--timeout <sec>] [--json] -- <cmd> [args...]\n\
          \tmm command <start|list|read|kill> ...\n\
          \tmm skill <list|load|install|sync> ...\n\
-         \tmm ls | mm spawn | mm send | mm wait | mm stop | mm graph [--format tree|json|dot]\n\
+         \tmm ls | mm spawn | mm send | mm tell | mm watch | mm wait | mm stop | mm graph [--format tree|json|dot]\n\
          \n\
          AI self-check & onboarding:\n\
          \tmm status --json && mm computers --json && mm native-host status --json\n\

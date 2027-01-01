@@ -147,9 +147,18 @@ class GrokAdapter extends BaseAdapter {
     return this.getSendButtonCandidates()[0] || null;
   }
 
+  getWakeSendButtonCandidates() {
+    const form = this.getInputEl()?.closest("form");
+    return this.getSendButtonCandidates().filter((el) => (
+      form ? form.contains(el) : el.getAttribute("data-testid") === "chat-submit"
+    ));
+  }
+
   getStopButtonCandidates() {
     const selectors = [
       'button[aria-label*="Stop" i]',
+      'button[aria-label^="停止"]',
+      'button[aria-label="生成を停止"]',
       'button[data-testid="stop-button"]',
       'button[data-testid*="stop" i]',
     ];
@@ -323,6 +332,16 @@ class GrokAdapter extends BaseAdapter {
     if (latest.getAttribute?.("aria-busy") === "true") return true;
     return [...(latest.querySelectorAll?.('[aria-busy="true"]') || [])]
       .some((element) => this.elementVisible(element));
+  }
+
+  isGenerating(input = this.getInputEl()) {
+    if (this.isGenerationInProgress()) return true;
+    if (!input) return undefined;
+    // An empty composer shows the voice-mode control in place of Submit.
+    const voice = input.closest("form")?.querySelector(
+      'button[aria-label="Voice mode" i], button[aria-label="语音模式"], button[aria-label="音声モード"]',
+    );
+    return this.elementVisible(voice) || this.getWakeSendButtonCandidates().length > 0 ? false : undefined;
   }
 
   async getAccountObservation(timeoutMs = 1500) {

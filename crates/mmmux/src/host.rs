@@ -7752,6 +7752,7 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
         Err(_) => return Vec::new(),
     };
 
+    let mut emitted = Vec::with_capacity(snap.terminals.len());
     let mut prepared: Vec<(
         HcTerminalInfo,
         TaskExecutionStatus,
@@ -7763,6 +7764,20 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
     for (raw_term, prev_status) in snap.terminals.iter().zip(prev_statuses) {
         let mut t = raw_term.clone();
         let (status, confidence) = HcCliAdapter::map_status(t.status.as_deref());
+        // Turn zero is the agent's startup handshake. Keep the synthetic
+        // dispatch fence active until HC reports the first real turn.
+        if t.turn == Some(0)
+            && !is_shell_agent(t.agent.as_deref())
+            && matches!(
+                status,
+                TaskExecutionStatus::Working
+                    | TaskExecutionStatus::Idle
+                    | TaskExecutionStatus::Done
+            )
+        {
+            emitted.push(hc_terminal_public_json(&t));
+            continue;
+        }
         let is_working_to_idle_done = prev_status == Some(TaskExecutionStatus::Working)
             && status == TaskExecutionStatus::Idle
             && !is_shell_agent(t.agent.as_deref());
@@ -7800,7 +7815,7 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
                 TaskExecutionStatus::Idle if is_working_to_idle_done => !has_msg,
                 _ => false,
             };
-            if need_tail && let Ok(raw_tail) = hc.read_tail(&t.address, 40) {
+            if need_tail && let Ok(raw_tail) = hc.read_tail(&t.address, 120) {
                 tail_snippet =
                     mmmux_core::secret_redactor::extract_meaningful_tail_snippet(&raw_tail);
             }
@@ -7817,16 +7832,16 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
             tail_snippet.as_deref(),
             git_tag.as_deref(),
         );
+        emitted.push(hc_terminal_public_json(&t));
         prepared.push((t, status, confidence, summary));
     }
 
-    let mut emitted = Vec::with_capacity(prepared.len());
     if let Ok(mut mon) = runtime.hc_monitor.lock() {
         for (t, status, confidence, summary) in &prepared {
             let sample = mmmux_core::channel_adapter::ChannelSample {
                 task_id: format!("hc:{}", t.address),
                 parent_session: t.parent.clone(),
-                turn_id: t.turn.map(|n| format!("turn_{n}")),
+                turn_id: t.turn.filter(|n| *n > 0).map(|n| format!("turn_{n}")),
                 dispatch_id: None,
                 status: *status,
                 confidence: *confidence,
@@ -7849,10 +7864,47 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
             {
                 let _ = runtime.ipc_state.publish_local_task_event(ev);
             }
-            emitted.push(hc_terminal_public_json(t));
         }
     }
     emitted
+}
+
+fn spawn_task_transition_sampler(
+    rt_hc: Arc<HostV2Runtime>,
+    mut hc_alive: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                changed = hc_alive.changed() => {
+                    if changed.is_err() || !*hc_alive.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    if !*hc_alive.borrow() {
+                        break;
+                    }
+                    if rt_hc.guard.kill_switch.is_engaged() {
+                        continue;
+                    }
+                    if let Ok(hc) = discover_hc_adapter(&rt_hc) {
+                        let rt_bg = Arc::clone(&rt_hc);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = refresh_hc_transitions(&rt_bg, &hc);
+                        })
+                        .await;
+                    }
+                    refresh_kernel_transitions(&rt_hc).await;
+                }
+            }
+        }
+    })
 }
 
 fn execute_mmmux_skill_tool(req_id: Value, args: &Value) -> Value {
@@ -7945,6 +7997,7 @@ fn execute_mmmux_methods_tool() -> Value {
         { "method": "mmmux.agent.task.dispatch", "params": { "target": "string?", "agent": "string?", "instruction": "string" }, "description": "Dispatch task instruction to a local or hc_remote (target=\"<machine>/<pane>\") agent, then wait via task_wait." },
         { "method": "mmmux.agent.task.status", "params": { "task_id": "string?", "terminal": "string?" }, "description": "Inspect task or agent terminal status." },
         { "method": "mmmux.agent.task.reply", "params": { "task_id": "string?", "target": "string?", "message": "string" }, "description": "Reply to a blocked or waiting agent (use target=\"<machine>/<pane>\" for hc_remote)." },
+        { "method": mmmux_core::ipc::SESSIONS_TELL_METHOD, "params": { "target": "string", "message": "string", "from_session_id": "string?", "reply_to": "string?", "wait_ms": "number?" }, "description": "Send a structured message to a session in any kernel and optionally wait for its next completion or block." },
         { "method": "mmmux.agent.task.stop", "params": { "task_id": "string?", "target": "string?" }, "description": "Interrupt/stop an agent task." }
     ]);
     json!({
@@ -9016,18 +9069,18 @@ async fn execute_mmmux_spawn_tool(
     } else {
         task.to_owned()
     };
-    let send_res = runtime
-        .kernel_registry
-        .send_text(&snap.session_id, &effective_task, true)
-        .await;
-    runtime.invalidate_terminal_list_caches();
-    sync_snapshot_to_ipc_graph(runtime, &snap);
     emit_working_dispatch_event(
         runtime,
         kernel_to_task_channel(snap.kernel),
         snap.session_id.as_str(),
         task,
     );
+    let send_res = runtime
+        .kernel_registry
+        .send_text(&snap.session_id, &effective_task, true)
+        .await;
+    runtime.invalidate_terminal_list_caches();
+    sync_snapshot_to_ipc_graph(runtime, &snap);
     let resolved_parent = snap
         .parent_session_id
         .as_ref()
@@ -9575,6 +9628,38 @@ async fn execute_mmmux_call_tool(
     };
 
     match method {
+        mmmux_core::ipc::SESSIONS_TELL_METHOD => {
+            let Ok(mut request) =
+                serde_json::from_value::<mmmux_core::ipc::SessionTellRequest>(params)
+            else {
+                return mcp_tool_error(
+                    req_id,
+                    "invalid_params",
+                    "expected tell target and message",
+                );
+            };
+            if request.from_session_id.is_none() {
+                request.from_session_id = args
+                    .get("_caller_parent_session")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            sync_hc_override_to_kernel(runtime);
+            match runtime.ipc_state.sessions_tell(request).await {
+                Ok(payload) => json!({
+                    "content": [{ "type": "text", "text": payload.to_string() }],
+                    "structuredContent": payload,
+                }),
+                Err(err) => {
+                    let code = match err.code {
+                        mmmux_core::ipc::ERR_INVALID_PARAMS => "invalid_params",
+                        mmmux_core::ipc::ERR_KILL_SWITCH_ENGAGED => "kill_switch_engaged",
+                        _ => "dispatch_failed",
+                    };
+                    mcp_tool_error(req_id, code, err.message)
+                }
+            }
+        }
         "mmmux.terminals.list" => {
             let mut machines: Vec<Value> = Vec::new();
             let mut terminals: Vec<Value> = Vec::new();
@@ -12584,42 +12669,8 @@ where
     let task_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_TASKS));
     let exec_fn = Arc::new(execute_compiled);
     let hold_timeout = cfg.approval_hold_timeout;
-    let hc_sampler_task = {
-        let rt_hc = Arc::clone(&v2_runtime);
-        let mut hc_alive = session_alive_rx.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval_at(
-                tokio::time::Instant::now() + Duration::from_secs(1),
-                Duration::from_secs(2),
-            );
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    changed = hc_alive.changed() => {
-                        if changed.is_err() || !*hc_alive.borrow() {
-                            break;
-                        }
-                    }
-                    _ = tick.tick() => {
-                        if !*hc_alive.borrow() {
-                            break;
-                        }
-                        if rt_hc.guard.kill_switch.is_engaged() {
-                            continue;
-                        }
-                        if let Ok(hc) = discover_hc_adapter(&rt_hc) {
-                            let rt_bg = Arc::clone(&rt_hc);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = refresh_hc_transitions(&rt_bg, &hc);
-                            })
-                            .await;
-                        }
-                        refresh_kernel_transitions(&rt_hc).await;
-                    }
-                }
-            }
-        })
-    };
+    let hc_sampler_task =
+        spawn_task_transition_sampler(Arc::clone(&v2_runtime), session_alive_rx.clone());
     let inventory_task = {
         let rt_inv = Arc::clone(&v2_runtime);
         let out_inv = out_tx.clone();
@@ -15305,6 +15356,16 @@ async fn run_prepared_serve(
         &format!("local events SSE listening on {}", events_info.events_url),
     );
 
+    let standalone_sampler = if prepared_ws_cfg.is_none() {
+        let (alive_tx, alive_rx) = watch::channel(!*stop_rx.borrow());
+        Some((
+            alive_tx,
+            spawn_task_transition_sampler(Arc::clone(&runtime), alive_rx),
+        ))
+    } else {
+        None
+    };
+
     // Periodically sync discovered kernel sessions into SQLite SessionGraph.
     let ipc_sync = Arc::clone(&runtime.ipc_state);
     let mut stop_sync = stop_rx.clone();
@@ -15425,6 +15486,11 @@ async fn run_prepared_serve(
         Ok(())
     };
 
+    if let Some((alive_tx, sampler)) = standalone_sampler {
+        let _ = alive_tx.send(false);
+        sampler.abort();
+        let _ = sampler.await;
+    }
     sync_task.abort();
     let _ = tokio::time::timeout(Duration::from_secs(2), sync_task).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), events_task).await;
@@ -20631,10 +20697,11 @@ EOF
   read)
     printf '\033[32mAll 14 checks passed\033[0m\nsecret=ghp_TailSecret1234567890abcd\n'
     i=0
-    while [ "$i" -lt 20 ]; do
-      printf '? for shortcuts\n'
+    while [ "$i" -lt 75 ]; do
+      printf '\n'
       i=$((i + 1))
     done
+    printf 'gpt-5.2 · 100%% context left\n? for shortcuts\n'
     ;;
   *)
     exit 1
@@ -20654,6 +20721,40 @@ esac
         let rt = Arc::new(HostV2Runtime::new(slot, Some("dev_summary_p1".to_owned())));
         *rt.hc_bin_override.write().unwrap() = Some(fake_hc.to_string_lossy().into_owned());
         let hc = discover_hc_adapter(&rt).unwrap();
+
+        // Reproduce the startup handshake after a synthetic spawn dispatch.
+        use mmmux_proto::orchestration::{TaskChannelKind, TaskExecutionStatus};
+        emit_working_dispatch_event(&rt, TaskChannelKind::Hc, "hc:t701", "start task");
+        std::fs::write(&turn_file, "0").unwrap();
+        for status in ["working", "idle", "done"] {
+            std::fs::write(&state_file, status).unwrap();
+            refresh_hc_transitions(&rt, &hc);
+        }
+        let (startup_cursor, _, startup_events) =
+            rt.ipc_state.query_local_task_events(0, true, None, 20);
+        assert_eq!(startup_events.len(), 1);
+        assert_eq!(startup_events[0].status, TaskExecutionStatus::Working);
+
+        // The first real turn can complete before the sampler sees it working.
+        std::fs::write(&turn_file, "1").unwrap();
+        std::fs::write(&state_file, "idle").unwrap();
+        refresh_hc_transitions(&rt, &hc);
+        let (_, _, events) = rt
+            .ipc_state
+            .query_local_task_events(startup_cursor, true, None, 20);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, TaskExecutionStatus::Done);
+        assert_eq!(events[0].turn_id.as_deref(), Some("turn_1"));
+        assert!(
+            events[0]
+                .summary
+                .as_deref()
+                .unwrap()
+                .contains("All 14 checks passed")
+        );
+        std::fs::write(&log_file, "").unwrap();
+        std::fs::write(&turn_file, "2").unwrap();
+        std::fs::write(&state_file, "working").unwrap();
 
         // Tick 1: working -> no hc get/read calls.
         let _ = refresh_hc_transitions(&rt, &hc);
@@ -20675,8 +20776,8 @@ esac
         let calls_still_blocked = std::fs::read_to_string(&log_file).unwrap_or_default();
         assert_eq!(calls_still_blocked.matches("get t701").count(), 1);
 
-        // Tick 5: turn advances to 2 and completes as done (no status_msg) -> fetches hc read tail snippet.
-        std::fs::write(&turn_file, "2").unwrap();
+        // Tick 5: turn advances to 3 and completes as done (no status_msg) -> fetches hc read tail snippet.
+        std::fs::write(&turn_file, "3").unwrap();
         std::fs::write(&state_file, "done").unwrap();
         let _ = refresh_hc_transitions(&rt, &hc);
 
@@ -20694,7 +20795,9 @@ esac
 
         let done_ev = events
             .iter()
-            .find(|e| e.status == mmmux_proto::orchestration::TaskExecutionStatus::Done)
+            .find(|e| {
+                e.status == TaskExecutionStatus::Done && e.turn_id.as_deref() == Some("turn_3")
+            })
             .expect("done event");
         let d_sum = done_ev.summary.as_deref().unwrap_or("");
         assert!(d_sum.contains("All 14 checks passed"));

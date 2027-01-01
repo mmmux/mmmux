@@ -1,5 +1,5 @@
 // wake-router-core.js — Engine 2 browser extension Wake Router (Channel 1).
-// Binds Gemini / ChatGPT / Claude / DeepSeek tabs as Run controller pages,
+// Binds supported WebChat tabs as Run controller pages,
 // enforces strict event_id idempotency, strips ANSI, and implements safe
 // SemiAutoDraft (default) vs guarded AutoSendWhenIdle DOM injection.
 
@@ -8,8 +8,12 @@ export const WAKE_SUPPORTED_PROVIDERS = Object.freeze([
   "chatgpt",
   "claude",
   "grok",
+  "perplexity",
+  "notion",
   "deepseek",
 ]);
+
+export const WAKE_SCOPED_PROVIDERS = Object.freeze(["grok", "perplexity", "notion"]);
 
 export const WAKE_DELIVERY_MODES = Object.freeze({
   SEMI_AUTO_DRAFT: "semi_auto_draft",
@@ -22,16 +26,19 @@ const MAX_SEEN_WAKE_EVENTS = 4096;
 const MAX_RECEIPTS_RETAINED = 128;
 
 export function detectWebChatProvider(urlRaw) {
-  let host = "";
+  let url;
   try {
-    host = new URL(String(urlRaw || "")).hostname.toLowerCase();
+    url = new URL(String(urlRaw || ""));
   } catch (_) {
     return null;
   }
+  const host = url.hostname;
   if (host === "gemini.google.com") return "gemini";
   if (host === "chatgpt.com" || host === "chat.openai.com") return "chatgpt";
   if (host === "claude.ai") return "claude";
-  if (host === "grok.com") return "grok";
+  if (url.origin === "https://grok.com") return "grok";
+  if (url.origin === "https://www.perplexity.ai") return "perplexity";
+  if (url.origin === "https://www.notion.so" || url.origin === "https://app.notion.com") return "notion";
   if (host === "chat.deepseek.com") return "deepseek";
   return null;
 }
@@ -40,7 +47,16 @@ export function normalizeControllerSessionKey(urlRaw) {
   try {
     const u = new URL(String(urlRaw || ""));
     const cleanPath = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, "") : u.pathname;
-    return `${u.origin.toLowerCase()}${cleanPath}`;
+    const base = u.origin + cleanPath;
+    if (u.origin === "https://grok.com" && /^\/project\//i.test(cleanPath)) {
+      const chats = new URLSearchParams(u.searchParams.getAll("chat").map((chat) => ["chat", chat]));
+      return chats.size ? base + "?" + chats : base;
+    }
+    if (u.origin === "https://www.notion.so" || u.origin === "https://app.notion.com") {
+      // Keep query- and fragment-based navigation in the tab binding fence.
+      return base + u.search + u.hash;
+    }
+    return base;
   } catch (_) {
     return "";
   }

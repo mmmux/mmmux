@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "27.101.1";
+const H2W_CONTENT_VERSION = "27.102.1";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -6972,6 +6972,7 @@ function normalizeHerdrMentionAlias(value) {
 
   let mmmuxLastUserInputAt = 0;
   let mmmuxSuppressSelfInput = false;
+  const scopedWakeComposer = typeof ADAPTER.isGenerating === "function";
   try {
     document.addEventListener("keydown", (evt) => {
       if (!mmmuxSuppressSelfInput && evt?.isTrusted !== false) {
@@ -7015,21 +7016,23 @@ function normalizeHerdrMentionAlias(value) {
     (document.body || document.documentElement)?.appendChild(box);
   }
 
-  function readComposerStateSafe() {
-    const comp = (typeof ADAPTER?.getInputEl === "function" ? ADAPTER.getInputEl() : null)
-      || (typeof ADAPTER?.findComposer === "function" ? ADAPTER.findComposer() : null)
-      || document.querySelector("#prompt-textarea, textarea, [contenteditable='true']");
-    const text = comp
+  function wakeComposerText(comp) {
+    return comp
       ? String("value" in comp ? comp.value : (comp.innerText || comp.textContent || ""))
-        .replace(/\u200b/g, "")
-        .trim()
+        .replace(/\u200b/g, "").trim()
       : "";
+  }
+
+  function readComposerStateSafe() {
+    const adapterComposer = ADAPTER.getInputEl?.() || null;
+    const comp = scopedWakeComposer ? adapterComposer : (adapterComposer
+      || ADAPTER.findComposer?.()
+      || document.querySelector("#prompt-textarea, textarea, [contenteditable='true']"));
     let isGenerating;
-    if (typeof isComposerGenerating === "function") {
+    if (scopedWakeComposer) {
+      isGenerating = ADAPTER.isGenerating(comp);
+    } else if (typeof isComposerGenerating === "function") {
       isGenerating = Boolean(isComposerGenerating());
-    } else if (typeof ADAPTER?.isGenerating === "function") {
-      const g = ADAPTER.isGenerating();
-      if (typeof g === "boolean") isGenerating = g;
     } else if (typeof ADAPTER?.isTurnActive === "function") {
       const g = ADAPTER.isTurnActive();
       if (typeof g === "boolean") isGenerating = g;
@@ -7043,16 +7046,17 @@ function normalizeHerdrMentionAlias(value) {
     return {
       comp,
       isGenerating,
-      composerEmpty: comp ? text.length === 0 : false,
+      composerEmpty: Boolean(comp) && wakeComposerText(comp) === "",
       userTyping: typing,
     };
   }
 
   function isWakeUrlMatched(expectedUrl) {
-    if (!expectedUrl) return true;
+    if (!expectedUrl) return !scopedWakeComposer;
     try {
       const exp = new URL(expectedUrl);
       const cur = new URL(location.href);
+      if (scopedWakeComposer) return exp.href === cur.href;
       return exp.origin === cur.origin && exp.pathname.replace(/\/+$/, "") === cur.pathname.replace(/\/+$/, "");
     } catch (_) {
       return false;
@@ -7060,19 +7064,26 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   function isUsableWakeSendButton(btn) {
-    if (!btn || btn.disabled || btn.getAttribute("aria-disabled") === "true") return false;
+    if (!btn || btn.disabled || btn.getAttribute("aria-disabled") === "true"
+        || btn.getAttribute("data-disabled") === "true") return false;
     if (typeof btn.getClientRects === "function" && btn.getClientRects().length === 0) return false;
+    if (scopedWakeComposer && btn.checkVisibility?.({ checkVisibilityCSS: true }) === false) return false;
     const meta = [
       btn.id || "",
       btn.getAttribute("data-testid") || "",
       btn.getAttribute("aria-label") || "",
       btn.innerText || "",
     ].join(" ");
-    if (/stop|interrupt|停止|voice|语音|語音/i.test(meta)) return false;
+    if (/stop|interrupt|cancel|停止|中断|中斷|voice|语音|語音/i.test(meta)) return false;
     return true;
   }
 
   function findWakeSendButton() {
+    if (scopedWakeComposer) {
+      const candidates = ADAPTER.getWakeSendButtonCandidates?.() || ADAPTER.getSendButtonCandidates();
+      const ready = candidates.filter(isUsableWakeSendButton);
+      return ready.length === 1 ? ready[0] : null;
+    }
     const adapterBtn = typeof findSendButton === "function"
       ? findSendButton()
       : (typeof ADAPTER?.findSendButton === "function" ? ADAPTER.findSendButton() : null);
@@ -7088,6 +7099,55 @@ function normalizeHerdrMentionAlias(value) {
     return null;
   }
 
+  async function deliverScopedWakeDraft({ comp }, compactText, domAction, expectedUrl) {
+    const banner = () => {
+      renderMmmuxWakeBanner(compactText);
+      return { ok: true, applied: "banner_only" };
+    };
+    const autoSend = domAction === "insert_and_send";
+    comp.focus();
+    const before = readComposerStateSafe();
+    if (!isWakeUrlMatched(expectedUrl) || before.comp !== comp || !before.composerEmpty
+        || before.userTyping || (autoSend && before.isGenerating !== false)
+        || !comp.contains(document.activeElement)) return banner();
+
+    // Use Chrome's native editing command so the page's editor model receives
+    // the input. A textContent assignment can leave a visible, unsendable draft.
+    mmmuxSuppressSelfInput = true;
+    try {
+      document.execCommand("insertText", false, compactText);
+    } finally {
+      mmmuxSuppressSelfInput = false;
+    }
+    const expectedDraft = compactText.trim();
+    const deadline = Date.now() + 600;
+    let filledComposer = null;
+    while (true) {
+      if (!isWakeUrlMatched(expectedUrl)) {
+        return { ok: false, applied: filledComposer ? "prefill_draft" : "none", reason: "session_url_changed" };
+      }
+      const live = readComposerStateSafe();
+      if (!live.userTyping && wakeComposerText(live.comp) === expectedDraft) {
+        // Some editors replace the input on the first edit. Pin the filled
+        // editor as soon as it is observed and reject later replacements.
+        if (filledComposer && live.comp !== filledComposer) break;
+        filledComposer = live.comp;
+        if (!autoSend || live.isGenerating !== false) break;
+        const button = findWakeSendButton();
+        if (button) {
+          button.click();
+          return { ok: true, applied: "insert_and_send" };
+        }
+      } else if (live.userTyping || filledComposer || (live.comp && !live.composerEmpty)) {
+        break;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(50, remaining)));
+    }
+    return filledComposer ? { ok: true, applied: "prefill_draft" } : banner();
+  }
+
   // ---- Message listener ----
   try {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -7096,6 +7156,7 @@ function normalizeHerdrMentionAlias(value) {
         sendResponse({
           ok: true,
           url: location.href,
+          scopedWakeComposer,
           isGenerating: st.isGenerating,
           composerEmpty: st.composerEmpty,
           userTyping: st.userTyping,
@@ -7104,7 +7165,7 @@ function normalizeHerdrMentionAlias(value) {
       }
       if (msg?.type === "mmmux_wake_deliver") {
         const expectedUrl = String(msg.expectedUrl || "");
-        if (expectedUrl) {
+        if (expectedUrl || scopedWakeComposer) {
           try {
             new URL(expectedUrl);
           } catch (_) {
@@ -7133,6 +7194,13 @@ function normalizeHerdrMentionAlias(value) {
           renderMmmuxWakeBanner(compactText);
           sendResponse({ ok: true, applied: "banner_only" });
           return false;
+        }
+        if (scopedWakeComposer) {
+          void deliverScopedWakeDraft(st, compactText, domAction, expectedUrl).then(sendResponse, () => {
+            renderMmmuxWakeBanner(compactText);
+            sendResponse({ ok: true, applied: "banner_only" });
+          });
+          return true;
         }
         try {
           st.comp.focus();

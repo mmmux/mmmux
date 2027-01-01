@@ -2,9 +2,9 @@
   "manifest_version": 3,
   "name": "mmmux - Dual-Engine AI Connector",
   "short_name": "mmmux",
-  "version": "27.101.1",
+  "version": "27.102.1",
   "minimum_chrome_version": "111",
-  "description": "Connect ChatGPT, Claude, Gemini, and Grok to your computers via mmmux Supervisor & Wake Router.",
+  "description": "Connect ChatGPT, Claude, Gemini, Grok, Perplexity, and Notion AI to your computers via mmmux Supervisor & Wake Router.",
   "permissions": [
     "storage",
     "scripting",
@@ -48,7 +48,10 @@
         "https://chatgpt.com/*",
         "https://claude.ai/*",
         "https://gemini.google.com/*",
-        "https://grok.com/*"
+        "https://grok.com/*",
+        "https://www.perplexity.ai/*",
+        "https://www.notion.so/*",
+        "https://app.notion.com/*"
       ]
     }
   ],
@@ -87,6 +90,47 @@
         "content/hud/tooltip.js",
         "content/hud/renderer.js",
         "content/hud/hud.js",
+        "content/wake.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://grok.com/*"
+      ],
+      "js": [
+        "content/base.js",
+        "content/injector/grok.js",
+        "performance-core.js",
+        "content/hud/state-view.js",
+        "content/hud/tooltip.js",
+        "content/hud/renderer.js",
+        "content/hud/hud.js",
+        "content/wake.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.perplexity.ai/*"
+      ],
+      "js": [
+        "content/base.js",
+        "content/injector/perplexity.js",
+        "performance-core.js",
+        "content/wake.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.notion.so/*",
+        "https://app.notion.com/*"
+      ],
+      "js": [
+        "content/base.js",
+        "content/injector/notion.js",
+        "performance-core.js",
         "content/wake.js"
       ],
       "run_at": "document_idle"

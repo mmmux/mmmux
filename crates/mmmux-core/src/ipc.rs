@@ -9,14 +9,15 @@ use crate::direct_pool_port::{
 };
 use crate::event_ledger::{
     SessionCommRecord, SessionEdgeKind, SessionEdgeRecord, SessionGraphSnapshot, SessionNodeKind,
-    SessionNodeRecord, SqliteEventLedger, generate_uuid_v7,
+    SessionNodeRecord, SqliteEventLedger, communication_edge, communication_payload,
+    generate_uuid_v7, push_graph_event,
 };
 use crate::guard::{ApprovalDecision, LocalGuardPipeline};
 use crate::p2p_mesh::P2pMeshState;
 use crate::pty_attach_host::PtyAttachHostManager;
 use crate::session_kernel::{
-    CanonicalSessionId, KernelKind, KernelSessionSnapshot, SessionKernelRegistry,
-    SpawnSessionRequest, snapshot_to_node_record,
+    CanonicalSessionId, ENV_SESSION_ID, KernelEvent, KernelKind, KernelSessionSnapshot,
+    SessionKernel, SessionKernelRegistry, SpawnSessionRequest, snapshot_to_node_record,
 };
 use mmmux_proto::authz::IngressAuthority;
 use mmmux_proto::entitlement::EntitlementTicket;
@@ -34,7 +35,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
@@ -245,16 +246,142 @@ pub type LocalMcpDispatchHandler = Arc<
 /// Synchronous provider returning live mesh observability JSON from the resident daemon.
 pub type MeshObservabilityProvider = Arc<dyn Fn() -> Value + Send + Sync>;
 
-/// Live event frame broadcast to `graph.subscribe` and `/v2/events/stream` subscribers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GraphPushEvent {
-    pub cursor: u64,
-    pub event: String,
-    pub payload: Value,
+pub use crate::event_ledger::GraphPushEvent;
+
+pub const SESSIONS_TELL_METHOD: &str = "mmmux.sessions.tell";
+pub const MAX_TELL_WAIT_MS: u64 = 45_000;
+
+#[derive(Deserialize, Serialize)]
+pub struct SessionTellRequest {
+    pub target: String,
+    pub message: String,
+    pub from_session_id: Option<String>,
+    pub reply_to: Option<String>,
+    pub wait_ms: Option<u64>,
+}
+
+impl SessionTellRequest {
+    pub fn sender(&self) -> String {
+        self.from_session_id
+            .clone()
+            .or_else(|| {
+                std::env::var(ENV_SESSION_ID)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "cli".to_owned())
+    }
+
+    pub fn validate(&self) -> Result<CanonicalSessionId, String> {
+        fn valid_id(raw: &str) -> bool {
+            !raw.trim().is_empty() && raw.len() <= 280 && !raw.chars().any(char::is_control)
+        }
+        if self.message.trim().is_empty() || self.message.contains('\0') {
+            return Err("tell requires a non-empty message without NUL bytes".to_owned());
+        }
+        if !valid_id(&self.target)
+            || !valid_id(&self.sender())
+            || self.reply_to.as_deref().is_some_and(|s| !valid_id(s))
+        {
+            return Err("tell requires valid target, sender, and reply identifiers".to_owned());
+        }
+        if self.wait_ms.is_some_and(|ms| ms > MAX_TELL_WAIT_MS) {
+            return Err("wait_ms must be at most 45000".to_owned());
+        }
+        let id = CanonicalSessionId::parse(&self.target)
+            .map_err(|_| "invalid tell target".to_owned())?;
+        if id.native_id().starts_with('-') {
+            return Err("invalid tell target".to_owned());
+        }
+        Ok(id)
+    }
+
+    pub fn envelope(&self, sender: &str) -> String {
+        fn escape_attribute(s: &str) -> String {
+            s.replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        }
+        let from = escape_attribute(sender);
+        let reply = self.reply_to.as_deref().map_or_else(String::new, |id| {
+            format!(" reply_to=\"{}\"", escape_attribute(id))
+        });
+        format!("<mmmux from=\"{from}\"{reply}>\n{}\n</mmmux>", self.message)
+    }
+}
+
+/// Observe a state change after delivery. A pre-existing idle or blocked state
+/// alone is insufficient, and HC's turn counter catches fast idle-to-idle runs.
+#[derive(PartialEq, Eq)]
+pub struct TellTargetState {
+    status: String,
+    turn: Option<u64>,
+}
+
+impl TellTargetState {
+    pub async fn read(reg: &SessionKernelRegistry, id: &CanonicalSessionId) -> Option<Self> {
+        if id.kernel() == Some(KernelKind::HerdrCore) {
+            let info = reg.herdr().get_terminal_info(id.native_id()).await.ok()?;
+            return Some(Self {
+                status: info.status?,
+                turn: info.turn,
+            });
+        }
+        let snap = reg.get_session(id).await?;
+        Some(Self {
+            status: crate::session_kernel::converge_ended_exec_status(
+                &snap.lifecycle_state,
+                &snap.exec_status,
+            ),
+            turn: None,
+        })
+    }
+
+    pub async fn wait(
+        reg: &SessionKernelRegistry,
+        id: &CanonicalSessionId,
+        mut before: Option<Self>,
+        ms: u64,
+    ) -> Value {
+        let outcome = tokio::time::timeout(Duration::from_millis(ms), async {
+            loop {
+                if let Some(current) = Self::read(reg, id).await {
+                    let converged = matches!(
+                        current.status.as_str(),
+                        "idle"
+                            | "done"
+                            | "blocked"
+                            | "failed"
+                            | "ended"
+                            | "killed"
+                            | "completed"
+                            | "needs_input"
+                            | "waiting_approval"
+                            | "error"
+                            | "settled"
+                    );
+                    if converged
+                        && current.turn != Some(0)
+                        && before.as_ref().is_some_and(|previous| previous != &current)
+                    {
+                        return current.status;
+                    }
+                    before = Some(current);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        match outcome {
+            Ok(state) => json!({"state": state, "timed_out": false}),
+            Err(_) => json!({"timed_out": true}),
+        }
+    }
 }
 
 /// Subscription filter accepted by `graph.subscribe`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphSubscribeFilter {
     #[serde(default)]
     pub kernels: Vec<String>,
@@ -292,6 +419,8 @@ pub struct DaemonIpcState {
     )>,
     graph_event_tx: tokio::sync::broadcast::Sender<GraphPushEvent>,
     graph_seq: std::sync::atomic::AtomicU64,
+    graph_history_fallback: std::sync::Mutex<VecDeque<GraphPushEvent>>,
+    graph_history_notify: tokio::sync::Notify,
     pub wake_events: RwLock<VecDeque<WakeEvent>>,
     pub seen_wake_event_ids: RwLock<BTreeSet<String>>,
     pub seen_wake_event_order: RwLock<VecDeque<String>>,
@@ -420,6 +549,8 @@ impl DaemonIpcState {
             )),
             graph_event_tx: tokio::sync::broadcast::channel(256).0,
             graph_seq: std::sync::atomic::AtomicU64::new(0),
+            graph_history_fallback: Default::default(),
+            graph_history_notify: Default::default(),
             wake_events: RwLock::new(VecDeque::new()),
             seen_wake_event_ids: RwLock::new(BTreeSet::new()),
             seen_wake_event_order: RwLock::new(VecDeque::new()),
@@ -800,6 +931,100 @@ impl DaemonIpcState {
         }
     }
 
+    pub async fn sessions_tell(&self, req: SessionTellRequest) -> Result<Value, JsonRpcError> {
+        let cid = req
+            .validate()
+            .map_err(|e| JsonRpcError::new(ERR_INVALID_PARAMS, e))?;
+        let reg = self
+            .session_registry()
+            .ok_or_else(|| JsonRpcError::new(ERR_INTERNAL, "session registry not configured"))?;
+        let kernel = cid
+            .kernel()
+            .ok_or_else(|| JsonRpcError::new(ERR_INVALID_PARAMS, "unknown session kernel"))?;
+        let sender = req.sender();
+        let wait_ms = req.wait_ms.unwrap_or_default();
+        let before = if wait_ms > 0 {
+            TellTargetState::read(&reg, &cid).await
+        } else {
+            None
+        };
+        if self.guard.kill_switch.is_engaged() {
+            return Err(JsonRpcError::new(
+                ERR_KILL_SWITCH_ENGAGED,
+                "kill switch engaged: refusing tell",
+            ));
+        }
+        // Kernel errors can contain terminal input, so keep the envelope out of receipts and audit logs.
+        reg.send_text(&cid, &req.envelope(&sender), true)
+            .await
+            .map_err(|_| {
+                JsonRpcError::new(
+                    ERR_INTERNAL,
+                    "tell delivery failed or could not be confirmed",
+                )
+            })?;
+        let graph_recorded = self
+            .record_tell(
+                &sender,
+                cid.as_str(),
+                kernel.as_str(),
+                req.message.chars().count(),
+            )
+            .is_ok();
+        let mut receipt =
+            json!({ "ok": true, "session_id": cid.as_str(), "graph_recorded": graph_recorded });
+        if wait_ms > 0 {
+            receipt["wait"] = TellTargetState::wait(&reg, &cid, before, wait_ms).await;
+        }
+        Ok(receipt)
+    }
+
+    fn record_tell(
+        &self,
+        from: &str,
+        to: &str,
+        kernel: &str,
+        char_len: usize,
+    ) -> Result<(), String> {
+        let now = now_unix_ms();
+        let mut guard = self
+            .event_ledger
+            .lock()
+            .map_err(|_| "event ledger unavailable")?;
+        let edge = if let Some(ledger) = guard.as_mut() {
+            ledger.record_communication(from, to, kernel, char_len, now)?
+        } else {
+            let mut edges = self
+                .graph_edges_fallback
+                .write()
+                .map_err(|_| "graph edges unavailable")?;
+            let previous = edges.iter_mut().find(|edge| {
+                edge.from_node_id == from
+                    && edge.to_node_id == to
+                    && edge.edge_kind == SessionEdgeKind::CommunicatesWith
+            });
+            let edge = communication_edge(from, to, char_len, now, previous.as_deref());
+            if let Some(existing) = previous {
+                *existing = edge.clone();
+            } else {
+                edges.push(edge.clone());
+            }
+            push_graph_event(
+                &mut *self
+                    .graph_history_fallback
+                    .lock()
+                    .map_err(|_| "graph history unavailable")?,
+                "communicates_with",
+                communication_payload(&edge, kernel),
+            );
+            edge
+        };
+        drop(guard);
+        self.graph_history_notify.notify_waiters();
+        self.emit_graph_event("communicates_with", communication_payload(&edge, kernel));
+        Ok(())
+    }
+
     async fn handle_sessions_stop_async(&self, id: Value, params: Value) -> JsonRpcResponse {
         let Some(reg) = self.session_registry() else {
             return JsonRpcResponse::err(
@@ -970,20 +1195,74 @@ impl DaemonIpcState {
         cursor
     }
 
+    fn publish_graph_history(&self, event: &str, payload: Value) -> Result<(), String> {
+        let mut guard = self
+            .event_ledger
+            .lock()
+            .map_err(|_| "event ledger unavailable")?;
+        if let Some(ledger) = guard.as_mut() {
+            ledger.append_graph_event(event, &payload)?;
+        } else {
+            let mut queue = self
+                .graph_history_fallback
+                .lock()
+                .map_err(|_| "graph history unavailable")?;
+            push_graph_event(&mut queue, event, payload);
+        }
+        self.graph_history_notify.notify_waiters();
+        Ok(())
+    }
+
+    fn graph_history_cursor(&self) -> Result<u64, String> {
+        let guard = self
+            .event_ledger
+            .lock()
+            .map_err(|_| "event ledger unavailable")?;
+        if let Some(ledger) = guard.as_ref() {
+            ledger.graph_event_cursor()
+        } else {
+            let queue = self
+                .graph_history_fallback
+                .lock()
+                .map_err(|_| "graph history unavailable")?;
+            Ok(queue.back().map_or(0, |event| event.cursor))
+        }
+    }
+
+    fn query_graph_history(&self, since: u64, limit: usize) -> Result<Vec<GraphPushEvent>, String> {
+        let guard = self
+            .event_ledger
+            .lock()
+            .map_err(|_| "event ledger unavailable")?;
+        if let Some(ledger) = guard.as_ref() {
+            ledger.query_graph_events(since, limit)
+        } else {
+            let queue = self
+                .graph_history_fallback
+                .lock()
+                .map_err(|_| "graph history unavailable")?;
+            Ok(queue
+                .iter()
+                .filter(|event| event.cursor > since)
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+    }
+
     pub fn upsert_graph_node(&self, node: SessionNodeRecord) -> Result<(), String> {
         let mut sanitized = node;
         if let Some(ref raw) = sanitized.compact_summary {
             let (red, _) = crate::secret_redactor::redact_and_truncate_summary(raw);
             sanitized.compact_summary = if red.is_empty() { None } else { Some(red) };
         }
-        let prev_status = if let Ok(mut lg) = self.event_ledger.lock()
+        let previous = if let Ok(mut lg) = self.event_ledger.lock()
             && let Some(ref mut ledger) = *lg
         {
             let prev = ledger
                 .get_session_node(&sanitized.session_id)
                 .ok()
-                .flatten()
-                .map(|n| n.exec_status);
+                .flatten();
             ledger.upsert_session_node(&sanitized)?;
             prev
         } else {
@@ -991,21 +1270,36 @@ impl DaemonIpcState {
                 .graph_nodes_fallback
                 .write()
                 .map_err(|_| "graph_nodes lock poisoned".to_owned())?;
-            let prev = g.get(&sanitized.session_id).map(|n| n.exec_status.clone());
-            g.insert(sanitized.session_id.clone(), sanitized.clone());
-            prev
+            g.insert(sanitized.session_id.clone(), sanitized.clone())
         };
         let ev_name =
             if sanitized.lifecycle_state == "ended" || sanitized.lifecycle_state == "destroyed" {
                 "session.ended"
-            } else if prev_status
-                .as_deref()
-                .is_some_and(|p| p != sanitized.exec_status)
+            } else if previous
+                .as_ref()
+                .is_some_and(|p| p.exec_status != sanitized.exec_status)
             {
                 "session.status_changed"
             } else {
                 "session.upserted"
             };
+        if previous.as_ref().is_none_or(|p| {
+            p.exec_status != sanitized.exec_status
+                || p.lifecycle_state != sanitized.lifecycle_state
+                || p.title != sanitized.title
+                || p.compact_summary != sanitized.compact_summary
+        }) {
+            self.publish_graph_history(
+                ev_name,
+                json!({
+                    "session_id": watch_text(&sanitized.session_id),
+                    "kernel": sanitized.kernel,
+                    "exec_status": watch_text(&sanitized.exec_status),
+                    "lifecycle_state": watch_text(&sanitized.lifecycle_state),
+                    "summary": sanitized.compact_summary.as_deref().map(watch_text),
+                }),
+            )?;
+        }
         self.emit_graph_event(
             ev_name,
             serde_json::to_value(&sanitized).unwrap_or(Value::Null),
@@ -1072,6 +1366,8 @@ impl DaemonIpcState {
         &self,
         include_ended: bool,
     ) -> Result<Value, String> {
+        // Take the replay watermark first so changes during a snapshot remain replayable.
+        let watch_cursor = self.graph_history_cursor()?;
         let snapshot: SessionGraphSnapshot = if let Ok(lg) = self.event_ledger.lock()
             && let Some(ref ledger) = *lg
         {
@@ -1117,7 +1413,10 @@ impl DaemonIpcState {
             let active_edges: Vec<SessionEdgeRecord> = snapshot
                 .edges
                 .into_iter()
-                .filter(|e| active_ids.contains(e.to_node_id.as_str()))
+                .filter(|e| {
+                    e.edge_kind == SessionEdgeKind::CommunicatesWith
+                        || active_ids.contains(e.to_node_id.as_str())
+                })
                 .collect();
             (active_nodes, active_edges)
         };
@@ -1130,6 +1429,7 @@ impl DaemonIpcState {
             "nodes": nodes,
             "edges": edges,
             "pending_approvals": pending_approvals,
+            "watch_cursor": watch_cursor,
         }))
     }
 
@@ -1352,31 +1652,46 @@ impl DaemonIpcState {
     /// or in-memory ring buffer and wake any `uplift_task` waiters.
     /// Returns `Ok(true)` when newly inserted, `Ok(false)` when deduplicated.
     pub fn publish_local_task_event(&self, ev: TaskStatusEvent) -> Result<bool, String> {
-        if let Ok(mut ledger_guard) = self.event_ledger.lock()
+        let inserted = if let Ok(mut ledger_guard) = self.event_ledger.lock()
             && let Some(ref mut ledger) = *ledger_guard
         {
-            let inserted = ledger.append_event(&ev)?;
-            if inserted {
-                self.task_event_notify.notify_waiters();
+            ledger.append_event(&ev)?
+        } else {
+            let mut queue = self
+                .task_events
+                .write()
+                .map_err(|_| "task_events poisoned".to_owned())?;
+            if queue
+                .iter()
+                .any(|existing| existing.event_id == ev.event_id)
+            {
+                return Ok(false);
             }
-            return Ok(inserted);
+            while queue.len() >= 256 {
+                queue.pop_front();
+            }
+            queue.push_back(ev.clone());
+            true
+        };
+        if inserted {
+            self.task_event_notify.notify_waiters();
+            if KernelKind::parse(ev.channel.as_str()).is_some() {
+                let summary =
+                    if ev.status == mmmux_proto::orchestration::TaskExecutionStatus::Working {
+                        None
+                    } else {
+                        ev.summary.as_deref().map(watch_text)
+                    };
+                self.publish_graph_history(
+                    "session.status_changed",
+                    json!({
+                        "session_id": watch_text(&ev.task_id), "kernel": ev.channel.as_str(),
+                        "exec_status": ev.status.as_str(), "summary": summary,
+                    }),
+                )?;
+            }
         }
-        let mut queue = self
-            .task_events
-            .write()
-            .map_err(|_| "task_events poisoned".to_owned())?;
-        if queue
-            .iter()
-            .any(|existing| existing.event_id == ev.event_id)
-        {
-            return Ok(false);
-        }
-        while queue.len() >= 256 {
-            queue.pop_front();
-        }
-        queue.push_back(ev);
-        self.task_event_notify.notify_waiters();
-        Ok(true)
+        Ok(inserted)
     }
 
     pub fn set_full_access_enabled(&self, enabled: bool) {
@@ -1683,6 +1998,18 @@ impl DaemonIpcState {
             "sessions.list" => return self.handle_sessions_list_async(id, req.params).await,
             "sessions.spawn" => return self.handle_sessions_spawn_async(id, req.params).await,
             "sessions.send" => return self.handle_sessions_send_async(id, req.params).await,
+            SESSIONS_TELL_METHOD => {
+                return match serde_json::from_value::<SessionTellRequest>(req.params) {
+                    Ok(parsed) => match self.sessions_tell(parsed).await {
+                        Ok(result) => JsonRpcResponse::ok(id, result),
+                        Err(err) => JsonRpcResponse::err(id, err),
+                    },
+                    Err(_) => JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::new(ERR_INVALID_PARAMS, "expected tell target and message"),
+                    ),
+                };
+            }
             "sessions.stop" => return self.handle_sessions_stop_async(id, req.params).await,
             "sessions.wait" => return self.handle_sessions_wait_async(id, req.params).await,
             "mcp.jsonrpc" => {
@@ -2377,6 +2704,13 @@ impl DaemonIpcState {
 
         let compact_receipt = ev.format_compact_receipt();
         let event_id = ev.event_id.clone();
+        let session = CanonicalSessionId::parse(&ev.pane_id).ok();
+        let _ = self.publish_graph_history("wakeup.summary", json!({
+            "session_id": session.as_ref().map(|s| watch_text(s.as_str())),
+            "kernel": session.as_ref().and_then(CanonicalSessionId::kernel).map(KernelKind::as_str),
+            "outcome": ev.outcome,
+            "summary": watch_text(&ev.compact_summary),
+        }));
         if let Ok(mut queue) = self.wake_events.write() {
             while queue.len() >= 64 {
                 queue.pop_front();
@@ -2535,6 +2869,21 @@ impl DaemonIpcState {
     }
 
     fn handle_events_list(&self, id: Value, params: Value) -> JsonRpcResponse {
+        if params["stream"] == "graph" {
+            let since = params["since_seq"].as_u64().unwrap_or_default();
+            return match self.query_graph_history(since, 201) {
+                Ok(mut events) => {
+                    let has_more = events.len() > 200;
+                    events.truncate(200);
+                    let latest = events.last().map_or(since, |ev| ev.cursor);
+                    JsonRpcResponse::ok(
+                        id,
+                        json!({ "latest_seq": latest, "has_more": has_more, "events": events }),
+                    )
+                }
+                Err(err) => JsonRpcResponse::err(id, JsonRpcError::new(ERR_INTERNAL, err)),
+            };
+        }
         let since_seq = params.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
         let include_acked = params
             .get("include_acked")
@@ -2825,8 +3174,38 @@ impl IpcServer {
             #[cfg(unix)]
             IpcListener::Unix { path, listener } => {
                 let handle = tokio::spawn(async move {
+                    let registry = state.session_registry();
+                    let native = registry.as_ref().map(|reg| reg.mm_native());
+                    let mut native_events = match &native {
+                        Some(kernel) => kernel.subscribe_events().await.ok(),
+                        None => None,
+                    };
                     loop {
                         tokio::select! {
+                            event = async { native_events.as_mut().expect("enabled receiver").recv().await }, if native_events.is_some() => {
+                                let kernel = native.as_ref().expect("receiver has a kernel");
+                                let device_id = registry.as_ref().expect("receiver has a registry").device_id();
+                                let snapshot = match event {
+                                    Ok(KernelEvent::SessionUpserted { session }) => kernel.get_snapshot(&session.session_id),
+                                    Ok(KernelEvent::SessionStatusChanged { session_id, .. } | KernelEvent::SessionEnded { session_id, .. }) => kernel.get_snapshot(&session_id),
+                                    Ok(KernelEvent::EdgeUpserted { .. }) => None,
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                        if let Ok(sessions) = kernel.list_sessions().await {
+                                            for snap in sessions {
+                                                let _ = state.upsert_graph_node(snapshot_to_node_record(device_id, &snap));
+                                            }
+                                        }
+                                        None
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                        native_events = None;
+                                        None
+                                    }
+                                };
+                                if let Some(snap) = snapshot {
+                                    let _ = state.upsert_graph_node(snapshot_to_node_record(device_id, &snap));
+                                }
+                            }
                             changed = shutdown_rx.changed() => {
                                 if changed.is_err() || *shutdown_rx.borrow() {
                                     break;
@@ -3051,6 +3430,18 @@ where
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
+            if request["params"]["stream"] == "graph" {
+                read_res = stream_graph_history(
+                    &state,
+                    &mut reader,
+                    &write_tx,
+                    request["id"].clone(),
+                    request["params"]["since_cursor"].as_u64(),
+                    filter,
+                )
+                .await;
+                break;
+            }
             read_res = stream_graph_events(
                 &state,
                 &mut reader,
@@ -3172,6 +3563,77 @@ fn graph_event_matches_filter(ev: &GraphPushEvent, filter: &GraphSubscribeFilter
         }
     }
     true
+}
+
+fn watch_text(raw: &str) -> String {
+    crate::secret_redactor::redact_and_truncate_summary(raw)
+        .0
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+fn history_event_matches(ev: &GraphPushEvent, filter: &GraphSubscribeFilter) -> bool {
+    let kernel_matches = filter.kernels.is_empty()
+        || filter
+            .kernels
+            .iter()
+            .any(|want| ev.payload["kernel"] == *want);
+    let session_matches = filter.session_ids.is_empty()
+        || filter.session_ids.iter().any(|want| {
+            ["session_id", "from_session_id", "to_session_id"]
+                .iter()
+                .any(|key| ev.payload[*key] == *want)
+        });
+    let state_matches = filter.states.is_empty()
+        || filter.states.iter().any(|want| {
+            ev.payload["exec_status"] == *want || ev.payload["lifecycle_state"] == *want
+        });
+    kernel_matches && session_matches && state_matches
+}
+
+async fn stream_graph_history<R: AsyncBufReadExt + Unpin>(
+    state: &DaemonIpcState,
+    reader: &mut R,
+    writer: &mpsc::Sender<Vec<u8>>,
+    id: Value,
+    since: Option<u64>,
+    filter: GraphSubscribeFilter,
+) -> Result<(), String> {
+    let mut cursor = match since {
+        Some(since) => since,
+        None => state.graph_history_cursor()?,
+    };
+    let stream = async {
+        loop {
+            let changed = state.graph_history_notify.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let events = state.query_graph_history(cursor, 200)?;
+            if events.is_empty() {
+                changed.await;
+                continue;
+            }
+            for ev in events {
+                cursor = ev.cursor;
+                if history_event_matches(&ev, &filter) {
+                    let frame = JsonRpcResponse::ok(
+                        id.clone(),
+                        serde_json::to_value(ev).map_err(|e| e.to_string())?,
+                    );
+                    let mut line = serde_json::to_vec(&frame).map_err(|e| e.to_string())?;
+                    line.push(b'\n');
+                    if writer.send(line).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        _ = reader.fill_buf() => Ok(()),
+        result = stream => result,
+    }
 }
 
 /// Streaming NDJSON handler for `graph.subscribe`. Replays missed persisted
@@ -3319,9 +3781,14 @@ pub struct IpcClient {
 impl IpcClient {
     #[cfg(unix)]
     pub async fn connect_unix(path: impl AsRef<Path>) -> Result<Self, String> {
-        let stream = UnixStream::connect(path.as_ref())
+        Self::try_connect_unix(path.as_ref())
             .await
-            .map_err(|e| format!("connect {}: {e}", path.as_ref().display()))?;
+            .map_err(|e| format!("connect {}: {e}", path.as_ref().display()))
+    }
+
+    #[cfg(unix)]
+    pub async fn try_connect_unix(path: &Path) -> std::io::Result<Self> {
+        let stream = UnixStream::connect(path).await?;
         let (r, w) = tokio::io::split(stream);
         Ok(Self {
             reader: BufReader::new(Box::new(r)),
@@ -3342,12 +3809,12 @@ impl IpcClient {
         })
     }
 
-    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, JsonRpcError> {
+    async fn send_request(&mut self, method: &str, params: Value) -> Result<(), JsonRpcError> {
         self.next_id += 1;
         let id = Value::from(self.next_id);
         let req = JsonRpcRequest {
             jsonrpc: "2.0".to_owned(),
-            id: id.clone(),
+            id,
             method: method.to_owned(),
             params,
             origin: None,
@@ -3364,10 +3831,17 @@ impl IpcClient {
             .await
             .map_err(|e| JsonRpcError::new(ERR_INTERNAL, e.to_string()))?;
 
-        let raw = read_bounded_line(&mut self.reader, MAX_IPC_LINE_BYTES)
+        Ok(())
+    }
+
+    async fn read_response(&mut self) -> Result<Option<Value>, JsonRpcError> {
+        let id = Value::from(self.next_id);
+        let Some(raw) = read_bounded_line(&mut self.reader, MAX_IPC_LINE_BYTES)
             .await
             .map_err(|e| JsonRpcError::new(ERR_INTERNAL, e))?
-            .ok_or_else(|| JsonRpcError::new(ERR_INTERNAL, "ipc server closed connection"))?;
+        else {
+            return Ok(None);
+        };
         let resp: JsonRpcResponse = serde_json::from_str(raw.trim())
             .map_err(|e| JsonRpcError::new(ERR_PARSE, e.to_string()))?;
         if resp.id != id {
@@ -3379,9 +3853,36 @@ impl IpcClient {
         if let Some(err) = resp.error {
             return Err(err);
         }
-        resp.result.ok_or_else(|| {
+        resp.result.map(Some).ok_or_else(|| {
             JsonRpcError::new(ERR_INTERNAL, "malformed json-rpc response: missing result")
         })
+    }
+
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, JsonRpcError> {
+        self.send_request(method, params).await?;
+        self.read_response()
+            .await?
+            .ok_or_else(|| JsonRpcError::new(ERR_INTERNAL, "ipc server closed connection"))
+    }
+
+    pub async fn subscribe_graph_history(
+        &mut self,
+        since: Option<u64>,
+        filter: GraphSubscribeFilter,
+    ) -> Result<(), JsonRpcError> {
+        self.send_request(
+            "graph.subscribe",
+            json!({ "stream": "graph", "since_cursor": since, "filter": filter }),
+        )
+        .await
+    }
+
+    pub async fn next_graph_event(&mut self) -> Result<Option<GraphPushEvent>, JsonRpcError> {
+        self.read_response()
+            .await?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| JsonRpcError::new(ERR_PARSE, e.to_string()))
     }
 
     pub async fn daemon_status(&mut self) -> Result<Value, JsonRpcError> {

@@ -4,7 +4,7 @@
 //! 3. `mm exec [--workspace <dir>] [--timeout <sec>] [--json] -- <cmd> [args...]`
 //! 4. `mm command <start|list|read|kill>` (SQLite `TaskChannelKind::Exec` ledger)
 //! 5. `mm skill <list|load|install|sync>`
-//! 6. Session orchestration: `mm ls|spawn|send|wait|stop|graph` (with `mm attach` in `host.rs`)
+//! 6. Session orchestration: `mm ls|spawn|send|tell|watch|wait|stop|graph` (with `mm attach` in `host.rs`)
 //!
 //! All six trees operate cleanly even when zero external multiplexers (`hc`, `rex`, `tmux`)
 //! are installed, using the built-in `mm_native` session store and `SqliteEventLedger`.
@@ -13,8 +13,14 @@ use mmmux_core::brand::BRAND_VERSION;
 use mmmux_core::channel_adapter::HcCliAdapter;
 use mmmux_core::event_ledger::{SqliteEventLedger, generate_uuid_v7};
 use mmmux_core::guard::SensitivePathGuard;
-use mmmux_core::ipc::{IpcClient, default_ipc_socket_path};
+use mmmux_core::ipc::{
+    GraphPushEvent, GraphSubscribeFilter, IpcClient, MAX_TELL_WAIT_MS, SESSIONS_TELL_METHOD,
+    SessionTellRequest, TellTargetState, default_ipc_socket_path,
+};
 use mmmux_core::secret_redactor::redact_and_truncate_summary;
+use mmmux_core::session_kernel::{
+    CanonicalSessionId, ENV_SOCKET, KernelKind, SessionKernelRegistry,
+};
 use mmmux_core::sha256_digest;
 use mmmux_proto::orchestration::{
     StatusConfidence, TaskChannelKind, TaskEventPayloadMode, TaskExecutionStatus, TaskStatusEvent,
@@ -86,6 +92,8 @@ pub fn is_fallback_subcommand(cmd: &str) -> bool {
             | "ls"
             | "spawn"
             | "send"
+            | "tell"
+            | "watch"
             | "wait"
             | "stop"
             | "graph"
@@ -116,7 +124,10 @@ impl CliContext {
             .ok_or_else(|| FallbackCliError::runtime("HOME is not set"))?;
         let config_dir =
             crate::host::default_mmmux_config_dir().map_err(FallbackCliError::runtime)?;
-        let socket_path = default_ipc_socket_path(&home_dir);
+        let socket_path = std::env::var_os(ENV_SOCKET)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_ipc_socket_path(&home_dir));
         let path_dirs = std::env::var_os("PATH")
             .map(|raw| std::env::split_paths(&raw).collect())
             .unwrap_or_default();
@@ -205,6 +216,8 @@ pub async fn run_fallback_cli_with_ctx(
         "ls" => run_session_ls(rest, ctx).await,
         "spawn" => run_session_spawn(rest, ctx).await,
         "send" => run_session_send(rest, ctx).await,
+        "tell" => run_session_tell(rest, ctx).await,
+        "watch" => run_session_watch(rest, ctx).await,
         "wait" => run_session_wait(rest, ctx).await,
         "stop" => run_session_stop(rest, ctx).await,
         "graph" => run_session_graph(rest, ctx).await,
@@ -272,6 +285,16 @@ pub fn render_fallback_help(cmd: &str) -> Option<String> {
              \n\
              Usage:\n\
              \tmm send <session_id> <text> [--no-submit] [--queue] [--idempotency-key <k>] [--json]\n"
+        }
+        "tell" => {
+            "mm tell — Send a structured message to a session on any kernel\n\
+             \tmm tell <target> <message> [--from <session_id>] [--reply-to <session_id>] [--wait [--timeout <sec>]] [--json]\n\
+             Use a kernel-prefixed target or a bare hc address. --wait observes the next completion or block (default 30s, max 45s).\n"
+        }
+        "watch" => {
+            "mm watch — Stream compact NDJSON events from the local daemon\n\
+             \tmm watch [--since <cursor>] [--session <id>] [--kernel <hc|rex|tmux|mm_native>] [--once | --timeout <sec>] [--json]\n\
+             Without --since, only new events are streamed. --once exits after the first matching event.\n"
         }
         "wait" => {
             "mm wait — Wait until a session reaches done/blocked/any state\n\
@@ -3071,6 +3094,352 @@ async fn run_session_send(args: &[String], ctx: &CliContext) -> Result<String, F
     )))
 }
 
+async fn run_session_tell(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
+    let [target, message, flags @ ..] = args else {
+        return Err(FallbackCliError::usage(
+            "usage: mm tell <target> <message> [flags]",
+        ));
+    };
+    let mut request = SessionTellRequest {
+        target: target.to_owned(),
+        message: message.to_owned(),
+        from_session_id: None,
+        reply_to: None,
+        wait_ms: None,
+    };
+    let mut wait = false;
+    let mut timeout = None;
+    let mut json_mode = false;
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--from" => request.from_session_id = Some(flag_value(&mut flags, flag)?.to_owned()),
+            "--reply-to" => request.reply_to = Some(flag_value(&mut flags, flag)?.to_owned()),
+            "--wait" => wait = true,
+            "--timeout" => {
+                timeout = Some(parse_timeout(
+                    flag_value(&mut flags, flag)?,
+                    MAX_TELL_WAIT_MS / 1000,
+                )?)
+            }
+            "--json" => json_mode = true,
+            other => {
+                return Err(FallbackCliError::usage(format!(
+                    "unknown tell flag '{other}'"
+                )));
+            }
+        }
+    }
+    if timeout.is_some() && !wait {
+        return Err(FallbackCliError::usage("--timeout requires --wait"));
+    }
+    request.wait_ms = wait.then(|| timeout.unwrap_or(DEFAULT_WAIT_TIMEOUT_SEC) * 1000);
+    request.from_session_id = Some(request.sender());
+    let id = request.validate().map_err(FallbackCliError::usage)?;
+    #[cfg(unix)]
+    let value = if !ctx.socket_path.exists() {
+        tell_offline(ctx, &id, &request).await?
+    } else {
+        match IpcClient::try_connect_unix(&ctx.socket_path).await {
+            Ok(mut client) => {
+                let params = serde_json::to_value(&request)
+                    .map_err(|e| FallbackCliError::runtime(e.to_string()))?;
+                client
+                    .call(SESSIONS_TELL_METHOD, params)
+                    .await
+                    .map_err(|e| FallbackCliError::runtime(e.message))?
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                tell_offline(ctx, &id, &request).await?
+            }
+            Err(err) => {
+                return Err(FallbackCliError::runtime(format!(
+                    "connect to daemon: {err}"
+                )));
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let value = tell_offline(ctx, &id, &request).await?;
+    let mut human = format!("sent to {id}");
+    if value["graph_recorded"] != true {
+        human.push_str(" (graph recording failed)");
+    }
+    if value["wait"]["timed_out"] == true {
+        human.push_str(" (wait timed out)");
+    } else if let Some(state) = value["wait"]["state"].as_str() {
+        human.push_str(&format!(" ({state})"));
+    }
+    format_output(json_mode, &value, human)
+}
+
+fn flag_value<'a>(
+    args: &mut impl Iterator<Item = &'a String>,
+    flag: &str,
+) -> Result<&'a str, FallbackCliError> {
+    args.next()
+        .map(String::as_str)
+        .ok_or_else(|| FallbackCliError::usage(format!("missing value for {flag}")))
+}
+
+fn parse_timeout(raw: &str, max: u64) -> Result<u64, FallbackCliError> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|secs| (1..=max).contains(secs))
+        .ok_or_else(|| FallbackCliError::usage(format!("--timeout must be 1..={max} seconds")))
+}
+
+fn graph_ledger_path(ctx: &CliContext) -> PathBuf {
+    ctx.socket_path.with_file_name("events.db")
+}
+
+async fn tell_offline(
+    ctx: &CliContext,
+    id: &CanonicalSessionId,
+    req: &SessionTellRequest,
+) -> Result<Value, FallbackCliError> {
+    let kernel = id
+        .kernel()
+        .ok_or_else(|| FallbackCliError::usage("unknown session kernel"))?;
+    let ledger_path = graph_ledger_path(ctx);
+    if let Some(dir) = ledger_path.parent()
+        && !dir.as_os_str().is_empty()
+        && !dir.exists()
+    {
+        ensure_private_dir(dir)?;
+    }
+    let mut ledger = SqliteEventLedger::open(&ledger_path).map_err(FallbackCliError::runtime)?;
+    let from = req.sender();
+    let envelope = req.envelope(&from);
+    let wait_ms = req.wait_ms.unwrap_or_default();
+    let external = if kernel == KernelKind::MmNative {
+        send_offline_native(ctx, id.native_id(), &envelope)?;
+        None
+    } else {
+        let reg = SessionKernelRegistry::new(
+            "dev_local",
+            ctx.socket_path.clone(),
+            ctx.config_dir.join("native-tmp"),
+            None,
+            ctx.find_bin("hc").map(|p| p.to_string_lossy().into_owned()),
+            None,
+        );
+        let before = if wait_ms > 0 {
+            TellTargetState::read(&reg, id).await
+        } else {
+            None
+        };
+        reg.send_text(id, &envelope, true).await.map_err(|_| {
+            FallbackCliError::runtime("tell delivery failed or could not be confirmed")
+        })?;
+        Some((reg, before))
+    };
+    let graph_recorded = ledger
+        .record_communication(
+            &from,
+            id.as_str(),
+            kernel.as_str(),
+            req.message.chars().count(),
+            now_ms(),
+        )
+        .is_ok();
+    let mut receipt =
+        json!({ "ok": true, "session_id": id.as_str(), "graph_recorded": graph_recorded });
+    if wait_ms > 0 {
+        receipt["wait"] = match external {
+            Some((reg, before)) => TellTargetState::wait(&reg, id, before, wait_ms).await,
+            None => wait_offline_native(ctx, id.native_id(), wait_ms).await,
+        };
+    }
+    Ok(receipt)
+}
+
+async fn wait_offline_native(ctx: &CliContext, native_id: &str, wait_ms: u64) -> Value {
+    let result = tokio::time::timeout(Duration::from_millis(wait_ms), async {
+        loop {
+            let mut meta = load_native_session(ctx, native_id)?;
+            refresh_native_session(ctx, &mut meta);
+            if meta.ended_at_ms.is_some() {
+                return Ok::<_, FallbackCliError>(meta.status);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(state)) => json!({ "state": state, "timed_out": false }),
+        Ok(Err(err)) => json!({ "error": err.message }),
+        Err(_) => json!({ "timed_out": true }),
+    }
+}
+
+#[cfg(unix)]
+fn send_offline_native(
+    ctx: &CliContext,
+    native_id: &str,
+    envelope: &str,
+) -> Result<(), FallbackCliError> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
+    let mut meta = load_native_session(ctx, native_id)?;
+    refresh_native_session(ctx, &mut meta);
+    if meta.ended_at_ms.is_some() {
+        return Err(FallbackCliError::runtime("native session has ended"));
+    }
+    let path = ctx.native_sessions_dir().join(native_id).join("stdin.fifo");
+    let mut fifo = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|e| FallbackCliError::runtime(format!("open session stdin: {e}")))?;
+    if !fifo
+        .metadata()
+        .map_err(|e| FallbackCliError::runtime(e.to_string()))?
+        .file_type()
+        .is_fifo()
+    {
+        return Err(FallbackCliError::runtime("session stdin is not a FIFO"));
+    }
+    let atomic_limit = unsafe { libc::fpathconf(fifo.as_raw_fd(), libc::_PC_PIPE_BUF) };
+    if atomic_limit <= 0 || envelope.len() >= atomic_limit as usize {
+        return Err(FallbackCliError::runtime(
+            "message exceeds offline native FIFO write limit",
+        ));
+    }
+    fifo.write_all(format!("{envelope}\n").as_bytes())
+        .map_err(|e| FallbackCliError::runtime(format!("write session stdin: {e}")))
+}
+
+#[cfg(not(unix))]
+fn send_offline_native(
+    _ctx: &CliContext,
+    _native_id: &str,
+    _envelope: &str,
+) -> Result<(), FallbackCliError> {
+    Err(FallbackCliError::runtime(
+        "offline native input requires Unix",
+    ))
+}
+
+async fn run_session_watch(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
+    let mut since = None;
+    let mut filter = GraphSubscribeFilter::default();
+    let mut once = false;
+    let mut timeout = None;
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--since" => {
+                since = Some(
+                    flag_value(&mut args, flag)?
+                        .parse::<u64>()
+                        .map_err(|_| FallbackCliError::usage("invalid --since cursor"))?,
+                )
+            }
+            "--session" => {
+                let raw = flag_value(&mut args, flag)?;
+                let id = if raw == "cli" {
+                    raw.to_owned()
+                } else {
+                    CanonicalSessionId::parse(raw)
+                        .map_err(|_| FallbackCliError::usage("invalid session id"))?
+                        .to_string()
+                };
+                if id != raw {
+                    filter.session_ids.push(raw.to_owned());
+                }
+                filter.session_ids.push(id);
+            }
+            "--kernel" => {
+                let kernel = KernelKind::parse(flag_value(&mut args, flag)?)
+                    .ok_or_else(|| FallbackCliError::usage("invalid kernel"))?;
+                filter.kernels.push(kernel.as_str().to_owned());
+            }
+            "--once" => once = true,
+            "--timeout" => timeout = Some(parse_timeout(flag_value(&mut args, flag)?, 86_400)?),
+            "--json" => {}
+            other => {
+                return Err(FallbackCliError::usage(format!(
+                    "unknown watch flag '{other}'"
+                )));
+            }
+        }
+    }
+    if once && timeout.is_some() {
+        return Err(FallbackCliError::usage("use either --once or --timeout"));
+    }
+    let stream = async {
+        let mut client = connect_daemon_if_running(ctx)
+            .await
+            .ok_or_else(|| FallbackCliError::runtime("cannot connect to mmmuxd.sock"))?;
+        client
+            .subscribe_graph_history(since, filter)
+            .await
+            .map_err(|e| FallbackCliError::runtime(e.message))?;
+        while let Some(event) = client
+            .next_graph_event()
+            .await
+            .map_err(|e| FallbackCliError::runtime(e.message))?
+        {
+            let mut stdout = std::io::stdout().lock();
+            let line = compact_watch_line(event);
+            if let Err(err) = writeln!(stdout, "{line}").and_then(|()| stdout.flush()) {
+                if err.kind() == std::io::ErrorKind::BrokenPipe {
+                    return Ok(String::new());
+                }
+                return Err(FallbackCliError::runtime(err.to_string()));
+            }
+            if once {
+                return Ok(String::new());
+            }
+        }
+        Err(FallbackCliError::runtime("daemon closed the event stream"))
+    };
+    tokio::select! {
+        result = stream => result,
+        signal = tokio::signal::ctrl_c() => signal.map(|()| String::new()).map_err(|e| FallbackCliError::runtime(e.to_string())),
+        _ = async { tokio::time::sleep(Duration::from_secs(timeout.unwrap_or_default())).await }, if timeout.is_some() => Ok(String::new()),
+    }
+}
+
+fn compact_watch_line(mut event: GraphPushEvent) -> String {
+    use mmmux_core::secret_redactor::truncate_utf8_bytes;
+    use mmmux_proto::orchestration::MAX_EXTERNAL_AI_SUMMARY_BYTES;
+    let budget = MAX_EXTERNAL_AI_SUMMARY_BYTES - 1;
+    // Keep JSON framing and the cursor within the same byte budget as the summary.
+    // Measure the escaped JSON, since quotes and backslashes can expand the text.
+    for field in [
+        "summary",
+        "from_session_id",
+        "to_session_id",
+        "session_id",
+        "exec_status",
+        "lifecycle_state",
+    ] {
+        let Some(text) = event.payload[field].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let len = serde_json::to_string(&event).unwrap_or_default().len();
+        if len <= budget {
+            break;
+        }
+        let mut cap = text.len().saturating_sub(len - budget);
+        loop {
+            event.payload[field] = json!(truncate_utf8_bytes(&text, cap));
+            if serde_json::to_string(&event).unwrap_or_default().len() <= budget || cap == 0 {
+                break;
+            }
+            cap /= 2;
+        }
+    }
+    serde_json::to_string(&event).unwrap_or_default()
+}
+
 async fn run_session_wait(args: &[String], ctx: &CliContext) -> Result<String, FallbackCliError> {
     let mut session_id: Option<String> = None;
     let mut until = "done".to_owned();
@@ -3404,12 +3773,24 @@ async fn run_session_graph(args: &[String], ctx: &CliContext) -> Result<String, 
                     "from": e["from_node_id"],
                     "to": e["to_node_id"],
                     "kind": e["edge_kind"],
+                    "metadata": e["metadata_json"].as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok()),
                 })
             })
             .collect();
         (ns, es)
     } else {
-        (list_all_sessions(ctx), Vec::new())
+        let path = graph_ledger_path(ctx);
+        let edges = if path.is_file() {
+            SqliteEventLedger::open(&path).and_then(|ledger| {
+                ledger.list_session_edges(None, Some(mmmux_core::event_ledger::SessionEdgeKind::CommunicatesWith))
+            }).map_err(FallbackCliError::runtime)?.into_iter().map(|edge| json!({
+                "from": edge.from_node_id, "to": edge.to_node_id, "kind": edge.edge_kind,
+                "metadata": edge.metadata_json.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok()),
+            })).collect()
+        } else {
+            Vec::new()
+        };
+        (list_all_sessions(ctx), edges)
     };
     let mut by_id: BTreeMap<String, &Value> = BTreeMap::new();
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -3419,7 +3800,7 @@ async fn run_session_graph(args: &[String], ctx: &CliContext) -> Result<String, 
         let sid = n["session_id"].as_str().unwrap_or("").to_owned();
         by_id.insert(sid.clone(), n);
     }
-    if edges.is_empty() {
+    if !edges.iter().any(|e| e["kind"] == "spawned_by") {
         for n in &nodes {
             let sid = n["session_id"].as_str().unwrap_or("").to_owned();
             if let Some(pid) = n["parent_session_id"].as_str().filter(|s| !s.is_empty()) {
@@ -3432,6 +3813,9 @@ async fn run_session_graph(args: &[String], ctx: &CliContext) -> Result<String, 
         }
     }
     for e in &edges {
+        if e["kind"] == "communicates_with" {
+            continue;
+        }
         let pid = e["from"].as_str().unwrap_or("");
         let sid = e["to"].as_str().unwrap_or("");
         if !pid.is_empty() && !sid.is_empty() {
@@ -3485,9 +3869,6 @@ async fn run_session_graph(args: &[String], ctx: &CliContext) -> Result<String, 
                     .map(str::to_owned)
                     .collect()
             };
-            if roots.is_empty() {
-                return Ok("(no sessions)".to_owned());
-            }
             for r in roots {
                 render_graph_tree(
                     &r,
@@ -3499,6 +3880,16 @@ async fn run_session_graph(args: &[String], ctx: &CliContext) -> Result<String, 
                     &mut visited,
                     &mut out,
                 );
+            }
+            for e in edges.iter().filter(|e| e["kind"] == "communicates_with") {
+                let from = e["from"].as_str().unwrap_or_default();
+                let to = e["to"].as_str().unwrap_or_default();
+                if root_filter.is_none() || visited.contains(from) || visited.contains(to) {
+                    out.push(format!("{from} ── communicates_with ──▶ {to}"));
+                }
+            }
+            if out.is_empty() {
+                out.push("(no sessions)".to_owned());
             }
             Ok(out.join("\n"))
         }
