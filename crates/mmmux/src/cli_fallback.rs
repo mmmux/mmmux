@@ -13,9 +13,11 @@ use mmmux_core::brand::BRAND_VERSION;
 use mmmux_core::channel_adapter::HcCliAdapter;
 use mmmux_core::event_ledger::{SqliteEventLedger, generate_uuid_v7};
 use mmmux_core::guard::SensitivePathGuard;
+#[cfg(unix)]
+use mmmux_core::ipc::SESSIONS_TELL_METHOD;
 use mmmux_core::ipc::{
-    GraphPushEvent, GraphSubscribeFilter, IpcClient, MAX_TELL_WAIT_MS, SESSIONS_TELL_METHOD,
-    SessionTellRequest, TellTargetState, default_ipc_socket_path,
+    GraphPushEvent, GraphSubscribeFilter, IpcClient, MAX_TELL_WAIT_MS, SessionTellRequest,
+    TellTargetState, default_ipc_socket_path,
 };
 use mmmux_core::secret_redactor::redact_and_truncate_summary;
 use mmmux_core::session_kernel::{
