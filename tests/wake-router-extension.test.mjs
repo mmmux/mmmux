@@ -218,6 +218,8 @@ test("user avoids generic DOM edits on Tier 2 chat pages | Given an outdated or 
     ["grok", "https://grok.com/"],
     ["perplexity", "https://www.perplexity.ai/"],
     ["notion", "https://app.notion.com/ai"],
+    ["deepseek", "https://chat.deepseek.com/"],
+    ["doubao", "https://www.doubao.com/chat/"],
   ]) {
     const runtime = {};
     const chrome = {

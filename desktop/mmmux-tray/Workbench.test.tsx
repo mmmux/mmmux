@@ -1,5 +1,6 @@
 import { expect, test } from "nsh/test";
 import { drawTerminalCanvas } from "./components/TerminalCanvas";
+import { formatCommunicationAge } from "./i18n";
 import { classifyTransportPath } from "./state";
 import { openTray } from "./test-tray";
 import { neutralTokens } from "./ui/tokens";
@@ -133,6 +134,55 @@ test("buildSessionGraphTree produces indented parent-child order and handles cyc
   const tree = buildSessionGraphTree(nodes, edges);
   expect(tree.length).toBe(3);
   expect(tree.some((item) => item.depth === 1)).toBe(true);
+});
+
+test("directed handoffs show peer, count and time and locate the peer without changing ancestry", async () => {
+  const parent = makeNode("hc:parent", "hc", "working", 10);
+  const worker = { ...makeNode("rex:worker", "rex", "working", 20), title: "Implementation worker" };
+  const reviewer = { ...makeNode("tmux:%3", "tmux", "idle", 30, "mac-b"), title: "Reviewer" };
+  const workerId = worker.session_id;
+  const reviewerId = reviewer.session_id;
+  const now = 1_700_000_000_000;
+  const sent: SessionEdgeRecord = {
+    edge_id: "sent",
+    edge_kind: "communicates_with",
+    from_node_id: workerId,
+    from_node_kind: "session",
+    to_node_id: reviewerId,
+    to_node_kind: "session",
+    created_at_ms: now - 180_000,
+    last_active_at_ms: now - 120_000,
+    metadata_json: JSON.stringify({ msg_count: 3, last_msg_at_ms: now - 120_000, char_len: 17 }),
+  };
+  const wb = createWorkbenchStore(createInMemoryWorkbenchPort({
+    nodes: [parent, worker, reviewer],
+    edges: [
+      { ...sent, edge_id: "spawn", edge_kind: "spawned_by", from_node_id: parent.session_id, to_node_id: workerId },
+      sent,
+      { ...sent, edge_id: "reply", from_node_id: reviewerId, to_node_id: workerId, metadata_json: "{broken", last_active_at_ms: now - 60_000 },
+      { ...sent, edge_id: "unavailable", from_node_id: "hc:ended", to_node_id: workerId, last_active_at_ms: now - 180_000, metadata_json: null },
+    ],
+  }));
+  await wb.refresh();
+  const [reply, handoff, unavailable] = wb.sessionCommunications(workerId);
+  expect([reply.direction, reply.messageCount, reply.lastMessageAtMs]).toEqual(["inbound", null, now - 60_000]);
+  expect(handoff).toEqual({ edgeId: "sent", direction: "outbound", peerId: reviewerId, peerLabel: "Reviewer", peerInTree: true, messageCount: 3, lastMessageAtMs: now - 120_000 });
+  expect(unavailable.peerInTree).toBe(false);
+  expect(wb.sessionCommunications(reviewerId)[1].direction).toBe("inbound");
+  expect(formatCommunicationAge("en", handoff.lastMessageAtMs, now)).toBe("2m ago");
+  expect(formatCommunicationAge("zh-CN", handoff.lastMessageAtMs, now)).toBe("2 分钟前");
+
+  wb.kernelFilter.set("rex");
+  wb.deviceFilter.set("mac-a");
+  wb.centerMode.set("terminal");
+  wb.locateInTree(handoff.peerId);
+  expect(wb.centerMode()).toBe("graph");
+  expect(wb.selectedSessionId()).toBe(reviewerId);
+  expect(wb.kernelFilter()).toBe("all");
+  expect(wb.deviceFilter()).toBe("all");
+  const tree = wb.graphTree();
+  expect(tree.find((entry) => entry.node.session_id === workerId)?.depth).toBe(1);
+  expect(tree.find((entry) => entry.node.session_id === reviewerId)?.depth).toBe(0);
 });
 
 test("applyDirtyRowPatch updates single rows, resizes, and drawTerminalCanvas renders runs and cursor", () => {

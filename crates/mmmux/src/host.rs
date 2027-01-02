@@ -4519,6 +4519,7 @@ impl HostV2Runtime {
                     "run_command" | "mmmux_exec" | "mmmux_exec_start" | "mmmux_exec_kill" => {
                         "Run or manage a command"
                     }
+                    "mmmux_tell" => "Send a session message",
                     "dispatch_agent" | "mmmux_prompt" | "mmmux_spawn" | "mmmux_stop" => {
                         "Dispatch an agent"
                     }
@@ -7445,11 +7446,11 @@ pub async fn collect_device_inventory_uplift(
     runtime: &Arc<HostV2Runtime>,
     transport: &str,
 ) -> mmmux_proto::orchestration::DeviceInventoryUpliftV2 {
-    use mmmux_core::session_kernel::{KernelHealth, KernelKind};
+    use mmmux_core::session_kernel::{CanonicalSessionId, KernelHealth, KernelKind};
     use mmmux_proto::orchestration::{
-        DeviceInventoryUpliftV2, MAX_INVENTORY_SESSIONS, MAX_INVENTORY_WORKSPACES,
-        RuntimeInventoryItem, SupervisorSessionSnapshot, TaskExecutionStatus,
-        WorkspaceInventoryItem,
+        DeviceInventoryUpliftV2, MAX_INVENTORY_COMMUNICATION_EDGES, MAX_INVENTORY_SESSIONS,
+        MAX_INVENTORY_WORKSPACES, RuntimeInventoryItem, SessionCommunicationEdge,
+        SupervisorSessionSnapshot, TaskExecutionStatus, WorkspaceInventoryItem,
     };
 
     let now = unix_now();
@@ -7661,6 +7662,7 @@ pub async fn collect_device_inventory_uplift(
             turn: t.turn,
             summary,
             updated_at_unix: now,
+            communicates_with: Vec::new(),
         });
     }
 
@@ -7698,6 +7700,7 @@ pub async fn collect_device_inventory_uplift(
             turn: None,
             summary,
             updated_at_unix,
+            communicates_with: Vec::new(),
         });
     }
 
@@ -7709,6 +7712,77 @@ pub async fn collect_device_inventory_uplift(
             .then_with(|| a.pane_id.cmp(&b.pane_id))
     });
     sessions.truncate(MAX_INVENTORY_SESSIONS);
+
+    let session_indices: std::collections::HashMap<_, _> = sessions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, session)| {
+            // HC CLI inventory preserves native addresses, which can contain a colon.
+            let id = if session.backend == "hc" {
+                let native_id = session
+                    .pane_id
+                    .strip_prefix("hc:")
+                    .unwrap_or(&session.pane_id);
+                CanonicalSessionId::new(KernelKind::HerdrCore, native_id)
+            } else {
+                CanonicalSessionId::parse(&session.pane_id)
+            }
+            .ok()?;
+            Some((id.to_string(), index))
+        })
+        .collect();
+    // Reserve space for the rest of the inventory in the relay's bounded frame.
+    let mut edge_bytes_left = mmmux_proto::frames::MAX_FRAME_BYTES / 2;
+    for edge in runtime
+        .ipc_state
+        .session_communication_edges()
+        .unwrap_or_default()
+    {
+        use mmmux_core::event_ledger::SessionNodeKind;
+        if edge.from_node_kind != SessionNodeKind::Session
+            || edge.to_node_kind != SessionNodeKind::Session
+        {
+            continue;
+        }
+        let (Some(&from_index), Some(&to_index)) = (
+            session_indices.get(&edge.from_node_id),
+            session_indices.get(&edge.to_node_id),
+        ) else {
+            continue;
+        };
+        let Some(metadata) = edge
+            .metadata_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        else {
+            continue;
+        };
+        let Some(msg_count) = metadata["msg_count"].as_u64().filter(|count| *count > 0) else {
+            continue;
+        };
+        let relation = SessionCommunicationEdge {
+            from_session_id: edge.from_node_id,
+            to_session_id: edge.to_node_id,
+            msg_count,
+            last_msg_at_ms: metadata["last_msg_at_ms"]
+                .as_u64()
+                .unwrap_or(edge.last_active_at_ms),
+            char_len: metadata["char_len"].as_u64(),
+        };
+        let Ok(encoded) = serde_json::to_vec(&relation) else {
+            continue;
+        };
+        let edge_bytes = encoded.len() + 1;
+        for index in std::iter::once(from_index).chain((from_index != to_index).then_some(to_index))
+        {
+            let relations = &mut sessions[index].communicates_with;
+            if relations.len() < MAX_INVENTORY_COMMUNICATION_EDGES && edge_bytes <= edge_bytes_left
+            {
+                relations.push(relation.clone());
+                edge_bytes_left -= edge_bytes;
+            }
+        }
+    }
 
     DeviceInventoryUpliftV2 {
         client_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -7851,14 +7925,7 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
                 session_file_mtime_ms: None,
                 raw_summary: Some(summary.clone()),
             };
-            let addr_hash = t
-                .address
-                .bytes()
-                .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
-            let event_id = format!(
-                "01944200-0000-7000-8000-{:012x}",
-                (now_ms ^ addr_hash ^ (t.turn.unwrap_or(0).wrapping_mul(131))) & 0xffff_ffff_ffff
-            );
+            let event_id = mmmux_core::event_ledger::generate_uuid_v7(now_ms);
             if let Some(ev) =
                 mon.observe(TaskChannelKind::Hc, &t.address, &sample, now_ms, event_id)
             {
@@ -7869,7 +7936,7 @@ fn refresh_hc_transitions(runtime: &HostV2Runtime, hc: &HcCliAdapter) -> Vec<Val
     emitted
 }
 
-fn spawn_task_transition_sampler(
+pub(crate) fn spawn_task_transition_sampler(
     rt_hc: Arc<HostV2Runtime>,
     mut hc_alive: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -8344,15 +8411,7 @@ pub async fn refresh_kernel_transitions(runtime: &HostV2Runtime) {
                 session_file_mtime_ms: None,
                 raw_summary: summary,
             };
-            let id_hash = snap
-                .session_id
-                .as_str()
-                .bytes()
-                .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
-            let event_id = format!(
-                "01944200-0000-7000-8001-{:012x}",
-                (now_ms ^ id_hash ^ (status as u64).wrapping_mul(193)) & 0xffff_ffff_ffff
-            );
+            let event_id = mmmux_core::event_ledger::generate_uuid_v7(now_ms);
             if let Some(ev) =
                 mon.observe(channel, snap.session_id.as_str(), &sample, now_ms, event_id)
             {
@@ -8497,12 +8556,7 @@ fn emit_working_dispatch_event(
         .unwrap_or_default()
         .as_millis() as u64;
     if let Ok(mut mon) = runtime.hc_monitor.lock() {
-        let monitor_key = target_id
-            .strip_prefix("hc:")
-            .or_else(|| target_id.strip_prefix("rex:"))
-            .or_else(|| target_id.strip_prefix("tmux:"))
-            .or_else(|| target_id.strip_prefix("mm_native:"))
-            .unwrap_or(target_id);
+        let monitor_key = target_id.strip_prefix("hc:").unwrap_or(target_id);
         let (summary, _sha) = mmmux_core::secret_redactor::redact_and_truncate_summary(prompt);
         let sample = mmmux_core::channel_adapter::ChannelSample {
             task_id: target_id.to_owned(),
@@ -8517,10 +8571,7 @@ fn emit_working_dispatch_event(
             session_file_mtime_ms: None,
             raw_summary: Some(summary),
         };
-        let event_id = format!(
-            "01944200-0000-7000-8002-{:012x}",
-            (now_ms.wrapping_add(1)) & 0xffff_ffff_ffff
-        );
+        let event_id = mmmux_core::event_ledger::generate_uuid_v7(now_ms);
         if let Some(ev) = mon.observe(channel, monitor_key, &sample, now_ms, event_id) {
             let _ = runtime.ipc_state.publish_local_task_event(ev);
         }
@@ -9593,6 +9644,53 @@ async fn execute_mmmux_stop_tool(
     }
 }
 
+async fn execute_mmmux_tell_tool(
+    req_id: Value,
+    params: Value,
+    args: &Value,
+    runtime: &HostV2Runtime,
+) -> Value {
+    let Ok(mut request) = serde_json::from_value::<mmmux_core::ipc::SessionTellRequest>(params)
+    else {
+        return mcp_tool_error(req_id, "invalid_params", "expected tell target and message");
+    };
+    if request.from_session_id.is_none() {
+        request.from_session_id = args
+            .get("_caller_parent_session")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    request.target = request.target.trim().to_owned();
+    if let Err(message) = request.validate_fields() {
+        return mcp_tool_error(req_id, "invalid_params", message);
+    }
+    sync_hc_override_to_kernel(runtime);
+    let qualified = request
+        .target
+        .split_once(':')
+        .is_some_and(|(prefix, _)| mmmux_core::session_kernel::KernelKind::parse(prefix).is_some());
+    if !qualified {
+        request.target = match resolve_kernel_session_target(runtime, &request.target).await {
+            Ok(session) => session.to_string(),
+            Err((code, message)) => return mcp_tool_error(req_id, &code, message),
+        };
+    }
+    match runtime.ipc_state.sessions_tell(request).await {
+        Ok(payload) => json!({
+            "content": [{ "type": "text", "text": payload.to_string() }],
+            "structuredContent": payload,
+        }),
+        Err(err) => {
+            let code = match err.code {
+                mmmux_core::ipc::ERR_INVALID_PARAMS => "invalid_params",
+                mmmux_core::ipc::ERR_KILL_SWITCH_ENGAGED => "kill_switch_engaged",
+                _ => "dispatch_failed",
+            };
+            mcp_tool_error(req_id, code, err.message)
+        }
+    }
+}
+
 async fn execute_mmmux_call_tool(
     req_id: Value,
     args: &Value,
@@ -9629,36 +9727,7 @@ async fn execute_mmmux_call_tool(
 
     match method {
         mmmux_core::ipc::SESSIONS_TELL_METHOD => {
-            let Ok(mut request) =
-                serde_json::from_value::<mmmux_core::ipc::SessionTellRequest>(params)
-            else {
-                return mcp_tool_error(
-                    req_id,
-                    "invalid_params",
-                    "expected tell target and message",
-                );
-            };
-            if request.from_session_id.is_none() {
-                request.from_session_id = args
-                    .get("_caller_parent_session")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-            }
-            sync_hc_override_to_kernel(runtime);
-            match runtime.ipc_state.sessions_tell(request).await {
-                Ok(payload) => json!({
-                    "content": [{ "type": "text", "text": payload.to_string() }],
-                    "structuredContent": payload,
-                }),
-                Err(err) => {
-                    let code = match err.code {
-                        mmmux_core::ipc::ERR_INVALID_PARAMS => "invalid_params",
-                        mmmux_core::ipc::ERR_KILL_SWITCH_ENGAGED => "kill_switch_engaged",
-                        _ => "dispatch_failed",
-                    };
-                    mcp_tool_error(req_id, code, err.message)
-                }
-            }
+            execute_mmmux_tell_tool(req_id, params, args, runtime).await
         }
         "mmmux.terminals.list" => {
             let mut machines: Vec<Value> = Vec::new();
@@ -11540,6 +11609,7 @@ pub async fn execute_local_sandboxed_mcp_tool_with_proof(
                 .and_then(Value::as_str);
             execute_mmmux_prompt_tool(req_id, &args, runtime, caller).await
         }
+        "mmmux_tell" => execute_mmmux_tell_tool(req_id, args.clone(), &args, runtime).await,
         "mmmux_spawn" => {
             let caller = compiled
                 .pointer("/params/caller_principal")
@@ -12703,7 +12773,7 @@ where
                                 "full_access": inv.full_access_enabled,
                                 "workspaces": &inv.workspaces,
                                 "runtimes": &inv.runtimes,
-                                "sessions": inv.sessions.iter().map(|s| (&s.pane_id, &s.state, s.turn, &s.summary)).collect::<Vec<_>>(),
+                                "sessions": inv.sessions.iter().map(|s| (&s.pane_id, &s.state, s.turn, &s.summary, &s.communicates_with)).collect::<Vec<_>>(),
                             })
                             .to_string();
                             let rtt_changed = inv.relay_rtt_ms != last_rtt;
@@ -20657,6 +20727,107 @@ esac
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn task_wait_wakes_for_long_hc_turn_beyond_both_cursor_windows() {
+        use mmmux_core::channel_adapter::ChannelSample;
+        use mmmux_core::event_ledger::generate_uuid_v7;
+        use mmmux_proto::orchestration::{StatusConfidence, TaskChannelKind, TaskExecutionStatus};
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let rt = Arc::new(HostV2Runtime::new(
+            crate::pool_slot::CrossDevicePoolSlot::default(),
+            Some("task-wait-cursor-test".to_owned()),
+        ));
+        let dir = std::env::temp_dir().join(generate_uuid_v7(1));
+        std::fs::create_dir(&dir).unwrap();
+        rt.ipc_state
+            .set_event_ledger_path(&dir.join("events.db"))
+            .unwrap();
+        let mut sample = ChannelSample {
+            task_id: "hc:t701".to_owned(),
+            parent_session: None,
+            turn_id: Some("turn_1".to_owned()),
+            dispatch_id: None,
+            status: TaskExecutionStatus::Working,
+            confidence: StatusConfidence::Exact,
+            foreground_is_shell: false,
+            prompt_visible: false,
+            last_activity_ms: 1,
+            session_file_mtime_ms: None,
+            raw_summary: None,
+        };
+        let working = rt
+            .hc_monitor
+            .lock()
+            .unwrap()
+            .observe(TaskChannelKind::Hc, "t701", &sample, 1, generate_uuid_v7(1))
+            .unwrap();
+        assert!(
+            rt.ipc_state
+                .publish_local_task_event(working.clone())
+                .unwrap()
+        );
+        for seq in 2..=556 {
+            let matching = seq <= 56;
+            let mut filler = working.clone();
+            filler.event_id = generate_uuid_v7(seq);
+            filler.local_seq = seq;
+            filler.task_id = if matching { "hc:t701" } else { "hc:t999" }.to_owned();
+            filler.target = if matching { "t701" } else { "t999" }.to_owned();
+            assert!(rt.ipc_state.publish_local_task_event(filler).unwrap());
+        }
+        let wait = |id, cursor| {
+            crate::mcp_stdio::handle_jsonrpc_request(
+                &rt,
+                "task-wait-cursor-test",
+                Some(ToolProfile::Pro18),
+                json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                    "name": "task_wait",
+                    "arguments": {"task_ids": ["task_t701"], "since_cursor": cursor, "timeout_ms": 45000}
+                }}),
+            )
+        };
+        let wait_started = tokio::time::Instant::now();
+        let mut in_flight = std::pin::pin!(wait(1, 1));
+        assert!(poll_fn(|cx| Poll::Ready(in_flight.as_mut().poll(cx).is_pending())).await);
+
+        sample.turn_id = Some("turn_2".to_owned());
+        sample.status = TaskExecutionStatus::Idle;
+        sample.prompt_visible = true;
+        sample.raw_summary =
+            Some("Worker finished key=ghp_LongWorkerSecret123456789abcd".to_owned());
+        let completed_at = 16 * 60 * 1000;
+        let completed = {
+            let mut monitor = rt.hc_monitor.lock().unwrap();
+            monitor.sync_min_local_seq(557);
+            monitor
+                .observe(
+                    TaskChannelKind::Hc,
+                    "t701",
+                    &sample,
+                    completed_at,
+                    generate_uuid_v7(completed_at),
+                )
+                .unwrap()
+        };
+        assert_eq!(completed.status, TaskExecutionStatus::Done);
+        assert!(rt.ipc_state.publish_local_task_event(completed).unwrap());
+
+        for response in [in_flight.await.unwrap(), wait(2, 1).await.unwrap()] {
+            let receipt = &response["result"]["structuredContent"];
+            assert_eq!(receipt["outcome"], "terminal");
+            assert_eq!(receipt["cloud_cursor"], 557);
+            let event = &receipt["events"][0];
+            assert_eq!(event["turn_id"], "turn_2");
+            let summary = event["summary"].as_str().unwrap();
+            assert!(summary.contains("Worker finished"));
+            assert!(!summary.contains("ghp_LongWorkerSecret123456789abcd"));
+        }
+        assert_eq!(wait_started.elapsed(), Duration::ZERO);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn refresh_hc_transitions_enriches_blocked_and_done_and_skips_unchanged_ticks() {
@@ -20691,8 +20862,12 @@ EOF
     if [ "$ST" = "blocked" ]; then
       echo '{{"address":"t701","status":{{"app":"claude-code","state":"blocked","title":"Confirm deploy","msg":"Need approval for key=sk-TopSecret1234567890abcd"}}}}'
     else
-      echo '{{"address":"t701","status":{{"app":"claude-code","state":"done"}}}}'
+      printf '{{"address":"t701","turn":%s,"status":{{"app":"claude-code","state":"%s"}}}}\n' "$TN" "$ST"
     fi
+    ;;
+  send)
+    printf 5 > "{turn}"
+    printf idle > "{state}"
     ;;
   read)
     printf '\033[32mAll 14 checks passed\033[0m\nsecret=ghp_TailSecret1234567890abcd\n'
@@ -20805,6 +20980,40 @@ esac
         assert!(!d_sum.contains("ghp_TailSecret1234567890abcd"));
         assert!(d_sum.len() <= 280);
         assert!(done_ev.validate().is_ok());
+
+        rt.kernel_registry.reconfigure_herdr(
+            Some(dir.join("test-hc.sock")),
+            Some(fake_hc.to_string_lossy().into_owned()),
+        );
+        let (_cancel, cancel_rx) = watch::channel(false);
+        let tell = execute_local_sandboxed_mcp_tool_with_proof(
+            json!({"id": 1, "params": { "name": "mmmux_tell", "arguments": {
+                "target": "hc:t701", "from_session_id": "rex:reviewer", "reply_to": "review-1",
+                "message": "private handoff", "wait_ms": 1000
+            }}}),
+            &rt,
+            None,
+            cancel_rx,
+        )
+        .await;
+        let receipt = &tell["structuredContent"];
+        assert_eq!(receipt["wait"]["state"], "idle", "{tell}");
+        assert_eq!(receipt["wait"]["timed_out"], false);
+        let summary = receipt["wait"]["summary"].as_str().unwrap();
+        assert!(summary.contains("All 14 checks passed"));
+        assert!(!summary.contains("ghp_TailSecret1234567890abcd"));
+        assert!(
+            std::fs::read_to_string(&log_file)
+                .unwrap()
+                .contains("<mmmux from=\"rex:reviewer\" reply_to=\"review-1\">")
+        );
+        assert!(
+            !rt.ipc_state
+                .graph_snapshot_payload()
+                .unwrap()
+                .to_string()
+                .contains("private handoff")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,10 +1,10 @@
 ---
 name: mmmux
-version: 27.102.1
+version: 27.102.2
 description: Unified mmmux middleware orchestration skill for Run / Task / Dispatch / Decision Gate / SessionStream across hc, rex, and tmux backends, with self-check, multi-client onboarding, cross-machine routing, and 10-14 step budget rules.
 ---
 
-# mmmux Orchestration Skill (`27.102.1`)
+# mmmux Orchestration Skill (`27.102.2`)
 
 `mmmux` is the **middleware control plane** between any upper orchestrator (Web Chat, IDE/ADE, Bot, or Webhook) and local or remote execution backends (`hc`, `rex`, `tmux`). Keep this entrypoint compact; load `references/*.md` on demand via `mmmux_skill(action="load", name="references/<file>.md")`.
 
@@ -45,6 +45,7 @@ description: Unified mmmux middleware orchestration skill for Run / Task / Dispa
 
 ## 5. Wake Router & Harness / Loop / Graph Rules
 
+- **Worker handoffs and reviews**: Use `mmmux_tell(target, message, from_session_id?, reply_to?, computer?, wait_ms?)` to pass a patch, request a review, or return findings across workers. Use canonical session IDs and name the sending worker when known. A delivery receipt confirms submission. A bounded wait can return a redacted completion summary. Follow `[mmmux wake]` or `task_wait` for longer work.
 - **Wake Router (`[mmmux wake]`)**: Consume compact `[mmmux wake] event=... run=... task=... pane=... outcome=... sha=... | <summary>` receipts pushed via Extension DOM (`SemiAutoDraft` default / idle-only `AutoSendWhenIdle`), Desktop Tray, or signed Webhooks instead of polling workers.
 - **Harness (Externalized Contract & State)**: Keep contracts, DAG state, and verification receipts in external files, not chat memory.
 - **Loop (Bounded Repair & Honest Terminal States)**: Fix from exact file/line defect lists with `max_attempts`; terminate strictly as `accepted`, `blocked`, or `exhausted` (never mark exhausted as accepted).
@@ -55,7 +56,7 @@ description: Unified mmmux middleware orchestration skill for Run / Task / Dispa
   - Issue independent read-only probes in parallel; strip ANSI; resolve interactive blocks in `/supervisor` or tray.
   - Offload long tasks to `mmmux_spawn` / `mmmux_prompt` / `mmmux_exec_start` -> `task_wait(task_ids, timeout_ms<=45000)` -> `mmmux_exec_read(run_id, offset, max_bytes)` or `task_events(since_cursor)`; stop workers via `mmmux_stop`. Never run shell `sleep` polling loops; yield to `[mmmux wake]`.
 
-## On-Demand References (Server `27.102.1`)
+## On-Demand References (Server `27.102.2`)
 
 - `references/bootstrap-and-self-optimization.md` — Self-install/health check, multi-client & PAT setup, cross-machine routing, 10–14 step budget playbook
 - `references/middleware-backends.md` — `hc` / `rex` / `tmux` normalization matrix, `direct_enrolled` vs `hc_remote`, and `SessionStream`

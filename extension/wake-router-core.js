@@ -11,9 +11,10 @@ export const WAKE_SUPPORTED_PROVIDERS = Object.freeze([
   "perplexity",
   "notion",
   "deepseek",
+  "doubao",
 ]);
 
-export const WAKE_SCOPED_PROVIDERS = Object.freeze(["grok", "perplexity", "notion"]);
+export const WAKE_SCOPED_PROVIDERS = Object.freeze(["grok", "perplexity", "notion", "deepseek", "doubao"]);
 
 export const WAKE_DELIVERY_MODES = Object.freeze({
   SEMI_AUTO_DRAFT: "semi_auto_draft",
@@ -39,7 +40,8 @@ export function detectWebChatProvider(urlRaw) {
   if (url.origin === "https://grok.com") return "grok";
   if (url.origin === "https://www.perplexity.ai") return "perplexity";
   if (url.origin === "https://www.notion.so" || url.origin === "https://app.notion.com") return "notion";
-  if (host === "chat.deepseek.com") return "deepseek";
+  if (url.origin === "https://chat.deepseek.com") return "deepseek";
+  if (url.origin === "https://www.doubao.com") return "doubao";
   return null;
 }
 

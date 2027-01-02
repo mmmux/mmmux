@@ -115,6 +115,58 @@ export interface SessionEdgeRecord {
   last_active_at_ms: number;
 }
 
+export interface SessionCommunication {
+  edgeId: string;
+  peerId: string;
+  peerLabel: string;
+  peerInTree: boolean;
+  direction: "inbound" | "outbound";
+  messageCount: number | null;
+  lastMessageAtMs: number;
+}
+
+function indexSessionCommunications(
+  nodes: readonly SessionNodeRecord[],
+  edges: readonly SessionEdgeRecord[],
+): Map<string, SessionCommunication[]> {
+  const sessions = new Map(nodes.map((node) => [node.session_id, node]));
+  const links = new Map<string, SessionCommunication[]>();
+  for (const edge of edges) {
+    if (edge.edge_kind !== "communicates_with" || edge.from_node_id === edge.to_node_id
+        || edge.from_node_kind !== "session" || edge.to_node_kind !== "session") continue;
+    let metadata: { msg_count?: unknown; last_msg_at_ms?: unknown } | null = null;
+    try {
+      metadata = JSON.parse(edge.metadata_json ?? "null");
+    } catch {
+      // Older or malformed metadata still leaves a usable relationship.
+    }
+    const count = metadata?.msg_count;
+    const time = metadata?.last_msg_at_ms;
+    const add = (sessionId: string, peerId: string, direction: SessionCommunication["direction"]) => {
+      if (!sessions.has(sessionId)) return;
+      const peer = sessions.get(peerId);
+      const label = [...(peer?.title?.trim() || peer?.native_id || peerId)];
+      const entries = links.get(sessionId) ?? [];
+      entries.push({
+        edgeId: edge.edge_id,
+        peerId,
+        peerLabel: label.length > 16 ? label.slice(0, 15).join("") + "…" : label.join(""),
+        peerInTree: peer !== undefined,
+        direction,
+        messageCount: typeof count === "number" && Number.isSafeInteger(count) && count > 0 ? count : null,
+        lastMessageAtMs: typeof time === "number" && Number.isFinite(time) && time > 0 ? time : edge.last_active_at_ms,
+      });
+      links.set(sessionId, entries);
+    };
+    add(edge.from_node_id, edge.to_node_id, "outbound");
+    add(edge.to_node_id, edge.from_node_id, "inbound");
+  }
+  for (const entries of links.values()) {
+    entries.sort((a, b) => b.lastMessageAtMs - a.lastMessageAtMs || a.edgeId.localeCompare(b.edgeId));
+  }
+  return links;
+}
+
 export interface GraphPendingApproval {
   approval_id: string;
   caller_principal?: string;
@@ -333,12 +385,12 @@ export function buildSessionGraphTree(
 
   for (const edge of edges) {
     if (!byId.has(edge.to_node_id)) continue;
-    if (byId.has(edge.from_node_id) && edge.from_node_id !== edge.to_node_id) {
+    if (edge.edge_kind === "spawned_by" && byId.has(edge.from_node_id) && edge.from_node_id !== edge.to_node_id) {
       hasSessionParent.add(edge.to_node_id);
       const list = children.get(edge.from_node_id) ?? [];
       list.push({ childId: edge.to_node_id, edge });
       children.set(edge.from_node_id, list);
-    } else if (!byId.has(edge.from_node_id) && !externalParent.has(edge.to_node_id)) {
+    } else if (edge.edge_kind === "controlled_by" && !byId.has(edge.from_node_id) && !externalParent.has(edge.to_node_id)) {
       externalParent.set(edge.to_node_id, edge);
     }
   }
@@ -822,6 +874,7 @@ export function createInMemoryWorkbenchPort(
 export function createWorkbenchStore(port: WorkbenchPort = createNativeWorkbenchPort()) {
   const nodes = signal<SessionNodeRecord[]>([]);
   const edges = signal<SessionEdgeRecord[]>([]);
+  const communications = signal(new Map<string, SessionCommunication[]>());
   const pendingApprovals = signal<GraphPendingApproval[]>([]);
   const cursor = signal(0);
   const loading = signal(false);
@@ -870,8 +923,11 @@ export function createWorkbenchStore(port: WorkbenchPort = createNativeWorkbench
   const selectedSessionEdges = () => {
     const sess = selectedSession();
     if (!sess) return [];
-    return edges().filter((e) => e.from_node_id === sess.session_id || e.to_node_id === sess.session_id);
+    return edges().filter((e) => e.edge_kind !== "communicates_with"
+      && (e.from_node_id === sess.session_id || e.to_node_id === sess.session_id));
   };
+
+  const sessionCommunications = (sessionId: string) => communications().get(sessionId) ?? [];
 
   async function refresh() {
     if (loading()) return;
@@ -882,6 +938,7 @@ export function createWorkbenchStore(port: WorkbenchPort = createNativeWorkbench
       cursor.set(snap.cursor);
       nodes.set(snap.nodes);
       edges.set(snap.edges);
+      communications.set(indexSessionCommunications(snap.nodes, snap.edges));
       pendingApprovals.set(snap.pending_approvals);
       if (!selectedSessionId() && snap.nodes.length > 0) {
         selectedSessionId.set(snap.nodes[0].session_id);
@@ -1096,6 +1153,7 @@ export function createWorkbenchStore(port: WorkbenchPort = createNativeWorkbench
     parentTaskGroups,
     selectedSession,
     selectedSessionEdges,
+    sessionCommunications,
     refresh,
     actOnSession,
     locateInTree,

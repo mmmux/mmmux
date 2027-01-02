@@ -919,6 +919,21 @@ pub fn probe_peer_direct_rtt_signed(
     best
 }
 
+#[cfg(unix)]
+fn tell_wait_budget(rpc: &Value) -> Duration {
+    let name = rpc.pointer("/params/name").or_else(|| rpc.get("name"));
+    if name.and_then(Value::as_str) != Some("mmmux_tell") {
+        return Duration::ZERO;
+    }
+    let wait_ms = rpc
+        .pointer("/params/arguments/wait_ms")
+        .or_else(|| rpc.pointer("/arguments/wait_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(mmmux_core::ipc::MAX_TELL_WAIT_MS);
+    Duration::from_millis(wait_ms)
+}
+
 /// P5 Authorized Cloud WSS Relay fallback via Ed25519-signed `POST /api/v2/devices/forward`.
 #[cfg(unix)]
 pub fn forward_via_cloud_hub_signed(
@@ -956,12 +971,13 @@ pub fn forward_via_cloud_hub_signed(
         "arguments": arguments,
     })
     .to_string();
+    let max_time = Duration::from_secs(20).max(Duration::from_secs(15) + tell_wait_budget(rpc));
 
     let out = std::process::Command::new("/usr/bin/curl")
         .args([
             "-sS",
             "--max-time",
-            "20",
+            &max_time.as_secs_f64().to_string(),
             "-X",
             "POST",
             "-H",
@@ -1040,6 +1056,7 @@ pub fn build_live_mesh_dispatcher(
                 "params": rpc,
             });
         }
+        let io_timeout = Duration::from_secs(15) + tell_wait_budget(&rpc_frame);
         match tier {
             TransportPriorityTier::P1EstablishedHealthyDirect
             | TransportPriorityTier::P2LanDirect => {
@@ -1059,7 +1076,7 @@ pub fn build_live_mesh_dispatcher(
                         &peer.device_id,
                         rpc_frame.clone(),
                         Duration::from_millis(800),
-                        Duration::from_secs(15),
+                        io_timeout,
                     ) {
                         Ok(res) => return Ok(res),
                         Err(e) => {
@@ -1095,7 +1112,7 @@ pub fn build_live_mesh_dispatcher(
                     &peer.device_id,
                     rpc_frame,
                     Duration::from_millis(900),
-                    Duration::from_secs(15),
+                    io_timeout,
                 )
             }
             TransportPriorityTier::P4NativeUdpP2p => Err(PoolRpcError {

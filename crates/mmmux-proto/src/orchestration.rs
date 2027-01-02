@@ -616,6 +616,7 @@ pub struct TaskEventsAckV2 {
 pub const MAX_INVENTORY_WORKSPACES: usize = 64;
 pub const MAX_INVENTORY_RUNTIMES: usize = 32;
 pub const MAX_INVENTORY_SESSIONS: usize = 128;
+pub const MAX_INVENTORY_COMMUNICATION_EDGES: usize = 32;
 
 /// Zero-secret workspace metadata reported by a connected workstation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -639,6 +640,17 @@ pub struct RuntimeInventoryItem {
     pub active_panes: u32,
 }
 
+/// Metadata for a directed message relationship between two sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCommunicationEdge {
+    pub from_session_id: String,
+    pub to_session_id: String,
+    pub msg_count: u64,
+    pub last_msg_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_len: Option<u64>,
+}
+
 /// Live terminal/agent session snapshot mapped to `/supervisor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupervisorSessionSnapshot {
@@ -654,6 +666,8 @@ pub struct SupervisorSessionSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub updated_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub communicates_with: Vec<SessionCommunicationEdge>,
 }
 
 /// Workstation-to-relay `/v2/ws` zero-secret live inventory frame (`kind: "device_inventory_uplift_v2"`).
@@ -693,6 +707,22 @@ impl DeviceInventoryUpliftV2 {
         for s in &self.sessions {
             if s.pane_id.trim().is_empty() || s.pane_id.len() > 128 {
                 return Err("session.pane_id must be 1..=128 chars".to_owned());
+            }
+            if s.communicates_with.len() > MAX_INVENTORY_COMMUNICATION_EDGES {
+                return Err(format!(
+                    "communicates_with exceeds max {MAX_INVENTORY_COMMUNICATION_EDGES}"
+                ));
+            }
+            for edge in &s.communicates_with {
+                if [&edge.from_session_id, &edge.to_session_id]
+                    .into_iter()
+                    .any(|id| {
+                        id.trim().is_empty() || id.len() > 280 || id.chars().any(char::is_control)
+                    })
+                    || edge.msg_count == 0
+                {
+                    return Err("invalid session communication edge".to_owned());
+                }
             }
             if let Some(ref sum) = s.summary {
                 if sum.contains('\x1b') {

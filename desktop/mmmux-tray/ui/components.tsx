@@ -434,6 +434,7 @@ export interface SessionRowProps {
   theme?: ThemeMode;
   onSelect: () => void;
   onAttach?: () => void;
+  children?: JSX.Element;
 }
 
 function sessionStatusBadge(status: string): { tone: BadgeTone; key: MessageKey } {
@@ -495,6 +496,7 @@ export function SessionRow(props: SessionRowProps) {
   return (
     <View
       style={{ paddingLeft: indent() }}
+      class="gap-1"
       testID={`session-row-${props.sessionId}`}
     >
       <View
@@ -505,12 +507,6 @@ export function SessionRow(props: SessionRowProps) {
           borderWidth: 1,
         }}
       >
-        <View
-          style={{
-            width: 3,
-            backgroundColor: props.selected ? t().brandPrimary : "transparent",
-          }}
-        />
         <View
           role="button"
           onPress={props.onSelect}
@@ -555,6 +551,7 @@ export function SessionRow(props: SessionRowProps) {
           </View>
         ) : null}
       </View>
+      {props.children}
     </View>
   );
 }

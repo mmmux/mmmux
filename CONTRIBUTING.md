@@ -31,3 +31,5 @@ git config core.hooksPath .githooks
 ```
 
 4. Keep each PR focused on a single problem, use lowercase conventional commit titles (`feat:`, `fix:`, `docs:`, `ci:`, `chore:`, `test:`), and ensure `node scripts/check.mjs` and Rust checks pass before requesting review.
+
+Run `node scripts/check-windows-imports.mjs` for a quick check of module-level Unix imports before pushing Rust changes. The Windows Candidate workflow runs the full Windows Clippy check.

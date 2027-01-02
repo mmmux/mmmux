@@ -3,7 +3,7 @@ import { Input } from "nsh/base";
 import { Application, Tray, Window } from "nsh/desktop";
 import { ApprovalPanel, createNoticeRouter, locateApproval, motionTokens, queueGroups } from "./approval-panel";
 import { TerminalCanvas } from "./components/TerminalCanvas";
-import { porcelainTheme, translate, type MessageKey, type Palette } from "./i18n";
+import { formatCommunicationAge, porcelainTheme, translate, type MessageKey, type Palette } from "./i18n";
 import { callBridge, launchBrowser, streamBridge } from "./native";
 import { createOnboarding, nativeOnboarding, recovery, type DetectedAgent } from "./onboarding";
 import { createPreferencesStore } from "./preferences";
@@ -82,6 +82,7 @@ const folderBusy = signal(false);
 const folderError = signal<string | null>(null);
 const cloudSnapshot = signal<CloudSnapshot | null>(null);
 const cloudBusy = signal(false);
+const nowMs = signal(Date.now());
 const revokingClientId = signal<string | null>(null);
 let daemonInstance: string | undefined;
 let stopStream: (() => void) | undefined;
@@ -330,6 +331,31 @@ function WorkbenchView() {
   const paused = () => store.killSwitchState() === "engaged";
   const kernels: KernelFilter[] = ["all", "hc", "rex", "tmux", "mm_native"];
 
+  const renderCommunications = (sessionId: string, limit?: number) => {
+    const relations = workbench.sessionCommunications(sessionId).slice(0, limit);
+    if (!relations.length) return null;
+    return (
+      <View class="flex-row gap-1 flex-wrap">
+        {relations.map((relation) => {
+          const peer = t(relation.direction === "outbound" ? "wbOutgoingMessage" : "wbIncomingMessage", { peer: relation.peerLabel });
+          const count = relation.messageCount === null ? null : t("wbCommunicationCount", { n: relation.messageCount });
+          const age = formatCommunicationAge(prefs.language(), relation.lastMessageAtMs, nowMs());
+          const label = [peer, count, age].filter(Boolean).join(" · ");
+          return (
+            <View
+              role={relation.peerInTree ? "button" : undefined}
+              onPress={relation.peerInTree ? () => workbench.locateInTree(relation.peerId) : undefined}
+              class={relation.peerInTree ? "active:opacity-70" : undefined}
+              testID={`communication-${sessionId}-${relation.edgeId}`}
+            >
+              <Badge label={label} singleLine theme={mode()} />
+            </View>
+          );
+        })}
+      </View>
+    );
+  };
+
   const renderRadarGroup = (title: string, tone: "blocked" | "working" | "done" | "neutral", rows: SessionNodeRecord[]) => {
     if (!rows.length) return null;
     return (
@@ -526,7 +552,9 @@ function WorkbenchView() {
                       theme={mode()}
                       onSelect={() => workbench.selectedSessionId.set(entry.node.session_id)}
                       onAttach={() => workbench.openWorkerReadOnly(entry.node.session_id)}
-                    />
+                    >
+                      {renderCommunications(entry.node.session_id, 2)}
+                    </SessionRow>
                   ))}
                 </View>
               ) : (
@@ -698,6 +726,12 @@ function WorkbenchView() {
                     onPress={() => { workbench.openExternalTerminal(selected()); }}
                   />
                 </View>
+                {workbench.sessionCommunications(selected()!.session_id).length ? (
+                  <View class="gap-1 pt-1">
+                    <Text class="text-xs font-semibold" style={{ color: nt().textSecondary }}>{t("wbCommunications")}</Text>
+                    {renderCommunications(selected()!.session_id)}
+                  </View>
+                ) : null}
                 <View class="gap-1 pt-1">
                   <Text class="text-xs font-semibold" style={{ color: nt().textSecondary }}>{t("wbAncestryHeading")}</Text>
                   {workbench.selectedSessionEdges().length ? (
@@ -1595,6 +1629,7 @@ export function TrayApp() {
       }
     });
     const cloudTimer = setInterval(() => {
+      nowMs.set(Date.now());
       if (flow.result()?.paired) {
         void refreshCloudSnapshot();
       }

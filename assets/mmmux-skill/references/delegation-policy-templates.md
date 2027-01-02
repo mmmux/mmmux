@@ -16,6 +16,7 @@ Copy one of the snippets below into your project's `AGENTS.md` / `CLAUDE.md` / `
 ```markdown
 ## Subagent Delegation Policy (Prefer mmmux)
 - Prefer `mmmux_spawn({ agent, task, workspace?, parent_session_id?, name?, kernel?, computer? })` when delegating coding subtasks so every worker is visible, persistent, attached to the `SessionGraph` parent-child task tree (`spawned_by` + `controlled_by`), and inspectable in the NSH Workbench or `/supervisor`.
+- Use `mmmux_tell({ target, message, from_session_id, computer?, reply_to?, wait_ms? })` for lateral handoffs. Send the commit or file paths, review scope, and expected verdict to the reviewer. Use `reply_to` for an existing handoff reference and `approval_id` when resuming the same approved call. A timed-out wait still means the message was delivered, so use `task_wait` or `[mmmux wake]` to track completion. The Workbench shows message direction, count, and last activity through `communicates_with` metadata.
 - Always pass scoped `task` instructions with clear verification commands; do not overlap write scopes across parallel workers.
 - Wait for completion via `task_wait(timeout_ms<=45000)` or yield to `[mmmux wake]`; stop stuck or obsolete workers with `mmmux_stop({ target, force? })`.
 ```

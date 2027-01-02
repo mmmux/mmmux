@@ -402,7 +402,8 @@ function siteLabel(site) {
   if (site === "perplexity") return t("cc_site_perplexity");
   if (site === "notion") return t("cc_site_notion");
   if (site === "z.ai" || site === "zai") return "z.ai";
-  if (site === "deepseek") return "DeepSeek";
+  if (site === "deepseek") return t("cc_site_deepseek");
+  if (site === "doubao") return t("cc_site_doubao");
   return site || t("cc_page_unknown_site");
 }
 
