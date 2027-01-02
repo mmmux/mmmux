@@ -157,7 +157,9 @@ pub fn required_capability_for_tool(tool_name: &str, args: &Value) -> Option<Cap
         "mmmux_exec" | "mmmux_exec_start" | "mmmux_exec_read" | "mmmux_exec_kill" => {
             Some(Capability::ExecCmd)
         }
-        "mmmux_prompt" | "mmmux_spawn" | "mmmux_stop" => Some(Capability::DispatchAgent),
+        "mmmux_prompt" | "mmmux_tell" | "mmmux_spawn" | "mmmux_stop" => {
+            Some(Capability::DispatchAgent)
+        }
 
         // `mmmux_git` distinguishes read-only inspection from mutating git ops
         "mmmux_git" => Some(classify_git_capability(args)),

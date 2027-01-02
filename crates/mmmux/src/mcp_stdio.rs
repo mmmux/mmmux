@@ -475,6 +475,24 @@ pub fn pro_tool_catalog() -> Vec<Value> {
             exec_open_world_annotations,
         ),
         (
+            "mmmux_tell",
+            "Deliver a structured message to another session for a handoff or review. Records a metadata-only communication edge and optionally waits for a redacted completion receipt. Resume approval_pending with approval_id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "computer": { "type": "string", "description": "Target enrolled computer." },
+                    "target": { "type": "string", "description": "Session ID (hc, rex, tmux, mm_native) or terminal name." },
+                    "message": { "type": "string", "description": "Handoff, review request, or reply to deliver." },
+                    "from_session_id": { "type": "string", "description": "Sending session ID; defaults to the calling session when known." },
+                    "reply_to": { "type": "string", "description": "Optional reply reference passed in the message envelope." },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": mmmux_core::ipc::MAX_TELL_WAIT_MS, "description": "Optional completion wait in milliseconds. Omit or pass 0 for a delivery-only receipt." },
+                    "approval_id": { "type": "string", "description": "Single-use ticket for resuming an approved delivery." }
+                },
+                "required": ["target", "message"]
+            }),
+            exec_open_world_annotations,
+        ),
+        (
             "mmmux_spawn",
             "Launch a visible, persistent coding worker or subagent (e.g. codex, claude, agy, pi, opencode, shell) and deliver its initial task. Automatically associates the worker with the current session in the parent-child task tree and returns a workbench deep-link.",
             json!({
@@ -827,37 +845,40 @@ pub async fn handle_jsonrpc_request_with_caller(
                         .unwrap_or(mmmux_proto::orchestration::DEFAULT_TASK_WAIT_TIMEOUT_MS)
                         .clamp(1, mmmux_proto::orchestration::MAX_TASK_WAIT_TIMEOUT_MS);
                     let deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                    let mut cursor = since_cursor;
                     loop {
-                        crate::host::refresh_kernel_transitions(runtime).await;
-                        let (latest_cursor, _has_more, events) = runtime
+                        // Register before reading the ledger so a completion published
+                        // between the read and the await cannot be missed.
+                        let changed = runtime.ipc_state.task_event_notify.notified();
+                        let (latest_cursor, has_more, events) = runtime
                             .ipc_state
-                            .query_local_task_events(since_cursor, true, task_ids.as_deref(), 50);
+                            .query_local_task_events(cursor, true, task_ids.as_deref(), 50);
+                        cursor = latest_cursor;
                         let terminal: Vec<_> = events
                             .into_iter()
                             .filter(|e| e.status.is_terminal())
                             .collect();
-                        if !terminal.is_empty() {
-                            let cur = terminal
-                                .last()
-                                .map(|e| e.local_seq)
-                                .unwrap_or(latest_cursor);
+                        if let Some(last) = terminal.last() {
                             break json!({
                                 "outcome": "terminal",
-                                "cloud_cursor": cur,
+                                "cloud_cursor": last.local_seq,
                                 "timed_out": false,
                                 "events": terminal
                             });
                         }
-                        if std::time::Instant::now() >= deadline {
+                        if tokio::time::Instant::now() >= deadline {
                             break json!({
                                 "outcome": "still_running",
-                                "cloud_cursor": latest_cursor,
+                                "cloud_cursor": cursor,
                                 "timed_out": true,
                                 "events": []
                             });
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        if !has_more {
+                            // Recheck once at the deadline for events racing the timer.
+                            let _ = tokio::time::timeout_at(deadline, changed).await;
+                        }
                     }
                 };
                 return Some(json!({
@@ -971,13 +992,16 @@ pub async fn handle_jsonrpc_request_with_caller(
                     || target_computer.eq_ignore_ascii_case(&local_name);
                 if !targets_self {
                     let remote_peer = runtime.ipc_state.computers.read().ok().and_then(|list| {
-                        list.iter()
-                            .find(|c| {
-                                c.device_id != device_id
-                                    && (c.device_id == target_computer
-                                        || c.name.eq_ignore_ascii_case(target_computer))
-                            })
-                            .cloned()
+                        let mut matches = list.iter().filter(|c| {
+                            c.device_id != device_id
+                                && (c.device_id == target_computer
+                                    || c.name.eq_ignore_ascii_case(target_computer))
+                        });
+                        let peer = matches.next()?;
+                        if tool_name == "mmmux_tell" && (!peer.online || matches.next().is_some()) {
+                            return None;
+                        }
+                        Some(peer.clone())
                     });
                     if let Some(peer) = remote_peer {
                         use mmmux_core::direct_pool_port::{
@@ -1031,6 +1055,17 @@ pub async fn handle_jsonrpc_request_with_caller(
                                 }
                             }),
                         });
+                    }
+                    if tool_name == "mmmux_tell" {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": "Target computer is unavailable or ambiguous. Use an online device ID." }],
+                                "structuredContent": { "ok": false, "code": "remote_dispatch_failed" }
+                            }
+                        }));
                     }
                 }
             }
@@ -1209,6 +1244,17 @@ async fn try_delegate_to_resident_daemon(
                     return None;
                 }
                 *client_slot = None;
+                if req.pointer("/params/name").and_then(Value::as_str) == Some("mmmux_tell") {
+                    return Some(Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req.get("id"),
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": "Tell delivery could not be confirmed" }],
+                            "structuredContent": { "ok": false, "code": "post_send_unknown_fail_closed" }
+                        }
+                    })));
+                }
                 if attempt == 0 {
                     continue;
                 }
@@ -1236,6 +1282,7 @@ pub async fn run_stdio(opts: StdioMcpOptions) -> Result<(), String> {
     // local IDE/Agent clients share one SessionGraph, MmNativeKernel, Guard, and pool.
     let mut resident_client = connect_verified_resident_daemon(&config_dir).await;
     let mut fallback_runtime: Option<Arc<HostV2Runtime>> = None;
+    let mut fallback_sampler = None;
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -1281,6 +1328,10 @@ pub async fn run_stdio(opts: StdioMcpOptions) -> Result<(), String> {
                     for ws in &opts.workspaces {
                         created.authorize_workspace(ws)?;
                     }
+                    let (alive_tx, alive_rx) = tokio::sync::watch::channel(true);
+                    let sampler =
+                        crate::host::spawn_task_transition_sampler(Arc::clone(&created), alive_rx);
+                    fallback_sampler = Some((alive_tx, sampler));
                     fallback_runtime = Some(Arc::clone(&created));
                     created
                 }
@@ -1294,6 +1345,10 @@ pub async fn run_stdio(opts: StdioMcpOptions) -> Result<(), String> {
             writeln!(stdout, "{resp}").map_err(|we| we.to_string())?;
             stdout.flush().map_err(|fe| fe.to_string())?;
         }
+    }
+    if let Some((alive, sampler)) = fallback_sampler {
+        let _ = alive.send(false);
+        let _ = sampler.await;
     }
     if let Some(rt) = fallback_runtime.as_ref() {
         flush_local_audit_to_daemon(rt, &config_dir).await;

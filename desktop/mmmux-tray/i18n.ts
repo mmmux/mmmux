@@ -1,6 +1,15 @@
 export type Language = "zh-CN" | "en";
 export { neutralTokens, porcelainTheme, type Palette, type ThemeMode } from "./ui/tokens";
 
+export function formatCommunicationAge(language: Language, atMs: number, nowMs: number): string | null {
+  if (!Number.isFinite(atMs) || atMs <= 0) return null;
+  const minutes = Math.floor(Math.max(0, nowMs - atMs) / 60_000);
+  if (minutes === 0) return translate(language, "wbCommunicationNow");
+  if (minutes < 60) return translate(language, "wbCommunicationMinutes", { n: minutes });
+  if (minutes < 1440) return translate(language, "wbCommunicationHours", { n: Math.floor(minutes / 60) });
+  return translate(language, "wbCommunicationDays", { n: Math.floor(minutes / 1440) });
+}
+
 export const messages = {
   "zh-CN": {
     appName: "MM MUX",
@@ -59,6 +68,14 @@ export const messages = {
     wbInspectorTitle: "会话检查器",
     wbAncestryHeading: "关系边",
     wbNoEdges: "无关联边",
+    wbCommunications: "会话通信",
+    wbOutgoingMessage: "发给 {peer}",
+    wbIncomingMessage: "来自 {peer}",
+    wbCommunicationCount: "{n} 条",
+    wbCommunicationNow: "刚刚",
+    wbCommunicationMinutes: "{n} 分钟前",
+    wbCommunicationHours: "{n} 小时前",
+    wbCommunicationDays: "{n} 天前",
     wbTermTitle: "终端逃生舱",
     wbLeaseWriter: "单写者租约",
     wbLeaseReadOnly: "只读",
@@ -249,6 +266,14 @@ export const messages = {
     wbInspectorTitle: "Inspector",
     wbAncestryHeading: "Edges",
     wbNoEdges: "No connected edges",
+    wbCommunications: "Session messages",
+    wbOutgoingMessage: "To {peer}",
+    wbIncomingMessage: "From {peer}",
+    wbCommunicationCount: "{n} msg",
+    wbCommunicationNow: "just now",
+    wbCommunicationMinutes: "{n}m ago",
+    wbCommunicationHours: "{n}h ago",
+    wbCommunicationDays: "{n}d ago",
     wbTermTitle: "Terminal Escape Hatch",
     wbLeaseWriter: "Writer Lease",
     wbLeaseReadOnly: "Read-Only",

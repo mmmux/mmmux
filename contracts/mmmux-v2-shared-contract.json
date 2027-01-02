@@ -162,6 +162,15 @@
         "supports_approval_id": true
       },
       {
+        "name": "mmmux_tell",
+        "read_only": false,
+        "required_args": [
+          "target",
+          "message"
+        ],
+        "supports_approval_id": true
+      },
+      {
         "name": "mmmux_spawn",
         "read_only": false,
         "required_args": [

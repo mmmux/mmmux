@@ -25,7 +25,7 @@ Platform service identifiers use `dev.mmmux.mmmuxd` (macOS LaunchAgent & Keychai
 ## 3. Adaptive Tool Profiles
 
 - **Consumer 8-Tool Profile**: `list_computers`, `browse_files`, `read_files`, `task_events`, `task_wait`, `write_file`, `run_command` (`12s` foreground wait before async handoff), `dispatch_agent` (bridges native `hc`; returns `backend_unavailable` when no local execution backend is installed).
-- **Full 24-Tool Catalog (default `/mcp`)**: Full deterministic filesystem, Git, execution, composite `mmmux_inspect`, task-event (`task_events`, `task_wait`), and terminal primitives (`mmmux_*` / `herdr_*` aliases) for coding clients; capabilities unlock automatically in-session from your plan or PAT scope.
+- **Full 25-Tool Catalog (default `/mcp`)**: Full deterministic filesystem, Git, execution, composite `mmmux_inspect`, task-event (`task_events`, `task_wait`), and terminal primitives (`mmmux_*` / `herdr_*` aliases) for coding clients; capabilities unlock automatically in-session from your plan or PAT scope.
 
 ## 4. 4-Tier Multi-Kernel Matrix (`SessionKernel` & `SessionGraph`)
 
@@ -50,7 +50,7 @@ The recommended production architecture pairs **Cloud Primary Agent (Orchestrato
 
 1. **Tier 1 — Autonomous Cloud Agents & Bots (Recommended Primary)**: `Muse`, `GrokBot`, `ChatGPT Dot`, and `Gemini Agent` connect via Engine 1 OAuth 2.1 MCP + signed Webhook Wake + NSH Supervisor so users can orchestrate parallel multi-machine builds from mobile or web with an automatic wake loop.
 2. **Tier 2 — Standard Turn-Based Web Chat**: `ChatGPT`, `Grok`, `Gemini`, `Perplexity`, `Notion AI`, `DeepSeek`, and `Doubao` (plus `Mistral Le Chat`, `Manus`, `Microsoft Copilot Studio`, and `Slackbot` in verification) use the Engine 2 Chrome MV3 `26.1228.38` Extension (`SemiAutoDraft` default / idle-guarded `AutoSendWhenIdle` DOM receipt injection) + NSH Supervisor — explicitly avoiding the wrapper-browser route.
-3. **Tier 3 — Local IDEs, ADEs & CLIs**: `Cursor`, `Codex`, `Antigravity`, `Trae`, `Qoder`, `T3 Code`, `BB`, and `Cline` connect to the unified 24-tool `/mcp` catalog across local loopback, tun-less UDP P2P, and outbound WSS relay.
+3. **Tier 3 — Local IDEs, ADEs & CLIs**: `Cursor`, `Codex`, `Antigravity`, `Trae`, `Qoder`, `T3 Code`, `BB`, and `Cline` connect to the unified 25-tool `/mcp` catalog across local loopback, tun-less UDP P2P, and outbound WSS relay.
 
 - **Maximizing Token Value**: Combine cursor-based `task_events` with composite `mmmux_inspect` snapshots, `[mmmux wake]` push receipts, and resolving option/approval cards directly in NSH Workbench to cut primary chat turns and token spend by over half.
 

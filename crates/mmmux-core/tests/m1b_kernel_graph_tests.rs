@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Phase 1 M1b integration tests: SessionKernel trait, dual kernels (`HerdrCoreKernel`
 //! & `MmNativeKernel`), env-var parent/child ancestry, SQLite SessionGraph WAL migration,
 //! `redact_and_truncate_summary` enforcement, and `mmmuxd.sock` graph/session RPCs.

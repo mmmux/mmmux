@@ -274,7 +274,7 @@ impl SessionTellRequest {
             .unwrap_or_else(|| "cli".to_owned())
     }
 
-    pub fn validate(&self) -> Result<CanonicalSessionId, String> {
+    pub fn validate_fields(&self) -> Result<(), String> {
         fn valid_id(raw: &str) -> bool {
             !raw.trim().is_empty() && raw.len() <= 280 && !raw.chars().any(char::is_control)
         }
@@ -282,6 +282,7 @@ impl SessionTellRequest {
             return Err("tell requires a non-empty message without NUL bytes".to_owned());
         }
         if !valid_id(&self.target)
+            || self.target.trim_start().starts_with('-')
             || !valid_id(&self.sender())
             || self.reply_to.as_deref().is_some_and(|s| !valid_id(s))
         {
@@ -290,6 +291,11 @@ impl SessionTellRequest {
         if self.wait_ms.is_some_and(|ms| ms > MAX_TELL_WAIT_MS) {
             return Err("wait_ms must be at most 45000".to_owned());
         }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<CanonicalSessionId, String> {
+        self.validate_fields()?;
         let id = CanonicalSessionId::parse(&self.target)
             .map_err(|_| "invalid tell target".to_owned())?;
         if id.native_id().starts_with('-') {
@@ -315,10 +321,10 @@ impl SessionTellRequest {
 
 /// Observe a state change after delivery. A pre-existing idle or blocked state
 /// alone is insufficient, and HC's turn counter catches fast idle-to-idle runs.
-#[derive(PartialEq, Eq)]
 pub struct TellTargetState {
     status: String,
     turn: Option<u64>,
+    summary: Option<String>,
 }
 
 impl TellTargetState {
@@ -328,6 +334,7 @@ impl TellTargetState {
             return Some(Self {
                 status: info.status?,
                 turn: info.turn,
+                summary: info.status_msg,
             });
         }
         let snap = reg.get_session(id).await?;
@@ -337,6 +344,7 @@ impl TellTargetState {
                 &snap.exec_status,
             ),
             turn: None,
+            summary: snap.compact_summary,
         })
     }
 
@@ -346,7 +354,8 @@ impl TellTargetState {
         mut before: Option<Self>,
         ms: u64,
     ) -> Value {
-        let outcome = tokio::time::timeout(Duration::from_millis(ms), async {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        let outcome = tokio::time::timeout_at(deadline, async {
             loop {
                 if let Some(current) = Self::read(reg, id).await {
                     let converged = matches!(
@@ -365,9 +374,11 @@ impl TellTargetState {
                     );
                     if converged
                         && current.turn != Some(0)
-                        && before.as_ref().is_some_and(|previous| previous != &current)
+                        && before.as_ref().is_some_and(|previous| {
+                            previous.status != current.status || previous.turn != current.turn
+                        })
                     {
-                        return current.status;
+                        return current;
                     }
                     before = Some(current);
                 }
@@ -376,7 +387,20 @@ impl TellTargetState {
         })
         .await;
         match outcome {
-            Ok(state) => json!({"state": state, "timed_out": false}),
+            Ok(state) => {
+                let mut summary = state
+                    .summary
+                    .as_deref()
+                    .map(|text| crate::secret_redactor::redact_and_truncate_summary(text).0)
+                    .filter(|text| !text.trim().is_empty());
+                if summary.is_none()
+                    && let Ok(Ok(tail)) =
+                        tokio::time::timeout_at(deadline, reg.read_tail(id, 120)).await
+                {
+                    summary = crate::secret_redactor::extract_meaningful_tail_snippet(&tail);
+                }
+                json!({"state": state.status, "timed_out": false, "summary": summary})
+            }
             Err(_) => json!({"timed_out": true}),
         }
     }
@@ -471,6 +495,7 @@ fn is_mutating_mcp_audit_event(ev: &mmmux_proto::orchestration::LocalAuditEventV
             | "mmmux_exec_start"
             | "mmmux_exec_kill"
             | "mmmux_prompt"
+            | "mmmux_tell"
             | "mmmux_spawn"
             | "mmmux_stop"
             | "write_file"
@@ -945,6 +970,7 @@ impl DaemonIpcState {
             .ok_or_else(|| JsonRpcError::new(ERR_INVALID_PARAMS, "unknown session kernel"))?;
         let sender = req.sender();
         let wait_ms = req.wait_ms.unwrap_or_default();
+        let mut kill_switch_changes = self.guard.kill_switch.subscribe();
         let before = if wait_ms > 0 {
             TellTargetState::read(&reg, &cid).await
         } else {
@@ -976,7 +1002,11 @@ impl DaemonIpcState {
         let mut receipt =
             json!({ "ok": true, "session_id": cid.as_str(), "graph_recorded": graph_recorded });
         if wait_ms > 0 {
-            receipt["wait"] = TellTargetState::wait(&reg, &cid, before, wait_ms).await;
+            receipt["wait"] = tokio::select! {
+                biased;
+                _ = kill_switch_changes.changed() => json!({"state": "stopped", "timed_out": false}),
+                outcome = TellTargetState::wait(&reg, &cid, before, wait_ms) => outcome,
+            };
         }
         Ok(receipt)
     }
@@ -1025,6 +1055,26 @@ impl DaemonIpcState {
         self.graph_history_notify.notify_waiters();
         self.emit_graph_event("communicates_with", communication_payload(&edge, kernel));
         Ok(())
+    }
+
+    pub fn session_communication_edges(&self) -> Result<Vec<SessionEdgeRecord>, String> {
+        let ledger = self
+            .event_ledger
+            .lock()
+            .map_err(|_| "event ledger unavailable")?;
+        if let Some(ledger) = ledger.as_ref() {
+            return ledger.list_session_edges(None, Some(SessionEdgeKind::CommunicatesWith));
+        }
+        let mut edges: Vec<_> = self
+            .graph_edges_fallback
+            .read()
+            .map_err(|_| "graph edges unavailable")?
+            .iter()
+            .filter(|edge| edge.edge_kind == SessionEdgeKind::CommunicatesWith)
+            .cloned()
+            .collect();
+        edges.sort_by_key(|edge| std::cmp::Reverse(edge.last_active_at_ms));
+        Ok(edges)
     }
 
     async fn handle_sessions_stop_async(&self, id: Value, params: Value) -> JsonRpcResponse {
@@ -1825,19 +1875,21 @@ impl DaemonIpcState {
         limit: usize,
     ) -> (u64, bool, Vec<TaskStatusEvent>) {
         let clamped_limit = limit.clamp(1, 200);
+        let matches_task = |ev: &TaskStatusEvent| {
+            task_ids.is_none_or(|ids| {
+                ids.is_empty()
+                    || ids.iter().any(|id| {
+                        Self::task_ids_equivalent(id, &ev.task_id)
+                            || Self::task_ids_equivalent(id, &ev.target)
+                    })
+            })
+        };
         let mut events: Vec<TaskStatusEvent> = if let Ok(g) = self.event_ledger.lock()
             && let Some(ref ledger) = *g
         {
-            if include_acked {
-                ledger.query_since(since_seq, 500).unwrap_or_default()
-            } else {
-                ledger
-                    .unacked_events(500)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|e| e.local_seq > since_seq)
-                    .collect()
-            }
+            ledger
+                .query_matching_since(since_seq, include_acked, clamped_limit + 1, matches_task)
+                .unwrap_or_default()
         } else {
             let acked = self
                 .acked_task_event_ids
@@ -1851,22 +1903,14 @@ impl DaemonIpcState {
                         .filter(|ev| {
                             ev.local_seq > since_seq
                                 && (include_acked || !acked.contains(&ev.event_id))
+                                && matches_task(ev)
                         })
+                        .take(clamped_limit + 1)
                         .cloned()
                         .collect()
                 })
                 .unwrap_or_default()
         };
-        if let Some(ids) = task_ids
-            && !ids.is_empty()
-        {
-            events.retain(|ev| {
-                ids.iter().any(|id| {
-                    Self::task_ids_equivalent(id, &ev.task_id)
-                        || Self::task_ids_equivalent(id, &ev.target)
-                })
-            });
-        }
         let has_more = events.len() > clamped_limit;
         if has_more {
             events.truncate(clamped_limit);

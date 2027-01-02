@@ -1973,6 +1973,7 @@ impl LocalGuardPipeline {
                     | "mmmux_fs_patch"
                     | "dispatch_agent"
                     | "mmmux_prompt"
+                    | "mmmux_tell"
                     | "mmmux_spawn"
                     | "mmmux_stop"
             );

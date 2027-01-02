@@ -884,21 +884,14 @@ impl TransitionMonitor {
             return None;
         }
 
-        // Switching to a fresh turn/dispatch resets target state & tmux quiescence timer.
-        // Exception (PM-010 layer 2): when transitioning from a synthetic dispatch fence
-        // (`disp_*`) to the real observed turn fence (`turn_*`) while already `Working`,
-        // preserve `Working` so an immediate `Working -> Idle / Done` sample emits `Done`.
+        // Preserve Working when an observed turn advances. HC can report the
+        // new turn number for the first time in the completion sample.
         if let Some(ref fence) = turn_fence
             && entry.active_turn.as_ref() != Some(fence)
         {
-            let disp_to_real_turn = entry
-                .active_turn
-                .as_deref()
-                .is_some_and(|prev| prev.starts_with("disp_"))
-                && fence.starts_with("turn_")
-                && entry.last_status == TaskExecutionStatus::Working;
+            let observed_turn = sample.turn_id.is_some() && sample.dispatch_id.is_none();
             entry.active_turn = Some(fence.clone());
-            if !disp_to_real_turn {
+            if !observed_turn || entry.last_status != TaskExecutionStatus::Working {
                 entry.last_status = TaskExecutionStatus::Idle;
             }
             entry.quiescent_since_ms = None;

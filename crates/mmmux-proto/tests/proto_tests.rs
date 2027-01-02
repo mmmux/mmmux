@@ -807,6 +807,7 @@ fn orchestration_contracts_and_canonical_mmmux_pro18_authz_parity() {
         ("mmmux_fs_write", json!({}), Capability::WriteFs),
         ("mmmux_exec", json!({}), Capability::ExecCmd),
         ("mmmux_prompt", json!({}), Capability::DispatchAgent),
+        ("mmmux_tell", json!({}), Capability::DispatchAgent),
         ("mmmux_spawn", json!({}), Capability::DispatchAgent),
         ("mmmux_stop", json!({}), Capability::DispatchAgent),
         (

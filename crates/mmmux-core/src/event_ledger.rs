@@ -887,26 +887,7 @@ mod sqlite_ffi {
 
         /// Fetch unacked events in ascending `local_seq` order for `at-least-once` replay.
         pub fn unacked_events(&self, limit: usize) -> Result<Vec<TaskStatusEvent>, String> {
-            let stmt = self.prepare(
-                "SELECT event_id, device_id, local_seq, cloud_cursor, task_id, parent_session,
-                        turn_id, dispatch_id, channel, target, prev_status, status,
-                        status_confidence, payload_mode, summary, summary_sha256,
-                        encrypted_payload_b64, completed_at_ms
-                 FROM local_task_events
-                 WHERE acked = 0
-                 ORDER BY local_seq ASC
-                 LIMIT ?1",
-            )?;
-            unsafe { sqlite3_bind_int64(stmt.0, 1, limit.clamp(1, 500) as i64) };
-            let mut out = Vec::new();
-            loop {
-                match unsafe { sqlite3_step(stmt.0) } {
-                    SQLITE_ROW => out.push(Self::decode_row(&stmt)),
-                    SQLITE_DONE => break,
-                    _ => return Err(format!("unacked_events step: {}", self.last_err())),
-                }
-            }
-            Ok(out)
+            self.query_matching_since(0, false, limit, |_| true)
         }
 
         pub fn query_since(
@@ -914,24 +895,39 @@ mod sqlite_ffi {
             since_seq: u64,
             limit: usize,
         ) -> Result<Vec<TaskStatusEvent>, String> {
+            self.query_matching_since(since_seq, true, limit, |_| true)
+        }
+
+        pub(crate) fn query_matching_since(
+            &self,
+            since_seq: u64,
+            include_acked: bool,
+            limit: usize,
+            matches: impl Fn(&TaskStatusEvent) -> bool,
+        ) -> Result<Vec<TaskStatusEvent>, String> {
             let stmt = self.prepare(
                 "SELECT event_id, device_id, local_seq, cloud_cursor, task_id, parent_session,
                         turn_id, dispatch_id, channel, target, prev_status, status,
                         status_confidence, payload_mode, summary, summary_sha256,
                         encrypted_payload_b64, completed_at_ms
                  FROM local_task_events
-                 WHERE local_seq > ?1
-                 ORDER BY local_seq ASC
-                 LIMIT ?2",
+                 WHERE local_seq > ?1 AND (?2 OR acked = 0)
+                 ORDER BY local_seq ASC",
             )?;
             unsafe {
-                sqlite3_bind_int64(stmt.0, 1, since_seq as i64);
-                sqlite3_bind_int64(stmt.0, 2, limit.clamp(1, 500) as i64);
+                sqlite3_bind_int64(stmt.0, 1, i64::try_from(since_seq).unwrap_or(i64::MAX));
+                sqlite3_bind_int64(stmt.0, 2, i64::from(include_acked));
             }
+            let limit = limit.clamp(1, 500);
             let mut out = Vec::new();
-            loop {
+            while out.len() < limit {
                 match unsafe { sqlite3_step(stmt.0) } {
-                    SQLITE_ROW => out.push(Self::decode_row(&stmt)),
+                    SQLITE_ROW => {
+                        let event = Self::decode_row(&stmt);
+                        if matches(&event) {
+                            out.push(event);
+                        }
+                    }
                     SQLITE_DONE => break,
                     _ => return Err(format!("query_since step: {}", self.last_err())),
                 }
@@ -1657,13 +1653,7 @@ mod sqlite_ffi {
         }
 
         pub fn unacked_events(&self, limit: usize) -> Result<Vec<TaskStatusEvent>, String> {
-            Ok(self
-                .events
-                .iter()
-                .filter(|(_, acked)| !*acked)
-                .map(|(e, _)| e.clone())
-                .take(limit.clamp(1, 500))
-                .collect())
+            self.query_matching_since(0, false, limit, |_| true)
         }
 
         pub fn query_since(
@@ -1671,12 +1661,24 @@ mod sqlite_ffi {
             since_seq: u64,
             limit: usize,
         ) -> Result<Vec<TaskStatusEvent>, String> {
+            self.query_matching_since(since_seq, true, limit, |_| true)
+        }
+
+        pub(crate) fn query_matching_since(
+            &self,
+            since_seq: u64,
+            include_acked: bool,
+            limit: usize,
+            matches: impl Fn(&TaskStatusEvent) -> bool,
+        ) -> Result<Vec<TaskStatusEvent>, String> {
             Ok(self
                 .events
                 .iter()
-                .filter(|(e, _)| e.local_seq > since_seq)
-                .map(|(e, _)| e.clone())
+                .filter(|(event, acked)| {
+                    event.local_seq > since_seq && (include_acked || !*acked) && matches(event)
+                })
                 .take(limit.clamp(1, 500))
+                .map(|(event, _)| event.clone())
                 .collect())
         }
 

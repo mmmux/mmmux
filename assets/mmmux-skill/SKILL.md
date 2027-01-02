@@ -45,6 +45,7 @@ description: Unified mmmux middleware orchestration skill for Run / Task / Dispa
 
 ## 5. Wake Router & Harness / Loop / Graph Rules
 
+- **Worker handoffs and reviews**: Use `mmmux_tell(target, message, from_session_id?, reply_to?, computer?, wait_ms?)` to pass a patch, request a review, or return findings across workers. Use canonical session IDs and name the sending worker when known. A delivery receipt confirms submission. A bounded wait can return a redacted completion summary. Follow `[mmmux wake]` or `task_wait` for longer work.
 - **Wake Router (`[mmmux wake]`)**: Consume compact `[mmmux wake] event=... run=... task=... pane=... outcome=... sha=... | <summary>` receipts pushed via Extension DOM (`SemiAutoDraft` default / idle-only `AutoSendWhenIdle`), Desktop Tray, or signed Webhooks instead of polling workers.
 - **Harness (Externalized Contract & State)**: Keep contracts, DAG state, and verification receipts in external files, not chat memory.
 - **Loop (Bounded Repair & Honest Terminal States)**: Fix from exact file/line defect lists with `max_attempts`; terminate strictly as `accepted`, `blocked`, or `exhausted` (never mark exhausted as accepted).

@@ -37,7 +37,7 @@
 | --- | --- | --- | --- |
 | **Tier 1 · 个人 Bot**<br>*(长期陪跑，整段托管)* | `Muse`、`GrokBot`、`ChatGPT Dot`、`Gemini Agent` | 独立开发者、管理者、多机玩家——希望托管整段目标并随时验收 | 跨机派发研发或巡检任务，完工/遇阻通过签名 HMAC `[mmmux wake]` 主动回执；配合原生审批卡与全局 Kill Switch 放心放权 |
 | **Tier 2 · 对话 Chat**<br>*(零新 App，原生标签页)* | `ChatGPT`、`Grok`、`Gemini`、`Perplexity`、`Notion AI`、`DeepSeek`、`豆包` | 写作者、运营、研究者、日常订阅用户——**明确不走套壳浏览器路线** | 原生 OAuth 2.1 MCP 直连或 Chrome MV3 `26.1228.38` 扩展桥接（默认 `SemiAutoDraft` / 空闲 `AutoSendWhenIdle`）；先免费只读，需写入时会话内热解锁 |
-| **Tier 3 · 开发 ADE**<br>*(编码主场，跨机指挥)* | `Cursor`、`Antigravity`、`Codex`、`Trae`、`Qoder`、`T3 Code`、`BB`、`Cline` | 多机并行与多分支协作的工程师 | 接入统一 `/mcp` 端点（24 工具集），无损透传自有 Skill 与外部 MCP；跨机协同 `hc`、`rex`、`tmux` 或 `mm-native` |
+| **Tier 3 · 开发 ADE**<br>*(编码主场，跨机指挥)* | `Cursor`、`Antigravity`、`Codex`、`Trae`、`Qoder`、`T3 Code`、`BB`、`Cline` | 多机并行与多分支协作的工程师 | 接入统一 `/mcp` 端点（25 工具集），无损透传自有 Skill 与外部 MCP；跨机协同 `hc`、`rex`、`tmux` 或 `mm-native` |
 
 > **历史消息接力与状态分组**：`mmmux` 支持已接入入口间的任务历史消息接力，所有设备与窗格统一按 **`Needs input`（待处理置顶） / `Working` / `Done`** 分组呈现。接力范围严格以实际已接入并通过实测的入口为准，不夸大为全平台聊天记录自动无损同步。
 

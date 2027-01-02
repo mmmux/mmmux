@@ -7,8 +7,16 @@
 
 use mmmux::host::{HostV2Runtime, collect_device_inventory_uplift};
 use mmmux::pool_slot::CrossDevicePoolSlot;
+use mmmux_core::event_ledger::{
+    SessionEdgeKind, SessionEdgeRecord, SessionNodeKind, generate_uuid_v7,
+};
+use mmmux_core::guard::ApprovalDecision;
 use mmmux_core::session_kernel::{KernelKind, SpawnSessionRequest};
-use mmmux_proto::orchestration::MAX_EXTERNAL_AI_SUMMARY_BYTES;
+use mmmux_proto::authz::IngressAuthority;
+use mmmux_proto::orchestration::{
+    MAX_EXTERNAL_AI_SUMMARY_BYTES, MAX_INVENTORY_COMMUNICATION_EDGES,
+};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -73,6 +81,20 @@ esac
         Some("dev_m3_inv".to_owned()),
     ));
     rt.guard.authorize_workspace(&auth_canon).unwrap();
+    rt.ipc_state
+        .set_event_ledger_path(&tmp.join("ledger.db"))
+        .unwrap();
+    let raw_hc_address = "w4Y:p1";
+    let mut hc_terminals =
+        vec![json!({"address": raw_hc_address, "cwd": auth_canon, "status": "idle"})];
+    for i in 0..MAX_INVENTORY_COMMUNICATION_EDGES {
+        hc_terminals.push(json!({"address": format!("t{i}"), "cwd": auth_canon, "status": "idle"}));
+    }
+    let fake_hc = tmp.join("fake_hc.sh");
+    let listing = json!({"machines": [], "terminals": hc_terminals});
+    fs::write(&fake_hc, format!("#!/bin/sh\nprintf '%s\\n' '{listing}'\n")).unwrap();
+    fs::set_permissions(&fake_hc, fs::Permissions::from_mode(0o755)).unwrap();
+    *rt.hc_bin_override.write().unwrap() = Some(fake_hc.to_string_lossy().into_owned());
     rt.kernel_registry.reconfigure_herdr(
         Some(tmp.join("no_hc.sock")),
         Some(tmp.join("no_hc").to_string_lossy().into_owned()),
@@ -135,6 +157,74 @@ esac
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(saw_ended, "ended_native should reach ended lifecycle state");
+
+    // First-class MCP delivery uses the guard, resolves a pane alias, and records only metadata.
+    let from = format!("hc:{raw_hc_address}");
+    let message = "private handoff body for review";
+    let mut args = json!({"target": "%7", "from_session_id": from, "message": message});
+    let call = async |args: &serde_json::Value| {
+        rt.execute_admitted_tool_call_arc(
+            &IngressAuthority::LocalLoopbackOrIpc,
+            json!(1),
+            "mmmux_tell",
+            args,
+            None,
+            "local_stdio",
+            "dev_m3_inv",
+            None,
+            Duration::from_millis(1),
+        )
+        .await
+    };
+    let pending = call(&args).await;
+    let approval = &pending["structuredContent"];
+    assert_eq!(approval["code"], "approval_pending", "{pending}");
+    assert!(
+        rt.ipc_state
+            .session_communication_edges()
+            .unwrap()
+            .is_empty()
+    );
+    let approval_id = approval["approval_id"].as_str().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    rt.guard
+        .tier3
+        .submit_decision(approval_id, ApprovalDecision::AllowOnce, now)
+        .unwrap();
+    args["approval_id"] = json!(approval_id);
+    let delivery = call(&args).await;
+    assert_eq!(
+        delivery["structuredContent"]["session_id"], "tmux:%7",
+        "{delivery}"
+    );
+    assert_eq!(delivery["structuredContent"]["graph_recorded"], true);
+    assert!(!delivery.to_string().contains(message));
+
+    for i in 0..=MAX_INVENTORY_COMMUNICATION_EDGES {
+        let from_node_id = if i == MAX_INVENTORY_COMMUNICATION_EDGES {
+            // An unauthorized workspace must remain absent even as a relation endpoint.
+            "tmux:%8".to_owned()
+        } else {
+            format!("hc:t{i}")
+        };
+        let at_ms = i as u64 + 1;
+        rt.ipc_state
+            .upsert_graph_edge(SessionEdgeRecord {
+                edge_id: generate_uuid_v7(at_ms),
+                from_node_id,
+                from_node_kind: SessionNodeKind::Session,
+                to_node_id: "tmux:%7".to_owned(),
+                to_node_kind: SessionNodeKind::Session,
+                edge_kind: SessionEdgeKind::CommunicatesWith,
+                metadata_json: Some(json!({"msg_count": 1, "last_msg_at_ms": at_ms}).to_string()),
+                created_at_ms: at_ms,
+                last_active_at_ms: at_ms,
+            })
+            .unwrap();
+    }
 
     let inv = collect_device_inventory_uplift(&rt, "managed_wss").await;
     inv.validate()
@@ -201,6 +291,24 @@ esac
         .find(|s| s.pane_id == "tmux:%7")
         .expect("tmux:%7 snapshot");
     assert_eq!(tmux_sess.backend, "tmux");
+    assert_eq!(
+        tmux_sess.communicates_with.len(),
+        MAX_INVENTORY_COMMUNICATION_EDGES
+    );
+    let received = &tmux_sess.communicates_with[0];
+    assert_eq!(received.from_session_id, from);
+    assert_eq!(received.to_session_id, "tmux:%7");
+    assert_eq!(received.msg_count, 1);
+    assert_eq!(received.char_len, Some(message.len() as u64));
+    assert_eq!(
+        inv.sessions
+            .iter()
+            .find(|s| s.pane_id == raw_hc_address)
+            .unwrap()
+            .communicates_with,
+        vec![received.clone()]
+    );
+    assert!(!serde_json::to_string(&inv).unwrap().contains(message));
     let title = tmux_sess.title.as_deref().unwrap_or("");
     assert!(
         title.len() <= MAX_EXTERNAL_AI_SUMMARY_BYTES,
