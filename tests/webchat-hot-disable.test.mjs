@@ -10,7 +10,6 @@ import vm from "node:vm";
 
 const baseSource = readFileSync(new URL("../extension/content/base.js", import.meta.url), "utf8");
 const zaiSource = readFileSync(new URL("../extension/content/injector/zai.js", import.meta.url), "utf8");
-const deepseekSource = readFileSync(new URL("../extension/content/injector/deepseek.js", import.meta.url), "utf8");
 const geminiSource = readFileSync(new URL("../extension/content/injector/gemini.js", import.meta.url), "utf8");
 const jsonBridgeCoreSource = readFileSync(
   new URL("../extension/content/webmcp/json-bridge-core.js", import.meta.url),
@@ -600,9 +599,8 @@ function createBackgroundHarness(options = {}) {
 
 function createContentBridgeAndBaseHarness(options = {}) {
   const {
-    site = "deepseek",
     initialEnabled = true,
-    url = site === "z.ai" ? "https://chat.z.ai/c/chat-1" : "https://chat.deepseek.com/a/chat/s/chat-1",
+    hasForm = true,
     jsonBridgeCatalogDelay = null,
     jsonBridgeCatalogTools = [{ name: "mmmux_status", description: "status", inputSchema: {} }],
   } = options;
@@ -615,8 +613,7 @@ function createContentBridgeAndBaseHarness(options = {}) {
   const storageListeners = [];
   const runtimeMessageListeners = [];
   const storageState = {
-    experimentalZAiEnabled: site === "z.ai" ? initialEnabled : false,
-    experimentalDeepSeekEnabled: site === "deepseek" ? initialEnabled : false,
+    experimentalZAiEnabled: initialEnabled,
   };
 
   const textarea = {
@@ -629,7 +626,7 @@ function createContentBridgeAndBaseHarness(options = {}) {
     focus() {},
     addEventListener() {},
     closest(sel) {
-      if (sel === "form") return formEl;
+      if (sel === "form" && hasForm) return formEl;
       return null;
     },
     dispatchEvent(event) {
@@ -699,7 +696,7 @@ function createContentBridgeAndBaseHarness(options = {}) {
       observe() {}
       disconnect() {}
     },
-    location: new URL(url),
+    location: new URL("https://chat.z.ai/c/chat-1"),
     document: {
       hidden: false,
       body: {},
@@ -759,11 +756,7 @@ function createContentBridgeAndBaseHarness(options = {}) {
   vm.createContext(context);
 
   vm.runInContext(baseSource, context, { filename: "base.js" });
-  if (site === "z.ai") {
-    vm.runInContext(zaiSource, context, { filename: "zai.js" });
-  } else {
-    vm.runInContext(deepseekSource, context, { filename: "deepseek.js" });
-  }
+  vm.runInContext(zaiSource, context, { filename: "zai.js" });
   context.__H2W_SPEAKS_JSON__ = {
     enabled: true,
     getLatestReply: () => "",
@@ -783,7 +776,7 @@ function createContentBridgeAndBaseHarness(options = {}) {
     formSubmitCalls,
     sendBgCalls,
     async setExperimentalEnabled(enabled, { viaBroadcast = true, viaStorage = true } = {}) {
-      const flag = site === "z.ai" ? "experimentalZAiEnabled" : "experimentalDeepSeekEnabled";
+      const flag = "experimentalZAiEnabled";
       const prev = storageState[flag];
       storageState[flag] = enabled;
       if (viaStorage) {
@@ -793,7 +786,7 @@ function createContentBridgeAndBaseHarness(options = {}) {
       }
       if (viaBroadcast) {
         for (const fn of runtimeMessageListeners) {
-          fn({ type: "h2w_automation_changed", experimentalSites: { [site]: enabled } }, {}, () => {});
+          fn({ type: "h2w_automation_changed", experimentalSites: { "z.ai": enabled } }, {}, () => {});
         }
       }
       await flushMicrotasks(8);
@@ -805,7 +798,7 @@ function createWakeContentHarness(options = {}) {
   const {
     site = "gemini",
     initialEnabled = true,
-    url = site === "gemini" ? "https://gemini.google.com/app/0123456789abcdef" : "https://chat.deepseek.com/a/chat/s/chat-1",
+    url = site === "gemini" ? "https://gemini.google.com/app/0123456789abcdef" : "https://chat.z.ai/c/chat-1",
     insertMainDeferred = null,
     accountIdentityDeferred = null,
     registerDeferred = null,
@@ -828,7 +821,6 @@ function createWakeContentHarness(options = {}) {
 
   const storageState = {
     experimentalZAiEnabled: site === "z.ai" ? initialEnabled : false,
-    experimentalDeepSeekEnabled: site === "deepseek" ? initialEnabled : false,
     experimentalGeminiEnabled: site === "gemini" ? initialEnabled : false,
   };
 
@@ -1082,10 +1074,8 @@ function createWakeContentHarness(options = {}) {
   vm.runInContext(baseSource, context, { filename: "base.js" });
   if (site === "gemini") {
     vm.runInContext(geminiSource, context, { filename: "gemini.js" });
-  } else if (site === "z.ai") {
-    vm.runInContext(zaiSource, context, { filename: "zai.js" });
   } else {
-    vm.runInContext(deepseekSource, context, { filename: "deepseek.js" });
+    vm.runInContext(zaiSource, context, { filename: "zai.js" });
   }
   if (accountIdentityDeferred) {
     let identityCallCount = 0;
@@ -1154,7 +1144,7 @@ function createWakeContentHarness(options = {}) {
     async setExperimentalEnabled(enabled, { viaBroadcast = true, viaStorage = true } = {}) {
       const flag = site === "gemini"
         ? "experimentalGeminiEnabled"
-        : (site === "z.ai" ? "experimentalZAiEnabled" : "experimentalDeepSeekEnabled");
+        : "experimentalZAiEnabled";
       const prev = storageState[flag];
       storageState[flag] = enabled;
       if (viaStorage) {
@@ -1247,13 +1237,12 @@ test(
 );
 
 test(
-  "user gets no page mutation when experimental JSON bridge is disabled during insert | Given Z.ai and DeepSeek JSON bridges paused mid-flight | When hot-disabled during insert and re-enabled | Then no further insert, submit click, or Enter mutation happens",
+  "user gets no page mutation when experimental JSON bridge is disabled during insert | Given the Z.ai JSON bridge paused before writing or sending | When hot-disabled and re-enabled | Then no further insert, submit click, or Enter mutation happens",
   { timeout: 10000 },
   async () => {
     // 1. json-bridge.js paused in ensureCatalog: disable must NOT fall back to sendRaw(userText).
     const catDeferred = createDeferred();
     const jb = createContentBridgeAndBaseHarness({
-      site: "z.ai",
       initialEnabled: true,
       jsonBridgeCatalogDelay: catDeferred,
     });
@@ -1273,10 +1262,7 @@ test(
     assert.equal(jb.formSubmitCalls.length, 0);
 
     // 2. json-bridge.js sendRaw paused during its 420ms pre-send delay: disable + re-enable before 420ms.
-    const jbSendRaw = createContentBridgeAndBaseHarness({
-      site: "deepseek",
-      initialEnabled: true,
-    });
+    const jbSendRaw = createContentBridgeAndBaseHarness();
     await jbSendRaw.ready;
     await flushMicrotasks(8);
     const sendRawPromise = jbSendRaw.context.__H2W_JSON_BRIDGE__.sendRaw("late bridge text");
@@ -1295,13 +1281,10 @@ test(
 );
 
 test(
-  "user gets zero delayed Enter events when disabled during BaseAdapter 400ms send window | Given DeepSeek BaseAdapter.send() scheduled with 400ms delay | When hot-disabled at 100ms and even re-enabled at 200ms | Then the pre-disable timer fires zero Enter events while a post-reenable send succeeds",
+  "user gets zero delayed Enter events when disabled during BaseAdapter 400ms send window | Given a Z.ai composer that submits with Enter after a 400ms delay | When hot-disabled at 100ms and re-enabled at 200ms | Then the pre-disable timer fires zero Enter events while a post-reenable send succeeds",
   { timeout: 10000 },
   async () => {
-    const jb = createContentBridgeAndBaseHarness({
-      site: "deepseek",
-      initialEnabled: true,
-    });
+    const jb = createContentBridgeAndBaseHarness({ hasForm: false });
     await jb.ready;
     await flushMicrotasks(8);
 
@@ -1494,7 +1477,6 @@ test(
   async () => {
     for (const mode of ["storage", "broadcast"]) {
       const jb = createContentBridgeAndBaseHarness({
-        site: "z.ai",
         initialEnabled: false,
       });
       await jb.ready;
@@ -1527,12 +1509,12 @@ test(
 );
 
 test(
-  "user never gets a cancelled in-flight send replayed after re-enable while a fresh send succeeds | Given DeepSeek wake.js and json-bridge.js with in-flight sends cancelled by hot-disable | When re-enabled before delays finish and a fresh send runs afterwards | Then only the fresh send dispatches Enter",
+  "user never gets a cancelled in-flight send replayed after re-enable while a fresh send succeeds | Given Z.ai wake and JSON bridge sends cancelled by hot-disable | When re-enabled before delays finish and a fresh send runs afterwards | Then only the fresh send dispatches Enter",
   { timeout: 10000 },
   async () => {
     // 1. wake.js textarea h2w_wake paused in 420ms pre-submit wait
     const wake = createWakeContentHarness({
-      site: "deepseek",
+      site: "z.ai",
       initialEnabled: true,
       automationStateEnabled: true,
     });
@@ -1567,10 +1549,7 @@ test(
     assert.equal(wake.enterEvents[0].valueAtSend, "fresh wake prompt");
 
     // 2. json-bridge.js sendRaw paused in 420ms delay, cancelled by disable, stays dead after re-enable; fresh submit works
-    const jb = createContentBridgeAndBaseHarness({
-      site: "deepseek",
-      initialEnabled: true,
-    });
+    const jb = createContentBridgeAndBaseHarness({ hasForm: false });
     await jb.ready;
     await flushMicrotasks(8);
 
@@ -1594,13 +1573,13 @@ test(
 );
 
 test(
-  "user gets one fresh registration and no stale delayed Enter after re-enable following interrupted startup | Given DeepSeek and Gemini wake.js paused inside startup refreshAutomationState or deferred startup awaits with a delayed Enter in flight | When hot-disabled and re-enabled before startup finishes | Then exactly one h2w_register follows re-enable, duplicate enables do not re-register, and the cancelled delayed Enter never fires",
+  "user gets one fresh registration and no stale delayed Enter after re-enable following interrupted startup | Given Z.ai startup is paused with a delayed Enter in flight and Gemini starts without a flag | When Z.ai is hot-disabled and re-enabled before startup finishes | Then each tab registers once and the cancelled delayed Enter never fires",
   { timeout: 10000 },
   async () => {
     // 1. Startup IIFE paused inside refreshAutomationState with a cancelled h2w_wake 420ms delayed Enter.
     const startupRefreshDeferred = createDeferred();
     const wake = createWakeContentHarness({
-      site: "deepseek",
+      site: "z.ai",
       initialEnabled: true,
       automationStateEnabled: true,
       automationStateDeferreds: [startupRefreshDeferred],
@@ -1645,7 +1624,7 @@ test(
     // 2. runDeferredExperimentalWakeStartup paused inside refreshAutomationState with cancelled BaseAdapter.send() delayed Enter.
     const deferredRefresh2 = createDeferred();
     const wake2 = createWakeContentHarness({
-      site: "deepseek",
+      site: "z.ai",
       initialEnabled: false,
       automationStateDeferreds: [deferredRefresh2],
     });

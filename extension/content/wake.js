@@ -1,6 +1,7 @@
 // wake.js — core wake-up content script
 // Direction: herdr → web. On h2w_wake, fill and submit the current page's composer.
-// - textarea sites (z.ai/deepseek): native React setter plus Enter
+// - legacy textarea wake (z.ai): native React setter plus Enter
+// - scoped Wake Router adapters: native editing command and verified send control
 // - contenteditable sites (claude/chatgpt): MAIN-world execCommand("insertText"),
 //   followed by a send-button click because isolated-world insertion does not commit the editor model
 // - SpeaksJSON sites: wait for a changed reply area after submission and report delivery confirmation
@@ -7023,6 +7024,15 @@ function normalizeHerdrMentionAlias(value) {
       : "";
   }
 
+  function scopedWakeComposerEmpty(comp) {
+    if (comp.disabled || comp.readOnly) return false;
+    // An empty contenteditable can render line breaks from placeholder markup.
+    // Preserve literal whitespace and inline draft content in either editor type.
+    return "value" in comp ? comp.value === ""
+      : !String(comp.textContent || "").replace(/\u200b/g, "")
+        && !comp.querySelector('img, [contenteditable="false"]');
+  }
+
   function readComposerStateSafe() {
     const adapterComposer = ADAPTER.getInputEl?.() || null;
     const comp = scopedWakeComposer ? adapterComposer : (adapterComposer
@@ -7042,11 +7052,11 @@ function normalizeHerdrMentionAlias(value) {
       );
       isGenerating = Boolean(stopBtn && !stopBtn.disabled);
     }
-    const typing = Date.now() - mmmuxLastUserInputAt < 2500;
+    const typing = composerIsComposing || Date.now() - mmmuxLastUserInputAt < 2500;
     return {
       comp,
       isGenerating,
-      composerEmpty: Boolean(comp) && wakeComposerText(comp) === "",
+      composerEmpty: Boolean(comp) && (scopedWakeComposer ? scopedWakeComposerEmpty(comp) : wakeComposerText(comp) === ""),
       userTyping: typing,
     };
   }
@@ -7105,17 +7115,18 @@ function normalizeHerdrMentionAlias(value) {
       return { ok: true, applied: "banner_only" };
     };
     const autoSend = domAction === "insert_and_send";
+    const editRevision = composerEditRevision;
     comp.focus();
     const before = readComposerStateSafe();
     if (!isWakeUrlMatched(expectedUrl) || before.comp !== comp || !before.composerEmpty
-        || before.userTyping || (autoSend && before.isGenerating !== false)
+        || before.userTyping || composerEditRevision !== editRevision || (autoSend && before.isGenerating !== false)
         || !comp.contains(document.activeElement)) return banner();
 
     // Use Chrome's native editing command so the page's editor model receives
     // the input. A textContent assignment can leave a visible, unsendable draft.
     mmmuxSuppressSelfInput = true;
     try {
-      document.execCommand("insertText", false, compactText);
+      runWithExtensionComposerWrite(() => document.execCommand("insertText", false, compactText));
     } finally {
       mmmuxSuppressSelfInput = false;
     }
@@ -7127,7 +7138,8 @@ function normalizeHerdrMentionAlias(value) {
         return { ok: false, applied: filledComposer ? "prefill_draft" : "none", reason: "session_url_changed" };
       }
       const live = readComposerStateSafe();
-      if (!live.userTyping && wakeComposerText(live.comp) === expectedDraft) {
+      if (live.userTyping || composerEditRevision !== editRevision) break;
+      if (wakeComposerText(live.comp) === expectedDraft) {
         // Some editors replace the input on the first edit. Pin the filled
         // editor as soon as it is observed and reject later replacements.
         if (filledComposer && live.comp !== filledComposer) break;
@@ -7138,7 +7150,7 @@ function normalizeHerdrMentionAlias(value) {
           button.click();
           return { ok: true, applied: "insert_and_send" };
         }
-      } else if (live.userTyping || filledComposer || (live.comp && !live.composerEmpty)) {
+      } else if (filledComposer || (live.comp && !live.composerEmpty)) {
         break;
       }
       const remaining = deadline - Date.now();

@@ -4,7 +4,7 @@
   "short_name": "mmmux",
   "version": "27.102.1",
   "minimum_chrome_version": "111",
-  "description": "Connect ChatGPT, Claude, Gemini, Grok, Perplexity, and Notion AI to your computers via mmmux Supervisor & Wake Router.",
+  "description": "Connect ChatGPT, Claude, Gemini, Grok, Perplexity, Notion AI, DeepSeek, and Doubao via mmmux Supervisor & Wake Router.",
   "permissions": [
     "storage",
     "scripting",
@@ -51,7 +51,9 @@
         "https://grok.com/*",
         "https://www.perplexity.ai/*",
         "https://www.notion.so/*",
-        "https://app.notion.com/*"
+        "https://app.notion.com/*",
+        "https://chat.deepseek.com/*",
+        "https://www.doubao.com/*"
       ]
     }
   ],
@@ -130,6 +132,30 @@
       "js": [
         "content/base.js",
         "content/injector/notion.js",
+        "performance-core.js",
+        "content/wake.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://chat.deepseek.com/*"
+      ],
+      "js": [
+        "content/base.js",
+        "content/injector/deepseek.js",
+        "performance-core.js",
+        "content/wake.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.doubao.com/*"
+      ],
+      "js": [
+        "content/base.js",
+        "content/injector/doubao.js",
         "performance-core.js",
         "content/wake.js"
       ],

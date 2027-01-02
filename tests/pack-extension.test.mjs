@@ -201,7 +201,7 @@ test("user gets official 4-arch Porcelain marks without legacy H icon or glassmo
     true,
   );
   assert.equal(
-    manifest.web_accessible_resources[0].matches.some((m) => /z\.ai|deepseek/.test(m)),
+    manifest.web_accessible_resources.some((entry) => entry.matches.includes("https://chat.z.ai/*")),
     false,
   );
   for (const [label, content] of [
