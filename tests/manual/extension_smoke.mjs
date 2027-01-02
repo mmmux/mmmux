@@ -50,10 +50,10 @@ for (const r of referenced) {
   ok(existsSync(path.join(EXT, r)), `manifest reference exists: ${r}`);
 }
 ok(manifest.background?.type === "module", "background is a module worker");
-ok(["gemini.google.com", "grok.com", "www.perplexity.ai", "www.notion.so", "app.notion.com"]
+ok(["gemini.google.com", "grok.com", "www.perplexity.ai", "www.notion.so", "app.notion.com", "chat.deepseek.com", "www.doubao.com"]
     .every((host) => manifest.content_scripts.some((entry) => entry.matches.includes("https://" + host + "/*")))
-    && manifest.content_scripts.every((entry) => !entry.matches.some((match) => /z\.ai|deepseek/.test(match))),
-  "manifest includes the static WebChat origin list and excludes retired z.ai/DeepSeek");
+    && manifest.content_scripts.every((entry) => !entry.matches.some((match) => match === "https://chat.z.ai/*")),
+  "manifest includes all supported static WebChat origins and excludes retired z.ai");
 ok(manifest.permissions?.includes("nativeMessaging"), "manifest enables Chrome Native Messaging for automatic local authentication");
 ok(manifest.permissions?.includes("sidePanel")
     && manifest.side_panel?.default_path === "control-center.html"
@@ -74,6 +74,7 @@ const grokAdapterSource = readFileSync(path.join(EXT, "content", "injector", "gr
 const geminiAdapterSource = readFileSync(path.join(EXT, "content", "injector", "gemini.js"), "utf8");
 const zAiAdapterSource = readFileSync(path.join(EXT, "content", "injector", "zai.js"), "utf8");
 const deepSeekAdapterSource = readFileSync(path.join(EXT, "content", "injector", "deepseek.js"), "utf8");
+const doubaoAdapterSource = readFileSync(path.join(EXT, "content", "injector", "doubao.js"), "utf8");
 const queuedInsertCoreSource = readFileSync(path.join(EXT, "queued-insert-core.js"), "utf8");
 const localAuthSource = readFileSync(path.join(EXT, "local-auth.js"), "utf8");
 const jsonBridgeSource = readFileSync(path.join(EXT, "content", "webmcp", "json-bridge.js"), "utf8");
@@ -1162,10 +1163,10 @@ ok(backgroundSource.includes('site: "gemini"')
       && entry.js.includes("content/injector/grok.js"))
     && backgroundSource.includes('error: "experimental-site-disabled"')
     && zAiAdapterSource.includes('experimentalStorageFlag: "experimentalZAiEnabled"')
-    && deepSeekAdapterSource.includes('experimentalStorageFlag: "experimentalDeepSeekEnabled"')
+    && !deepSeekAdapterSource.includes("experimentalStorageFlag")
     && geminiAdapterSource.includes("experimentalStorageFlag: null")
     && zAiAdapterSource.includes("jsonBridge: true")
-    && deepSeekAdapterSource.includes("jsonBridge: true")
+    && !deepSeekAdapterSource.includes("jsonBridge: true")
     && geminiAdapterSource.includes("jsonBridge: false")
     && wakeSource.includes("ADAPTER.policy?.experimentalStorageFlag")
     && !wakeSource.includes("experimentalZAiEnabled")
@@ -1176,14 +1177,13 @@ ok(backgroundSource.includes('site: "gemini"')
     && jsonBridgeSource.includes("ADAPTER.policy?.experimentalStorageFlag")
     && !jsonBridgeSource.includes("experimentalZAiEnabled")
     && !jsonBridgeSource.includes("experimentalDeepSeekEnabled"),
-  "Gemini runs out of the box as core while retired JSON-bridge policy stays fail-closed");
+  "Gemini and DeepSeek load without a storage flag and the retired JSON bridge stays fail-closed");
 ok(baseSource.includes("function registerH2WAdapter(adapter)")
-    && [chatGptAdapterSource, claudeAdapterSource, grokAdapterSource, geminiAdapterSource, zAiAdapterSource, deepSeekAdapterSource]
+    && [chatGptAdapterSource, claudeAdapterSource, grokAdapterSource, geminiAdapterSource, zAiAdapterSource, deepSeekAdapterSource, doubaoAdapterSource]
       .every((source) => source.includes("registerH2WAdapter(new "))
     && wakeSource.includes("ADAPTER.policy?.operationalHud === true")
     && chatGptAdapterSource.includes("operationalHud: true")
-    && zAiAdapterSource.includes("operationalHud: true")
-    && deepSeekAdapterSource.includes("operationalHud: true"),
+    && zAiAdapterSource.includes("operationalHud: true"),
   "provider scripts share one registration boundary and own provider policy");
 ok(!readFileSync(path.join(EXT, "options.js"), "utf8").includes('$("autoAllow")')
     && !backgroundSource.includes("CFG.autoAllow"),
@@ -1441,7 +1441,7 @@ ok((backgroundSource.match(/await moveQueuedInsertForHandoff\(/g) || []).length 
 
 // ---- 2. JavaScript syntax for the fixed file list ----
 const fixed = ["background.js", "account-display.js", "background/json-bridge.js", "binding-core.js", "continuity-core.js", "queued-insert-core.js", "options.js", "browser-state.js", "browser-state-store.js", "target-pin.js", "control-actions.js", "control-center-model.js", "control-center.js", "context-pressure.js", "performance-core.js", "content/base.js", "content/chatgpt-perf-main.js",
-  "content/injector/zai.js", "content/injector/deepseek.js", "content/injector/gemini.js", "content/injector/claude.js",
+  "content/injector/zai.js", "content/injector/deepseek.js", "content/injector/doubao.js", "content/injector/gemini.js", "content/injector/claude.js",
   "content/injector/grok.js", "content/injector/chatgpt.js", "content/browser-page-kernel.js", "content/page-assist.js",
   "content/webmcp/speaks-json.js", "content/wake.js"];
 for (const f of fixed) {

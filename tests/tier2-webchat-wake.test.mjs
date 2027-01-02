@@ -2,11 +2,23 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import {
+  bindRunControllerTab,
+  createWakeRouterState,
+  routeWakeEventToTab,
+  WAKE_DELIVERY_MODES,
+  WAKE_SCOPED_PROVIDERS,
+  WAKE_SUPPORTED_PROVIDERS,
+} from "../extension/wake-router-core.js";
 
 const extension = new URL("../extension/", import.meta.url);
 const read = (file) => readFileSync(new URL(file, extension), "utf8");
 const manifest = JSON.parse(read("manifest.json"));
 const wakeSource = read("content/wake.js");
+const sharedDraftTracking = wakeSource.slice(
+  wakeSource.indexOf("  let composerEditRevision ="),
+  wakeSource.indexOf("  function captureComposerDraftSnapshot("),
+);
 const wakeListener = wakeSource.slice(
   wakeSource.indexOf("  let mmmuxLastUserInputAt ="),
   wakeSource.indexOf('      if (msg?.type === "h2w_schedule_durable_archive_retry")'),
@@ -35,7 +47,30 @@ const providers = [
     sendSelector: '[data-testid="agent-chat-send-button"]',
     stopSelector: '[data-testid="agent-chat-stop-button"]',
   },
+  {
+    site: "deepseek",
+    url: "https://chat.deepseek.com/a/chat/s/" + threadId,
+    sessionId: threadId,
+    home: "/",
+    inputSelector: 'textarea[name="search"]',
+    scopeSelector: '._020ab5b',
+    sendSelector: '._52c986b:has(svg path[d^="M8.3125 0.980206C"])',
+    stopSelector: '._52c986b:has(svg path[d^="M2 4.88C2 3.68009"])',
+    textarea: true,
+  },
+  {
+    site: "doubao",
+    url: "https://www.doubao.com/chat/1234567890123456789",
+    sessionId: "1234567890123456789",
+    home: "/chat",
+    inputSelector: '[data-testid="chat_input_input"] .tiptap[contenteditable="true"]',
+    scopeSelector: '[data-testid="chat_input"]',
+    sendSelector: 'button[data-testid="chat_input_send_button"]',
+    stopSelector: '[data-testid="chat_input_local_break_button"]',
+    emptyIdleSelector: '[data-testid="asr_btn"][data-state="inactive"]',
+  },
 ];
+const expandedProviders = providers.filter((provider) => provider.sessionId);
 
 function scriptFor(url) {
   const match = new URL(url).origin + "/*";
@@ -44,43 +79,72 @@ function scriptFor(url) {
   return scripts[0];
 }
 
-function setup(provider, { generating = false, composer = true, startsGeneratingOnInput = false, unknown = false } = {}) {
+function setup(provider, {
+  generating = false, composer = true, startsGeneratingOnInput = false,
+  unknown = false, scopeBusy = false, unavailableSend = false, editWhileWaiting = false,
+} = {}) {
   let sendCount = 0;
+  let sendUnavailable = unavailableSend;
   let banner = null;
   let listen;
-  const send = { offsetParent: {}, getAttribute: (key) => key === "data-testid" ? "chat-submit" : null,
-    click() { sendCount += 1; } };
-  const stop = { offsetParent: {}, disabled: true, getAttribute: () => null };
+  const listeners = new Map();
+  const emit = (type, event) => {
+    for (const listener of listeners.get(type) || []) listener(event);
+  };
+  const send = {
+    offsetParent: {}, getAttribute: (key) => key === "data-testid" ? "chat-submit" : null,
+    classList: { contains: (cls) => cls === "ds-button--disabled" && sendUnavailable },
+    get disabled() { return provider.site === "doubao" && sendUnavailable; },
+    click() { sendCount += 1; },
+  };
+  const stop = {
+    get offsetParent() { return generating ? {} : null; },
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+    disabled: true, getAttribute: () => null,
+  };
   const controls = (selectors) => selectors.split(", ").flatMap((selector) => {
-    if (selector === provider.sendSelector && !unknown) return [send];
-    if (selector === provider.stopSelector && generating) return [stop];
+    if (selector === provider.sendSelector && !unknown && (!provider.emptyIdleSelector || readDraft())) return [send];
+    if (selector === provider.stopSelector && (provider.site === "doubao" || generating)) return [stop];
+    if (selector === provider.emptyIdleSelector && !unknown && !readDraft()) return [send];
     return [];
   });
   const scope = {
-    getAttribute: () => null,
+    getAttribute: (key) => key === "aria-busy" && scopeBusy ? "true" : null,
     querySelector: (selector) => selector === '[data-testid="agent-chat-model-button"]' ? {} : null,
     querySelectorAll: controls,
   };
   const input = {
     offsetParent: {}, textContent: "", parentElement: { parentElement: scope },
     contains: (el) => el === input,
-    closest: (selector) => selector === '[class~="group/composer-row"]' ? scope : null,
+    closest: (selector) => selector === (provider.scopeSelector || '[class~="group/composer-row"]') ? scope : null,
+    querySelector: () => null,
     focus() { document.activeElement = input; },
+  };
+  if (provider.textarea) input.value = "";
+  const readDraft = () => provider.textarea ? input.value : input.textContent;
+  const writeDraft = (text) => {
+    if (provider.textarea) input.value = text;
+    else input.textContent = text;
   };
   const genericInput = { ...input, textContent: "ordinary document block" };
   const document = {
     querySelectorAll(selector) {
-      if (selector === provider.inputSelector) return composer ? [input] : [];
+      if (selector.split(", ").includes(provider.inputSelector)) return composer ? [input] : [];
       return controls(selector);
     },
     querySelector(selector) {
       return selector.includes("#prompt-textarea") ? genericInput : this.querySelectorAll(selector)[0] || null;
     },
-    addEventListener() {},
+    addEventListener(type, listener) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(listener);
+    },
     execCommand(command, _ui, text) {
       assert.equal(command, "insertText");
       assert.equal(document.activeElement, input);
-      input.textContent = text;
+      emit("beforeinput", { target: input, isTrusted: true });
+      writeDraft(text);
+      emit("input", { target: input, isTrusted: true });
       if (startsGeneratingOnInput) generating = true;
       return true;
     },
@@ -89,23 +153,33 @@ function setup(provider, { generating = false, composer = true, startsGenerating
     body: { appendChild(node) { banner = node.children[0].textContent; } },
   };
   const location = new URL(provider.url);
+  let now = 3000;
   const context = vm.createContext({
-    URL, document, location, window: {}, setTimeout,
+    URL, document, location, window: {}, Date: { now: () => now },
+    setTimeout(resolve, delay) {
+      now += delay;
+      if (editWhileWaiting) {
+        emit("beforeinput", { target: input, isTrusted: true });
+        sendUnavailable = false;
+      }
+      resolve();
+    },
     chrome: { runtime: { onMessage: { addListener(fn) { listen = fn; } } } },
   });
   for (const file of scriptFor(provider.url).js.filter((file) => /^content\/(base|injector\/)/.test(file))) {
     vm.runInContext(read(file), context, { filename: file });
   }
   context.ADAPTER = context.window.__H2W_ADAPTER__;
-  vm.runInContext(wakeListener, context, { filename: "wake.js" });
+  vm.runInContext(sharedDraftTracking + wakeListener, context, { filename: "wake.js" });
   return {
     adapter: context.ADAPTER,
     location, input, genericInput,
+    readDraft, writeDraft, emit,
     get banner() { return banner; },
     get sends() { return sendCount; },
     probe: () => new Promise((resolve) => listen({ type: "mmmux_wake_probe_tab" }, {}, resolve)),
-    deliver: (domAction, expectedUrl = provider.url) => new Promise((resolve) => listen({
-      type: "mmmux_wake_deliver", domAction, expectedUrl, compactText: draft,
+    deliver: (domAction, expectedUrl = provider.url, compactText = draft) => new Promise((resolve) => listen({
+      type: "mmmux_wake_deliver", domAction, expectedUrl, compactText,
     }, {}, resolve)),
   };
 }
@@ -143,12 +217,29 @@ test("user keeps each WebChat wake tied to its conversation | Given Perplexity a
   assert.equal(notion.adapter.getInputEl(), null);
 });
 
-test("user gets a draft by default and a send only while idle | Given the three Tier 2 adapters and their composer controls | When Wake delivers in draft or auto-send mode | Then only explicit idle permits one click and late generation leaves a draft", async () => {
+test("user keeps DeepSeek and Doubao wakes tied to the selected chat | Given home, thread, and unrelated URLs | When the adapter resolves the current conversation | Then the key identifies the chat and unsupported routes offer no composer", () => {
+  for (const provider of expandedProviders) {
+    const { adapter, location } = setup(provider);
+    location.href = provider.url + "/?utm_source=example#footer";
+    assert.equal(adapter.getConversationIdentity().sessionId, provider.sessionId);
+    assert.equal(adapter.getConversationKey(), provider.url);
+    location.pathname = provider.home;
+    assert.equal(adapter.getConversationIdentity().sessionId, null);
+    assert.equal(adapter.getConversationKey(), location.origin + provider.home);
+    location.pathname = new URL(provider.url).pathname + "%2Fextra";
+    assert.equal(adapter.getConversationKey(), null);
+    assert.equal(adapter.getInputEl(), null);
+    location.pathname = "/settings";
+    assert.equal(adapter.getInputEl(), null);
+  }
+});
+
+test("user gets a draft by default and a send only while idle | Given Tier 2 adapters and their composer controls | When Wake delivers in draft or auto-send mode | Then only explicit idle permits one click and late generation leaves a draft", async () => {
   for (const provider of providers) {
     const manual = setup(provider);
     assert.equal((await manual.probe()).isGenerating, false, provider.site);
     assert.equal((await manual.deliver("prefill_draft")).applied, "prefill_draft", provider.site);
-    assert.equal(manual.input.textContent, draft);
+    assert.equal(manual.readDraft(), draft);
     assert.equal(manual.sends, 0);
 
     const idle = setup(provider);
@@ -159,12 +250,12 @@ test("user gets a draft by default and a send only while idle | Given the three 
     assert.equal((await busy.probe()).isGenerating, true, provider.site);
     assert.equal((await busy.deliver("insert_and_send")).applied, "banner_only", provider.site);
     assert.equal(busy.sends, 0);
-    assert.equal(busy.input.textContent, "");
+    assert.equal(busy.readDraft(), "");
 
     const late = setup(provider, { startsGeneratingOnInput: true });
     assert.equal((await late.deliver("insert_and_send")).applied, "prefill_draft", provider.site);
     assert.equal(late.sends, 0);
-    assert.equal(late.input.textContent, draft);
+    assert.equal(late.readDraft(), draft);
   }
 });
 
@@ -184,6 +275,65 @@ test("user keeps unrelated editors and changed routes untouched | Given a missin
     const moved = setup(provider);
     moved.location.searchParams.set("threadId", "changed");
     assert.equal((await moved.deliver("prefill_draft")).reason, "session_url_changed");
-    assert.equal(moved.input.textContent, "");
+    assert.equal(moved.readDraft(), "");
+  }
+});
+
+test("user keeps their draft during DeepSeek and Doubao wakes | Given existing text, an active IME, or an edit while Send is unavailable | When Wake attempts to insert and send | Then the editor keeps the draft and no Send button is clicked", async () => {
+  for (const provider of expandedProviders) {
+    for (const userDraft of ["my draft", " "]) {
+      const existing = setup(provider);
+      existing.writeDraft(userDraft);
+      assert.equal((await existing.probe()).composerEmpty, false);
+      assert.equal((await existing.deliver("prefill_draft")).applied, "banner_only");
+      assert.equal(existing.readDraft(), userDraft);
+      assert.equal(existing.sends, 0);
+    }
+
+    const composing = setup(provider);
+    composing.emit("compositionstart", { target: composing.input, isTrusted: true });
+    assert.equal((await composing.probe()).userTyping, true);
+    assert.equal((await composing.deliver("insert_and_send")).applied, "banner_only");
+    assert.equal(composing.readDraft(), "");
+    assert.equal(composing.sends, 0);
+
+    const edited = setup(provider, { unavailableSend: true, editWhileWaiting: true });
+    assert.equal((await edited.deliver("insert_and_send")).applied, "prefill_draft");
+    assert.equal(edited.readDraft(), draft);
+    assert.equal(edited.sends, 0);
+  }
+});
+
+test("user receives a routed receipt in DeepSeek and Doubao | Given the eight-provider Wake Router and a scoped tab binding | When a receipt arrives or the tab switches threads | Then only the bound idle composer can autosend and a busy composer keeps a draft", async () => {
+  assert.equal(WAKE_SUPPORTED_PROVIDERS.length, 8);
+  for (const provider of expandedProviders) {
+    const { site, url } = provider;
+    assert.ok(WAKE_SUPPORTED_PROVIDERS.includes(site));
+    assert.ok(WAKE_SCOPED_PROVIDERS.includes(site));
+    const state = createWakeRouterState();
+    const runId = "run_example";
+    const tabId = 42;
+    assert.equal(bindRunControllerTab(state, { runId, tabId, url: url.replace("https:", "http:") }).ok, false);
+    const bound = bindRunControllerTab(state, { runId, tabId, url, mode: WAKE_DELIVERY_MODES.AUTO_SEND_WHEN_IDLE });
+    assert.equal(bound.binding.provider, site);
+    const event = { event_id: "wake_example", run_id: runId, compact_summary: "verification complete" };
+    const idle = setup(provider);
+    const idleSnapshot = { tabId, ...await idle.probe() };
+    const switchedUrl = url.replace(provider.sessionId, "1234");
+    assert.equal(routeWakeEventToTab(state, event, { ...idleSnapshot, url: switchedUrl }).reason, "controller_tab_mismatch");
+    const receipt = routeWakeEventToTab(state, event, idleSnapshot);
+    assert.equal(receipt.domAction, "insert_and_send");
+    assert.match(receipt.compactText, /^\[mmmux wake\] event=wake_example /);
+    assert.equal((await idle.deliver(receipt.domAction, url, receipt.compactText)).applied, "insert_and_send");
+    assert.equal(idle.sends, 1);
+
+    const busy = setup(provider, { scopeBusy: true });
+    const busySnapshot = { tabId, ...await busy.probe() };
+    assert.equal(busySnapshot.isGenerating, true);
+    const deferred = routeWakeEventToTab(state, { ...event, event_id: "wake_busy" }, busySnapshot);
+    assert.equal(deferred.status, "skipped_busy");
+    assert.equal((await busy.deliver(deferred.domAction, url, deferred.compactText)).applied, "prefill_draft");
+    assert.equal(busy.readDraft(), deferred.compactText);
+    assert.equal(busy.sends, 0);
   }
 });
